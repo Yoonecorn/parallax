@@ -28,6 +28,11 @@ class BlockTopK:
         prev = self.best
         old_width = prev[0].shape[1] if prev else 0
         k = min(self.limit, old_width + width)
+        from ._host_arrays import merge_lists
+        best = merge_lists(prev, int(block), t, s, k, self.offsets, self.digests)
+        if best is not None:
+            self.best = best
+            return
         dtypes = [np.int32, np.int32, np.float32]
         if self.digests is not None:
             dtypes.extend([np.uint64, np.uint64])

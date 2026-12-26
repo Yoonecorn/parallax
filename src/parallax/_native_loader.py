@@ -1,10 +1,10 @@
 """Shared ABI-checked native library loader for PARALLAX.
 
-Search order for the CPU C++ library (ABI v13):
+Search order for the CPU C++ library (ABI v20):
   1. User-compiled `parallax build-native` binary in `parallax/` (enables local AVX-512 / custom OpenMP).
   2. Precompiled portable binary bundled in the wheel at `parallax/_native/`.
 
-Search order for the CUDA native library (ABI v13, exact float32 DP):
+Search order for the CUDA native library (ABI v20, exact float32 DP):
   1. User-compiled `parallax build-native --cuda-arch auto` binary in `parallax/libparallax_cuda.so`.
   2. Precompiled multi-arch static-cudart binary bundled in Linux x86_64 wheels at `parallax/_native/libparallax_cuda.so`.
   3. Cached one-time host JIT build in `~/.cache/parallax/native/` when `nvcc` is available on a CUDA host.
@@ -19,7 +19,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-NATIVE_ABI_VERSION = 19
+NATIVE_ABI_VERSION = 20
 _PKG_DIR = Path(__file__).parent
 _CACHED_CPU_LIB: ctypes.CDLL | None = None
 _CACHED_CPU_PATH: Path | None = None
@@ -183,7 +183,7 @@ def load_native_cuda_lib() -> ctypes.CDLL | None:
             continue
         try:
             cand = ctypes.CDLL(str(p))
-            if check_native_abi(cand) and hasattr(cand, "parallax_cuda_fsw3_dual") and hasattr(cand, "parallax_cuda_rms1024_ascending") and hasattr(cand, "parallax_cuda_precompute_tok_v2_wave"):
+            if check_native_abi(cand) and hasattr(cand, "parallax_cuda_fsw3_dual") and hasattr(cand, "parallax_cuda_rms1024_ascending") and hasattr(cand, "parallax_cuda_precompute_tok_v2_wave") and hasattr(cand, "parallax_cuda_mark_query_ranks") and hasattr(cand, "parallax_cuda_run_heads"):
                 _CACHED_CUDA_LIB = cand
                 _CACHED_CUDA_PATH = p
                 return cand
@@ -194,7 +194,7 @@ def load_native_cuda_lib() -> ctypes.CDLL | None:
     if jit_p is not None and jit_p.is_file():
         try:
             cand = ctypes.CDLL(str(jit_p))
-            if check_native_abi(cand) and hasattr(cand, "parallax_cuda_fsw3_dual") and hasattr(cand, "parallax_cuda_rms1024_ascending") and hasattr(cand, "parallax_cuda_precompute_tok_v2_wave"):
+            if check_native_abi(cand) and hasattr(cand, "parallax_cuda_fsw3_dual") and hasattr(cand, "parallax_cuda_rms1024_ascending") and hasattr(cand, "parallax_cuda_precompute_tok_v2_wave") and hasattr(cand, "parallax_cuda_mark_query_ranks") and hasattr(cand, "parallax_cuda_run_heads"):
                 _CACHED_CUDA_LIB = cand
                 _CACHED_CUDA_PATH = jit_p
                 return cand

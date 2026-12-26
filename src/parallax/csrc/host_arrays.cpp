@@ -18,7 +18,7 @@ using i8 = int8_t;
 using i32 = int32_t;
 using i64 = int64_t;
 
-extern "C" i32 parallax_arrays_abi_version() { return 7; }
+extern "C" i32 parallax_arrays_abi_version() { return 8; }
 
 extern "C" void two_strand(i64 n, const u8* dna, const u8* map, const u8* complement,
                            const u8* c2aa, int unknown, u8* fc, u8* fa, u8* rc, u8* ra) {
@@ -2073,11 +2073,69 @@ extern "C" i64 merge_translated_hits(
 
 // Return only the row numbers used for profiling, in digest tie order.
 // A negative count leaves this query with the reference decimal/tie resolver.
-extern "C" void profile_seed_rows(
-    i32 nq, i32 nt, i32 cap, double inclusion, const i64* begin, const i32* target,
-    const double* e, const float* bits, const uint64_t* h0, const uint64_t* h1,
-    const uint64_t* q0, const uint64_t* q1, const char* names, const i64* names_off,
-    i64* rows, i32* count
+
+namespace {
+struct LabelView {
+    const char* letters;
+    const i64* offsets;
+    i64 count;
+    const uint64_t* h0;
+    const uint64_t* h1;
+};
+
+int compare_labels(const LabelView& x, i32 a, const LabelView& y, i32 b) {
+    const i64 na=x.offsets[a+1]-x.offsets[a], nb=y.offsets[b+1]-y.offsets[b];
+    const int c=std::memcmp(x.letters+x.offsets[a],y.letters+y.offsets[b],size_t(min(na,nb)));
+    return c ? c : ((na>nb)-(na<nb));
+}
+}
+
+// Partition once by query. Consult UTF-8 bytes, including embedded NULs,
+// only when both numeric keys agree. Arrival order breaks remaining ties.
+extern "C" i64 parallax_rank_named_hits(
+    i64 n, i32 nq, i32 blocks, i64 k, const i32* q, const i32* block, const i32* t,
+    const double* ev, const float* bits, const LabelView* view, i64* order
+) {
+    try {
+        std::vector<i64> end(size_t(nq)+1);
+        for (i64 r=0; r<n; ++r) {
+            if (q[r]<0 || q[r]>=nq || block[r]<0 || block[r]>=blocks ||
+                t[r]<0 || t[r]>=view[block[r]].count ||
+                !std::isfinite(ev[r]) || !std::isfinite(bits[r])) return -1;
+            ++end[q[r]+1];
+        }
+        i64 running=0;
+        for (i64 i=1; i<=nq; ++i) {
+            const i64 count=end[i]; end[i]=running; running+=count;
+        }
+        for (i64 r=0; r<n; ++r) order[end[q[r]+1]++]=r;
+        auto less=[=](i64 a,i64 b) {
+            if (ev[a]!=ev[b]) return ev[a]<ev[b];
+            if (bits[a]!=bits[b]) return bits[a]>bits[b];
+            int c=compare_labels(view[block[a]],t[a],view[block[b]],t[b]);
+            return c ? c<0 : a<b;
+        };
+#ifdef _OPENMP
+        #pragma omp parallel for
+#endif
+        for (i32 i=0;i<nq;++i) {
+            auto start=order+end[i], past=order+end[i+1];
+            if (!std::is_sorted(start,past,less)) std::sort(start,past,less);
+        }
+        i64 used=0;
+        for (i32 i=0;i<nq;++i) {
+            const i64 size=min(k,end[i+1]-end[i]);
+            if (size && used!=end[i]) std::memmove(order+used,order+end[i],size_t(size)*sizeof(i64));
+            used+=size;
+        }
+        return used;
+    } catch (...) { return -1; }
+}
+
+extern "C" void parallax_seed_rows(
+    i32 nq, i32 blocks, i32 cap, double inclusion, const i64* begin, const i32* target,
+    const double* e, const float* bits, const uint64_t* q0, const uint64_t* q1,
+    const LabelView* view, const i32* block, i64* rows, i32* count
 ) {
     using Tier = std::pair<double,double>;
     struct Candidate { i64 row; Tier tier; SeqHash digest; };
@@ -2114,10 +2172,13 @@ extern "C" void profile_seed_rows(
                 const double f = std::floor(b);
                 const double rounded = b-f == 0.5 ? f+double(i64(f)&1) : std::round(b);
                 const Tier tier{std::round(a), rounded};
-                if (i64(unique.size()) == cap && tier > last) break;
+                // Raw E is ordered. Bits can still improve on the next raw
+                // E value when it rounds into this same log10 tier.
+                if (i64(unique.size()) == cap && tier.first > last.first) break;
                 const i32 t = target[r];
-                if (t < 0 || t >= nt) { retry = true; break; }
-                const SeqHash digest{h0[t], h1[t]};
+                const i32 bi = block ? block[r] : 0;
+                if (bi < 0 || bi >= blocks || t < 0 || t >= view[bi].count) { retry = true; break; }
+                const SeqHash digest{view[bi].h0[t], view[bi].h1[t]};
                 if (digest == SeqHash(q0[q], q1[q])) continue;
                 keyed.push_back({r, tier, digest});
                 if (i64(unique.size()) < cap && std::find(unique.begin(), unique.end(), digest) == unique.end()) {
@@ -2129,7 +2190,8 @@ extern "C" void profile_seed_rows(
             std::stable_sort(keyed.begin(), keyed.end(), [&](const Candidate& a, const Candidate& b) {
                 if (a.tier != b.tier) return a.tier < b.tier;
                 if (a.digest != b.digest) return a.digest < b.digest;
-                return compare_name(names, names_off, target[a.row], target[b.row]) < 0;
+                const i32 ba = block ? block[a.row] : 0, bb = block ? block[b.row] : 0;
+                return compare_labels(view[ba], target[a.row], view[bb], target[b.row]) < 0;
             });
             unique.clear();
             for (size_t i=0; i<keyed.size(); ++i) {
@@ -2142,4 +2204,168 @@ extern "C" void profile_seed_rows(
             if (!retry) count[q] = i32(unique.size());
         } catch (...) { count[q] = -1; }
     }
+}
+
+// Read each selected whole row once, into a prefix-offset array whose
+// unselected rows have length zero. All work ranges are non-overlapping.
+extern "C" int parallax_select_rows(i64 count, i64 n, i64 base, i64 avail, i64 size,
+        const i64* rows, const i64* old, const i64* packed, const u8* in, u8* out) {
+    if (count < 0 || n < 0 || base < 0 || avail < 0 || size <= 0) return -1;
+    if (!count) return 0;
+    if (!rows || !old || !packed || !in || !out || packed[n] < 0) return -1;
+    int bad = 0;
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) reduction(|:bad)
+#endif
+    for (i64 j = 0; j < count; ++j) {
+        const i64 r = rows[j];
+        if (r < 0 || r >= n || old[r] < base || old[r+1] < old[r] ||
+            old[r+1]-base > avail || packed[r] < 0 || packed[r+1] < packed[r] ||
+            packed[r+1] > packed[n] || packed[r+1]-packed[r] != old[r+1]-old[r]) {
+            bad = 1;
+            continue;
+        }
+        std::memcpy(out + size*packed[r], in + size*(old[r]-base), size*(old[r+1]-old[r]));
+    }
+    return bad;
+}
+
+// The rows already have identical writer digest and size where tied[i] is
+// set. Only a *strict* label comparison resolves them without reading the
+// remaining row columns. UTF-8 preserves Unicode code point order.
+extern "C" int parallax_strict_label_order(i64 n, i64 bytes, const char* text,
+        const i64* offsets, const u8* tied) {
+    if (n < 1 || bytes < 0 || !text || !offsets || !tied || offsets[0] != 0 || offsets[n] != bytes)
+        return 0;
+    for (i64 i = 0; i + 1 < n; ++i) {
+        if (!tied[i]) continue;
+        const i64 a = offsets[i], b = offsets[i+1], c = offsets[i+2];
+        if (a < 0 || a > b || b > c || c > bytes) return 0;
+        const int order = std::memcmp(text+a, text+b, std::min(b-a, c-b));
+        if (order > 0 || (order == 0 && b-a >= c-b)) return 0;
+    }
+    return 1;
+}
+
+extern "C" void profile_seed_rows(
+    i32 nq, i32 nt, i32 cap, double inclusion, const i64* begin, const i32* target,
+    const double* e, const float* bits, const uint64_t* h0, const uint64_t* h1,
+    const uint64_t* q0, const uint64_t* q1, const char* names, const i64* names_off,
+    i64* rows, i32* count
+) {
+    const LabelView view{names,names_off,nt,h0,h1};
+    parallax_seed_rows(nq,1,cap,inclusion,begin,target,e,bits,q0,q1,&view,nullptr,rows,count);
+}
+
+namespace {
+struct RowColumns {
+    i32* block;
+    i32* target;
+    float* value;
+    uint64_t* hi;
+    uint64_t* lo;
+};
+
+struct FoldRow {
+    double rank;
+    uint64_t hi, lo;
+    i32 block, target, position;
+    float value;
+};
+
+bool before(const FoldRow& a, const FoldRow& b) {
+    if ((a.target<0) != (b.target<0)) return b.target<0;
+    if (a.rank != b.rank) return a.rank > b.rank;
+    if (a.hi != b.hi) return a.hi < b.hi;
+    if (a.lo != b.lo) return a.lo < b.lo;
+    return a.position < b.position;
+}
+
+// Device lists are usually ordered numerically, but may permute equal
+// scores arbitrarily. Sort only inverted equal-score runs in that case.
+void order_run(FoldRow* a, FoldRow* end) {
+    for (auto i=a+1; i<end; ++i) {
+        if ((i->target>=0 && i[-1].target<0) ||
+            ((i->target<0)==(i[-1].target<0) && i->rank>i[-1].rank)) {
+            std::sort(a,end,before);
+            return;
+        }
+    }
+    while (a < end) {
+        auto b = a+1;
+        bool ordered = true;
+        while (b < end && (b->target<0)==(a->target<0) && b->rank==a->rank) {
+            if (before(*b,b[-1])) ordered = false;
+            ++b;
+        }
+        if (!ordered) std::sort(a,b,before);
+        a = b;
+    }
+}
+}
+
+// Preserve top-k(A || B) = top-k(top-k(A) || B), including arrival
+// order for colliding digests. Each worker owns one row at a time. The
+// input is never changed, including if scratch allocation fails.
+extern "C" int parallax_merge_lists(
+    i64 height, i32 prior, i32 width, i32 k, i32 block, i64 targets,
+    const i32* ids, const float* values, const i64* offsets, i64 blocks,
+    const uint64_t* h0, const uint64_t* h1, const RowColumns* in, RowColumns* out
+) {
+    int failed=0;
+#ifdef _OPENMP
+    #pragma omp parallel reduction(|:failed)
+#endif
+    {
+        std::vector<FoldRow> buffer;
+        try { buffer.resize(size_t(prior)+width); } catch (...) { failed=1; }
+#ifdef _OPENMP
+        #pragma omp for
+#endif
+        for (i64 q=0;q<height;++q) {
+            if (failed) continue;
+            auto data=buffer.data();
+            for (i32 j=0;j<prior+width;++j) {
+                const bool old=j<prior;
+                const i64 pos=old ? q*prior+j : q*width+(j-prior);
+                const i32 t=old ? in->target[pos] : ids[pos];
+                const i32 b=old ? in->block[pos] : block;
+                const float s=old ? in->value[pos] : values[pos];
+                if (!std::isfinite(s)) { failed=1; break; }
+                auto& a=data[j];
+                a.block=b; a.target=t; a.value=s; a.position=j;
+                if (targets>=0) {
+                    // The input has 24 significant bits. Multiplication by
+                    // 10^6 is exact in binary64; NumPy uses rint then divide.
+                    a.rank=std::nearbyint(double(s)*1e6)/1e6;
+                    if (old) { a.hi=in->hi[pos]; a.lo=in->lo[pos]; }
+                    else if (!targets) { a.hi=a.lo=UINT64_MAX; }
+                    else if (t>=targets) { failed=1; break; }
+                    else { a.hi=h0[max(0,t)]; a.lo=h1[max(0,t)]; }
+                } else if (offsets) {
+                    if (b<0 || b>=blocks) { failed=1; break; }
+                    a.rank=s;
+                    // The sign flip gives unsigned ordering of an int64 sum.
+                    a.hi=(uint64_t(offsets[b])+uint64_t(t)) ^ (uint64_t(1)<<63);
+                    a.lo=0;
+                } else {
+                    a.rank=s;
+                    a.hi=uint32_t(b)^(uint32_t(1)<<31);
+                    a.lo=uint32_t(t)^(uint32_t(1)<<31);
+                }
+            }
+            if (failed) continue;
+            auto end=data+prior+width, mid=data+prior;
+            if (prior && !std::is_sorted(data,mid,before)) order_run(data,mid);
+            order_run(mid,end);
+            auto l=data, r=mid;
+            for (i32 j=0;j<k;++j) {
+                const auto& a=(l==mid || (r!=end && before(*r,*l))) ? *r++ : *l++;
+                const i64 dest=q*k+j;
+                out->block[dest]=a.block; out->target[dest]=a.target; out->value[dest]=a.value;
+                if (targets>=0) { out->hi[dest]=a.hi; out->lo[dest]=a.lo; }
+            }
+        }
+    }
+    return !failed;
 }

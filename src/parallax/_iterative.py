@@ -831,13 +831,12 @@ def build_blastp_round_profiles_columnar(
     blk_toff = [np.ascontiguousarray(b.t_offsets, dtype=np.int64) for b in idx.blocks]
     qh0_all, qh1_all = q_digests_u64
 
-    # Seed choice depends only on scores, identities and target names. Resolve
-    # it before looking at any alignment coordinates. Queries with decimal or
-    # name ties use the same stable Python resolver as multi-block indexes.
+    # No traceback is used for seed ranking. Only unsupported or ambiguous
+    # decimal tiers need to run through the Python resolver below.
     from ._host_arrays import profile_seed_rows
-    simple = len(blk_digs) == 1 and not excl_self_name
-    picked = (profile_seed_rows(fpq, fpt, f_ev, f_bits, blk_digs[0], q_digests_u64,
-                                MAX_PROFILE_SEEDS, inclusion_evalue, all_names[0]) if simple else None)
+    picked = (profile_seed_rows(fpq, fpt, f_ev, f_bits, blk_digs, q_digests_u64,
+                                MAX_PROFILE_SEEDS, inclusion_evalue, all_names, b_ids_arr)
+              if not excl_self_name else None)
     ord_q = np.argsort(fpq, kind="mergesort") if picked is None else None
     fpq_s = fpq[ord_q] if ord_q is not None else fpq
     limits = np.searchsorted(fpq_s, np.arange(Nq+1, dtype=np.int32))
@@ -869,7 +868,8 @@ def build_blastp_round_profiles_columnar(
         for ri in seed_rows_s.tolist():
             ev_f = max(0.0, float(f_ev[ri]))
             tier = (round(math.log10(max(1e-300, ev_f)), 6), -round(float(f_bits[ri]), 5))
-            if cutoff_tier is not None and tier > cutoff_tier:
+            # Raw E is monotone, not bits within one rounded log10 tier.
+            if cutoff_tier is not None and tier[0] > cutoff_tier[0]:
                 break
             bi_r = int(b_ids_arr[ri])
             lti = int(fpt[ri])
@@ -1115,6 +1115,41 @@ def _best_single_frame_mean_conf(
                 best_cf = ph_cf
     return best_cf
 
+def _trace_repairs(boxes, idx, models, off, aa, structure, alpha, bias, profiles,
+                   rvq_lut, q_gpu, use_gpu, tokens):
+    """A repaired strand is needed only while its group is retraced.
+
+    Keep the public strand numbers and the within-strand coordinates. Unused
+    strands occupy no space. Use these exact views for both device and host
+    fallbacks, so no full device replica survives into the next encoder call.
+    """
+    if use_gpu and q_gpu is not None:
+        import torch
+        rows = np.asarray(sorted({box[2] for block in boxes.values() for box in block}))
+        count = off[rows+1] - off[rows]
+        starts = np.zeros_like(off)
+        starts[rows+1] = count
+        np.cumsum(starts, out=starts)
+        source = np.arange(starts[-1]) + np.repeat(off[rows]-starts[rows], count)
+        off, aa, structure = starts, aa[source], structure[source]
+        alpha, bias, profiles = alpha[source], bias[source], profiles[source]
+        dev = q_gpu['q_aa'].device
+        columns = {'s_offsets': off, 'q_aa': aa, 'q_3di': structure,
+                   'q_alpha': alpha, 'q_bias': bias, 'q_3di_prof': profiles}
+        if tokens is not None:
+            selected = {key: tokens[key][source] for key in ('q_z_i8', 'q_phi_u8', 'q_tok_bias_u8')}
+            tokens = {**tokens, **selected}
+            if 'q_z_i8' in q_gpu:
+                columns.update(selected)
+        q_gpu = {**q_gpu, **{name: torch.from_numpy(array).to(dev)
+                            for name, array in columns.items()}, '_host_tok': tokens}
+    return _run_box_tracebacks_by_block(
+        boxes, idx, models, off, aa, structure, alpha, bias, profiles,
+        CALIBRATED_GO_J, CALIBRATED_GE_J, CALIBRATED_FS_J, CALIBRATED_STOP_PEN, 3, rvq_lut,
+        q_gpu=q_gpu, use_gpu=use_gpu, q_tok_p3=tokens,
+    )
+
+
 def build_blastx_round_profiles(
     active_q_indices: list[int],
     merged_hits: list[list[dict]],
@@ -1213,7 +1248,7 @@ def build_blastx_round_profiles(
             for h in st_raw:
                 ev_f = max(0.0, float(h["evalue"]))
                 tier = (round(math.log10(max(1e-300, ev_f)), 6), -round(float(h["bitscore"]), 5))
-                if cut_bx is not None and tier > cut_bx:
+                if cut_bx is not None and tier[0] > cut_bx[0]:
                     break
                 bi_r, _ = blocks_by_id[int(h["block_id"])]
                 lti = int(h["loc_ti"])
@@ -1363,7 +1398,6 @@ def build_blastx_round_profiles(
     q_enc_base = q_enc_0
     q_alpha_rep = None
     q_bias_rep = None
-    q_gpu_rep = None
     q_tok_rep = None
     base_copied = False
     can_repair = (
@@ -1434,7 +1468,7 @@ def build_blastx_round_profiles(
                 rep_seqs = [it_r[5] for it_r in rep_candidates]
                 _rep_tok_out: dict = {}
                 _use_tm_rep = (_tm_bx_r is not None and _tm_bx_r.supports_runner(runner))
-                _rep_tok_kw = {"tok_manifold": _tm_bx_r, "tok_out": _rep_tok_out, "need_tok_query_z": True} if _use_tm_rep else {}
+                _rep_tok_kw = {"tok_manifold": _tm_bx_r, "tok_out": _rep_tok_out, "need_tok_query_z": True, "need_tok_codes": False} if _use_tm_rep else {}
                 s3_r, _, cf_r, _, _, prof_r = runner.encode_aa_list(
                     rep_seqs, need_pssm=False, need_pooled=False,
                     need_3di_prof=True, need_top2_conf=True, single_seq_batches=True,
@@ -1470,20 +1504,6 @@ def build_blastx_round_profiles(
                                 "q_phi_u8": q_tok_0["q_phi_u8"].copy(),
                                 "q_tok_bias_u8": q_tok_0["q_tok_bias_u8"].copy(),
                             }
-                        if use_gpu and q_gpu is not None:
-                            import torch
-                            q_gpu_rep = {
-                                **q_gpu,
-                                "q_3di": q_gpu["q_3di"].clone(),
-                                "q_3di_prof": q_gpu["q_3di_prof"].clone(),
-                                "q_alpha": q_gpu["q_alpha"].clone(),
-                                "q_bias": q_gpu["q_bias"].clone(),
-                            }
-                            if q_tok_rep is not None and "q_z_i8" in q_gpu:
-                                q_gpu_rep["q_z_i8"] = q_gpu["q_z_i8"].clone()
-                                q_gpu_rep["q_phi_u8"] = q_gpu["q_phi_u8"].clone()
-                                q_gpu_rep["q_tok_bias_u8"] = q_gpu["q_tok_bias_u8"].clone()
-                                q_gpu_rep["_host_tok"] = q_tok_rep
                     dirty_osis: set[int] = set()
                     retrace_ai_his: set[tuple[int, int]] = set()
                     for ai_f, qi_f, sb_f, kept_ids_f, st_qpos, s3_k, cf_k, pr_k, z_k in accepted_rep:
@@ -1530,17 +1550,6 @@ def build_blastx_round_profiles(
                             )
                             q_tok_rep["q_phi_u8"][ss0_d:ss1_d] = sub_tok["q_phi_u8"]
                             q_tok_rep["q_tok_bias_u8"][ss0_d:ss1_d] = sub_tok["q_tok_bias_u8"]
-                        if q_gpu_rep is not None:
-                            import torch
-                            dev_g = q_gpu_rep["q_3di"].device
-                            q_gpu_rep["q_3di"][ss0_d:ss1_d].copy_(torch.from_numpy(q_3di_base[ss0_d:ss1_d]).to(dev_g))
-                            q_gpu_rep["q_3di_prof"][ss0_d:ss1_d].copy_(torch.from_numpy(q_prof_base[ss0_d:ss1_d]).to(dev_g))
-                            q_gpu_rep["q_alpha"][ss0_d:ss1_d].copy_(torch.from_numpy(q_alpha_rep[ss0_d:ss1_d]).to(dev_g))
-                            q_gpu_rep["q_bias"][ss0_d:ss1_d].copy_(torch.from_numpy(q_bias_rep[ss0_d:ss1_d]).to(dev_g))
-                            if q_tok_rep is not None and "q_z_i8" in q_gpu_rep:
-                                q_gpu_rep["q_z_i8"][ss0_d:ss1_d].copy_(torch.from_numpy(q_tok_rep["q_z_i8"][ss0_d:ss1_d]).to(dev_g))
-                                q_gpu_rep["q_phi_u8"][ss0_d:ss1_d].copy_(torch.from_numpy(q_tok_rep["q_phi_u8"][ss0_d:ss1_d]).to(dev_g))
-                                q_gpu_rep["q_tok_bias_u8"][ss0_d:ss1_d].copy_(torch.from_numpy(q_tok_rep["q_tok_bias_u8"][ss0_d:ss1_d]).to(dev_g))
 
                     sub_boxes_by_bi: dict[int, list[tuple]] = {}
                     for bi_k, blist in boxes.items():
@@ -1548,11 +1557,9 @@ def build_blastx_round_profiles(
                         if sub_l:
                             sub_boxes_by_bi[bi_k] = sub_l
                     if sub_boxes_by_bi:
-                        tr_rep_idx, fp_rep = _run_box_tracebacks_by_block(
-                            sub_boxes_by_bi, idx, models,
-                            s_off_0, q_aa_0, q_3di_base, q_alpha_rep, q_bias_rep, q_prof_base,
-                            CALIBRATED_GO_J, CALIBRATED_GE_J, CALIBRATED_FS_J, CALIBRATED_STOP_PEN, 3, rvq_lut_bx,
-                            q_gpu=q_gpu_rep, use_gpu=use_gpu, q_tok_p3=(q_tok_rep if q_tok_rep is not None else q_tok_0),
+                        tr_rep_idx, fp_rep = _trace_repairs(
+                            sub_boxes_by_bi, idx, models, s_off_0, q_aa_0, q_3di_base, q_alpha_rep,
+                            q_bias_rep, q_prof_base, rvq_lut_bx, q_gpu, use_gpu, q_tok_rep,
                         )
                         base_p_off = len(pools)
                         pools.extend(fp_rep)
@@ -1572,7 +1579,6 @@ def build_blastx_round_profiles(
         for nsi_r, rp_pos in wave_rep_pos.items():
             act_upd_mask[int(s_off_act[nsi_r]) + rp_pos] = 1
         del jobs, traced, pools
-    del q_gpu_rep
 
     # Exact unbeatable-pair skip set per block for blastx: ((ai << 1) | sb) << 32 | ti
     bx_skip_lists: dict[int, list[int]] = {}
@@ -1587,6 +1593,13 @@ def build_blastx_round_profiles(
             for s_it in sds_s:
                 if s_it[5] == sb_s:
                     bx_skip_lists.setdefault(s_it[2], []).append(hi_prefix | int(s_it[3]))
+            if hasattr(merged_hits, 'skip_groups'):
+                groups = merged_hits.skip_groups(qi_s, sb_s, float(n_rounds_total), gfl_s)
+                if groups is not None:
+                    for block_id, skip in groups:
+                        bi_h = blocks_by_id[int(block_id)][0]
+                        bx_skip_lists.setdefault(bi_h, []).extend(hi_prefix | t for t in skip.tolist())
+                    continue
             if hasattr(merged_hits, 'skip_targets'):
                 skip = merged_hits.skip_targets(qi_s, sb_s, float(n_rounds_total), gfl_s)
                 bx_skip_lists.setdefault(0, []).extend(hi_prefix | t for t in skip.tolist())

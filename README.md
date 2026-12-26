@@ -3,7 +3,7 @@
 [![PyPI](https://img.shields.io/pypi/v/parallax-align.svg)](https://pypi.org/project/parallax-align/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/downloads/)
-[![Release](https://img.shields.io/badge/release-v1.0.0-green.svg)](https://github.com/openevidence/parallax/releases/tag/v1.0.0)
+[![Release](https://img.shields.io/badge/release-v1.0.1-green.svg)](https://github.com/openevidence/parallax/releases/tag/v1.0.1)
 [![Paper PDF (v0.2.0 preprint)](https://img.shields.io/badge/Paper_PDF-v0.2.0_preprint-b31b1b.svg)](https://github.com/openevidence/parallax/blob/main/paper/PARALLAX.pdf)
 
 **PARALLAX** is a **zero-tuning-knob** structural–evolutionary sequence aligner for **`blastx`**, **`blastp`**, **`tblastn`**, and **`tblastx`**. It writes standard 12-column BLAST tabular (`outfmt 6`) output from one default, plus an explicit zero-neural **`--fast`** CPU mode and prebuilt database downloads (`parallax download-db`).
@@ -22,7 +22,26 @@ pip install parallax-align
 
 ---
 
-## What's New in v1.0.0
+## What's New in v1.0.1
+
+- **2.14x Faster 558k Swiss-Prot `blastp` & 1.61x Faster *Sulfolobus* `blastx` Under 4.7 GiB VRAM (`ABI 20/8/11`):** Resident-profile token streaming, L2-derived wave sizing, skewed 5-bit direction tapes, and fused `Walk` witnesses cut 10k × 558k CLI runtime from 150.09 s to **70.12 s** (warm repeat 116.42 → **56.21 s**, 2.07x) and peak GPU VRAM from 5,845 to **4,687 MiB** (4.58 GiB), while cutting *Sulfolobus* CDS × 558k CLI runtime from 113.01 s to **70.27 s** (warm repeat 94.49 → **56.96 s**, 1.66x) and peak GPU VRAM from 7,347 to **4,799 MiB** (4.69 GiB).
+- **Query-Directed Multi-Million-Target GPU Prefilter & Zero-Copy `NameColumn`:** Single-pass GPU row identification and posting census, query-directed ranked posting projection, adjacent posting-run deduplication, and immutable UTF-8 `NameColumn` byte tapes accelerate 200q × 10,055,898-target (3.67B AA) `blastp -n 2` from 180.61 s to **150.04 s** (1.20x) while cutting host RSS by **678.7 MB** (8,721.0 → 8,042.3 MB).
+- **100% SHA-256 Bit-Exact Parity, Rounded-Tier Seed Fix & Full Verification:** All 26 paired H100 runs (558k CLI, 10.06M CLI, 6/6 SCOPe40/CATH40 1.15x–1.78x faster, and all 5/5 null classes including 0/0/0/0 across 11k / 68k / 558k / 1.12M IID scale targets) are 100% SHA-256 bit-exact to v1.0.0. Includes the rounded-`log10(E)` Pass-2 seed tier fix, a concise `stderr` notice when searching pre-v1.0.0 `.pxdb` indexes (silenced by `--quiet`), and 461 passed, 1 skipped outside-cwd GPU pytest.
+
+### v1.0.1 Paired Speed, VRAM & Bit-Exactness Summary (H100, vs. v1.0.0)
+
+| Benchmark | v1.0.0 | v1.0.1 | Speedup / Delta |
+|---|---:|---:|---|
+| 10k × 558k Swiss-Prot `blastp -n 2` CLI wall | 150.088 s | 70.122 s | 2.14x faster, SHA-256 bit-exact |
+| 10k × 558k Swiss-Prot `blastp -n 2` CLI VRAM | 5845 MiB | 4687 MiB | -1158 MiB (-19.8%, 4.58 GiB) |
+| *Sulfolobus* CDS × 558k `blastx -n 2` CLI wall | 113.014 s | 70.274 s | 1.61x faster, SHA-256 bit-exact |
+| *Sulfolobus* CDS × 558k `blastx -n 2` CLI VRAM | 7347 MiB | 4799 MiB | -2548 MiB (-34.7%, 4.69 GiB) |
+| 200q × 10.06M-target `blastp -n 2` CLI wall | 180.608 s | 150.043 s | 1.20x faster, -678.7 MB RSS, exact |
+| Standard SCOPe40 `blastp -n 2` wall | 4.569 s | 2.571 s | 1.78x faster, SHA-256 bit-exact |
+| Standard CATH40 `blastp -n 2` wall | 3.262 s | 2.455 s | 1.33x faster, SHA-256 bit-exact |
+| Standard CATH40 full CDS `blastx -n 2` wall | 9.120 s | 7.344 s | 1.24x faster, SHA-256 bit-exact |
+
+### Highlights from v1.0.0
 
 - **Dual-Scale Structural-Token Homology Manifold (`ABI 19/7/11`):** Pairs PARALLAX's 256-centroid Hellinger posterior-3Di quantizer (1 B/res) with a 4×256 product-quantized 64-D ProstT5 structural-token manifold (4 B/res) and symmetric Karlin-Altschul self-bias, fitted strictly on sequence-disjoint globular proteins (0 exact, 0 >=15-AA substring, and 0 >=30% SeqID overlaps with all 48,268 open benchmark sequences) and quantized via row-local fixed-order binary32 Triton kernels for byte-exact `--resume` repartitioning.
 - **6-for-6 Remote Homology Breakthrough Across Both Strict Disjoint <=30% & Standard Suites:** On strict family-disjoint <=30% SeqID benchmarks, v1.0.0 lifts Mean6 SF AUC1 from 0.4552 to **0.4773** (+2.21 pp) and Mean6 F1@1e-3 from 0.6476 to **0.6652** (+1.76 pp) while cutting decoy false calls 87.0% (23 → **3**). On standard open benchmarks, Mean6 SF AUC1 rises from 0.5100 to **0.5313** (+2.13 pp), Mean6 F1@1e-3 rises from 0.8524 to **0.8626** (+1.03 pp), and decoys drop 61.9% (21 → **8**).
@@ -484,7 +503,7 @@ hits = parallax.search("reads.fna", idx, out_tsv="hits.tsv", genetic_code=1)
   author  = {Tarashansky, Alexander},
   title   = {PARALLAX: Zero-Tuning Structural-Evolutionary Sequence Alignment},
   year    = {2026},
-  version = {1.0.0},
+  version = {1.0.1},
   url     = {https://github.com/openevidence/parallax},
   license = {MIT}
 }

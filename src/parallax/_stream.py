@@ -172,3 +172,98 @@ def unique_pairs(q, t, skip_keys, dev):
         unique = unique[exclude[pos] != unique]
     columns = torch.stack(((unique >> 32).int(), unique.int())).cpu().numpy()
     return columns[0], columns[1]
+
+
+def unique_rows(fields, dev):
+    """First occurrence of each nonnegative compound key, in key order.
+
+    A stable signed radix sort can replace the full lexicographic permutation
+    when the fields fit in 63 bits. Never discard high bits or leading ties.
+    """
+    if not len(fields[0]):
+        return np.empty(0, dtype=np.int64)
+    if dev is not None:
+        bits = [int(k.max()).bit_length() for k in fields]
+        if sum(bits) < 64 and all(k.min() >= 0 for k in fields):
+            try:
+                key = torch.zeros(len(fields[0]), device=dev, dtype=torch.int64)
+                for field, width in zip(fields,bits):
+                    key.bitwise_left_shift_(width)
+                    key.bitwise_or_(torch.from_numpy(field).to(dev, non_blocking=True))
+                keys, perm = key.sort(stable=True)
+                keep = torch.ones_like(keys, dtype=torch.bool)
+                keep[1:] = keys[1:] != keys[:-1]
+                return perm[keep].cpu().numpy()
+            except torch.cuda.OutOfMemoryError:
+                pass
+    order = np.lexsort(fields[::-1])
+    keep = np.zeros(len(order),dtype=bool)
+    keep[0] = True
+    for x in fields:
+        sorted_column = x[order]
+        keep[1:] |= sorted_column[1:] != sorted_column[:-1]
+    return order[keep]
+
+
+from contextlib import contextmanager
+from contextvars import ContextVar
+
+
+# Only scalar geometry is shared between the phases of this call. Do not
+# retain logits, posting tables, hits or device arrays across blocks.
+geometry = ContextVar('search_geometry', default=None)
+
+
+@contextmanager
+def query_plan():
+    scope = geometry.set({})
+    try:
+        yield
+    finally:
+        geometry.reset(scope)
+
+
+class _Surveyed(dict):
+    """A current block loaded straight from the surveyed index."""
+    def __init__(self, block, values):
+        super().__init__(values)
+        params, masks, off, aa, state = block._census
+        if block.t_offsets is off and block.t_aa is aa and block.t_3di is state:
+            self.counted = params, masks
+
+
+def staged_blocks(index, device, models):
+    """Copy at most one next interval, only in place of released model weights."""
+    blocks = index.blocks
+    is_cuda = device is not None and torch.device(device).type == "cuda"
+    surveyed = all(getattr(b, '_census', None) is not None for b in blocks)
+    if (not is_cuda or getattr(models, 'runner', None) is not None or not surveyed):
+        for b in blocks:
+            data = b._seed_store(device, models=models) if device is not None else None
+            yield b, (_Surveyed(b, data) if (data is not None and getattr(b, '_census', None) is not None) else data)
+        return
+    from concurrent.futures import ThreadPoolExecutor
+    dev = torch.cuda.current_device() if torch.device(device).index is None else torch.device(device).index
+    worker = torch.cuda.Stream(device=dev)
+    current = torch.cuda.current_stream(dev)
+
+    def upload_next(b):
+        with torch.cuda.device(dev), torch.cuda.stream(worker):
+            store = b._seed_store(worker.device)
+            worker.synchronize()
+            return store
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = None
+        for k, b in enumerate(blocks):
+            data = None if pending is None else pending.result()
+            pending = None
+            if data is None:
+                data = b._seed_store(device, models=models)
+            else:
+                for column in data.values():
+                    column.record_stream(current)
+            if k+1 < len(blocks):
+                pending = pool.submit(upload_next, blocks[k+1])
+            yield b, (_Surveyed(b, data) if data is not None else None)
+            del data

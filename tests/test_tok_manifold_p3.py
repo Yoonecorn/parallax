@@ -1,4 +1,4 @@
-"""Unit, parity, sharding, and backward-compatibility tests for P3-tok v2 (ABI 19)."""
+"""Unit, parity, sharding, and backward-compatibility tests for P3-tok v2 (ABI 20)."""
 from __future__ import annotations
 
 import json
@@ -16,8 +16,8 @@ from parallax._tok_manifold import UniversalTokenManifold, _DEFAULT_NPZ, load_de
 from parallax.tables import BLOSUM62_NATS, MAT3DI_NATS
 
 
-def test_abi19_and_universal_token_manifold_v2_invariants():
-    assert NATIVE_ABI_VERSION == 19
+def test_abi20_and_universal_token_manifold_v2_invariants():
+    assert NATIVE_ABI_VERSION == 20
     assert _DEFAULT_NPZ.is_file(), f"Missing {_DEFAULT_NPZ}"
     raw_d = np.load(_DEFAULT_NPZ, allow_pickle=False)
     assert "mu_self_bg" not in raw_d.files
@@ -301,3 +301,52 @@ def test_tok_v2_multistripe_border_width_gpu_vs_cpu_parity():
             n_b = int(bc_c[k_b])
             assert np.array_equal(bq_c[bo_c[k_b]:bo_c[k_b]+n_b], bq_g[bo_g[k_b]:bo_g[k_b]+n_b])
             assert np.array_equal(bt_c[bo_c[k_b]:bo_c[k_b]+n_b], bt_g[bo_g[k_b]:bo_g[k_b]+n_b])
+
+
+def test_legacy_pxdb_stderr_notice_respects_quiet(tmp_path, capsys):
+    """Pre-v1.0.0 indexes without dual-scale tokens emit one notice when quiet=False and stay silent when quiet=True."""
+    from parallax import engine, modes
+    from parallax._tok_manifold import load_default_token_manifold
+
+    class _StubModels:
+        device = "cpu"
+        tok_manifold = load_default_token_manifold()
+        fold_manifold = None
+        c_cal = 0.65
+        w_3di_max = 1.0
+        cal_evo = cal_joint = cal_evo_blastp = cal_joint_blastp = None
+        t_min_conf = 0.0
+        def ensure_loaded(self): return None
+        m_eff_blastp = m_eff_blastx = 2.0
+        runner = None
+        rvq_cb = np.zeros((4, 16, 20), dtype=np.float32)
+
+    class _LegacyIdx(engine.ParallaxIndex):
+        def __init__(self): pass
+        n_targets = 1
+        total_aa = 10
+        format_version = 2
+        has_tok_store = False
+        blocks = []
+        index_dir = tmp_path
+        def check_model_compatibility(self, _models):
+            return None
+
+    q_empty = tmp_path / "empty.faa"
+    q_empty.write_text("")
+    m = _StubModels()
+    idx = _LegacyIdx()
+
+    modes.blastp(q_empty, idx, models=m, quiet=False)
+    err1 = capsys.readouterr().err
+    assert "lacks v1.0.0 dual-scale structural tokens" in err1
+
+    modes.blastp(q_empty, idx, models=m, quiet=True)
+    assert capsys.readouterr().err == ""
+
+    engine.search(q_empty, idx, models=m, quiet=False)
+    err2 = capsys.readouterr().err
+    assert "lacks v1.0.0 dual-scale structural tokens" in err2
+
+    engine.search(q_empty, idx, models=m, quiet=True)
+    assert capsys.readouterr().err == ""

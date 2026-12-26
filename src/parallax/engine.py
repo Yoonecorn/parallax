@@ -33,6 +33,7 @@ from pathlib import Path
 from typing import Iterator
 
 from . import _stream, _compact
+from ._host_arrays import NameColumn
 import numpy as np
 import torch
 
@@ -566,8 +567,7 @@ class ParallaxBlock:
 
         self.n_targets = len(self.t_offsets) - 1
         self.total_aa = int(self.t_offsets[-1]) if len(self.t_offsets) else 0
-        with (block_dir / "names.txt").open() as fh:
-            self.names = [key for line in fh if (key := line.strip())]
+        self._name_data = NameColumn.read(block_dir / "names.txt")
 
         pq_p = block_dir / "t_pq.npy"
         emb_p = block_dir / "t_emb_c.npy"
@@ -608,6 +608,18 @@ class ParallaxBlock:
 
         # Materialized contiguous host copies (lazy, for C++ ctypes calls on mmap views)
         self._host_contig: dict | None = None
+
+    @property
+    def names(self):
+        # Public callers can modify this list in place. Hand out the same
+        # list thereafter, including to internal users of this block.
+        if isinstance(self._name_data, NameColumn):
+            self._name_data = list(self._name_data)
+        return self._name_data
+
+    @names.setter
+    def names(self, value):
+        self._name_data = value
 
     def get_host_arrays(self) -> dict:
         if self._host_contig is None:
@@ -655,9 +667,8 @@ class ParallaxBlock:
         tm = load_default_token_manifold()
         c0 = tm.mu_conf_rev if tm is not None else 0.454634
         denom = max(0.05, float(c_cal) - c0)
-        ha = self._target_views()
-        toff = ha["t_offsets"]
-        t3 = ha["t_3di"]
+        toff = np.ascontiguousarray(self.t_offsets, dtype=np.int64)
+        t3 = np.ascontiguousarray(self.t_3di, dtype=np.uint8)
         c_lut = (_TCONF_SQRT_LUT.astype(np.float64) ** 2).astype(np.float32)
         nt = len(toff) - 1
         gate = np.ones(nt, dtype=np.float64)
@@ -1677,7 +1688,7 @@ def _encode_queries(
         nsub_arg = (W * 3) if need_pooled else 0
         _q_tok_d: dict = {}
         if need_3di_prof:
-            _q_tok_kw = {"tok_manifold": _tm_q, "tok_out": _q_tok_d, "need_tok_query_z": True} if _tm_q is not None else {}
+            _q_tok_kw = {"tok_manifold": _tm_q, "tok_out": _q_tok_d, "need_tok_query_z": True, "need_tok_codes": False} if _tm_q is not None else {}
             s3_t1, _, cf_l, _, sub_res, prof_l = _runner_q.encode_aa_list(
                 fr_aa, need_pssm=False, need_pooled=False,
                 sub_spans=spans_arg, n_sub_out=nsub_arg,
@@ -1962,6 +1973,7 @@ def _search_chunk_against_block(
     pass2_joint_only: bool = False,
     skip_keys: np.ndarray | None = None,
     retain_postings: bool = True,
+    preselected_tau: np.ndarray | None = None,
 ) -> list[list[dict]]:
     """Run one encoded query chunk against one mmap DB block; returns per-query list of surviving window hits."""
     Nq = len(qdata["q_names"])
@@ -2120,8 +2132,9 @@ def _search_chunk_against_block(
     sc_evo, sc_jnt = _score_pairs(pair_q, pair_t, pair_off, pair_len, False)
     t_accum["n_dp_pairs"] += len(pair_q)
 
-    if preselected is not None:
-        # Compute Bartlett tau_LR ONCE per unique window (instead of redundantly per pair!)
+    if preselected_tau is not None:
+        win_tau = preselected_tau
+    elif preselected is not None:
         win_tau = compute_tau_pairs_cpu(
             qdata["win_q_idx"], qdata["win_q_off"], qdata["win_q_len"], qdata["s_offsets"], qdata["q_aa"], False,
         )
@@ -2499,6 +2512,7 @@ def _search_chunk_against_block(
     return per_q_hits
 
 
+@_stream.query_plan()
 def search(
     query_fasta: str | Path,
     target_index: str | Path | ParallaxIndex,
@@ -2532,6 +2546,14 @@ def search(
         models = ParallaxModels(model_dir=model_dir, device=device, quiet=quiet)
     idx = target_index if isinstance(target_index, ParallaxIndex) else ParallaxIndex(target_index, _device=models.device)
     idx.check_model_compatibility(models)
+    if (not quiet and use_joint_channel and idx.n_targets > 0
+            and not getattr(idx, "has_tok_store", False)
+            and getattr(models, "tok_manifold", None) is not None):
+        print(
+            "[PARALLAX] Note: target index lacks v1.0.0 dual-scale structural tokens (running legacy 3Di scoring); "
+            "rebuild with `parallax makedb` for full v1.0.0 remote-homology sensitivity.",
+            file=sys.stderr,
+        )
     from ._execution import execution_index, prepare_inputs
     n_files = len(idx.blocks)
     cols = parse_outfmt(outfmt)
@@ -2647,6 +2669,24 @@ def search(
             if ov > best_ov:
                 best_ov = ov; best_li = li_m
         return best_li
+
+    def _merge_terminal(first, refined, ref, profile):
+        # Pack only after the last profile request. Until then the original
+        # block ids are needed by the scorer, traceback and window scheduler.
+        from ._host_arrays import merge_translated_hits_fast
+        merged = None
+        if isinstance(first, _compact.Chains):
+            merged = merge_translated_hits_fast(first, first, refined, ref, profile,
+                                                blk_digs[0], n_iters, e_work, k_work, eff_max_hsps)
+        elif isinstance(first, _compact.JoinedChains) and isinstance(refined, _compact.JoinedChains):
+            tables = _compact.pack_final((first, refined), idx.blocks)
+            if tables is not None:
+                a, b = tables
+                merged = merge_translated_hits_fast(a, a, b, ref, profile, a.block.digests(blk_digs),
+                                                    n_iters, e_work, k_work, eff_max_hsps)
+        if merged is not None:
+            return merged
+        return _merge_bx_pass2_hits(first, refined, ref, profile['loci_by_ai'], profile['self_digs_by_ai'])
 
     def _merge_bx_pass2_hits(
         r1_hits_by_q: list[list[dict]],
@@ -2775,8 +2815,7 @@ def search(
         _sp_g = choose_block_seed_params(idx.total_aa)
         sparse, dense = BlockTopK(k_sp_g), BlockTopK(k_dn_g)
         _ban_g = _get_ban_masks(idx, dev if use_gpu else None, models)
-        for blk in idx.blocks:
-            t_gpu_b = blk._seed_store(dev, models=models) if use_gpu else None
+        for blk, t_gpu_b in _stream.staged_blocks(idx, dev if use_gpu else None, models):
             ugb = use_gpu and (t_gpu_b is not None) and (qg_p is not None)
             csr_g_b = blk.get_gpu_csr(dev, seed_params=_sp_g, ban_masks=_ban_g, store=t_gpu_b, models=models, retain=False) if ugb else None
             if W_ch > 0 and blk.n_targets > 0:
@@ -2798,8 +2837,8 @@ def search(
             del t_gpu_b, csr_g_b
         g_sp_b, g_sp_t = sparse.result()
         g_dn_b, g_dn_t = dense.result()
+        _win_tau_g = compute_tau_pairs_cpu(qd_p["win_q_idx"], qd_p["win_q_off"], qd_p["win_q_len"], qd_p["s_offsets"], qd_p["q_aa"], False)
         if g_sp_t.size > 0 and g_sp_t.shape[1] > k_sp_init:
-            _win_tau_g = compute_tau_pairs_cpu(qd_p["win_q_idx"], qd_p["win_q_off"], qd_p["win_q_len"], qd_p["s_offsets"], qd_p["q_aa"], False)
             _fm_r = getattr(models, "fold_manifold", None)
             _has_fm_g = bool(use_joint_channel and use_dense_prefilter and _fm_r is not None and all(_fm_r.supports_block(_b0) for _b0 in idx.blocks))
             _bonf_g = _fm_r.corrob_cal(False)[2] if _has_fm_g else max(1.0, min(2.0, float(getattr(models, "m_eff_blastx", 2.0)) if use_joint_channel else 1.0))
@@ -2883,16 +2922,13 @@ def search(
             pq = qd_p["win_q_idx"][pw].astype(np.int32)
             po = qd_p["win_q_off"][pw].astype(np.int32)
             pl = qd_p["win_q_len"][pw].astype(np.int32)
-            ord_d = np.lexsort((po, pt, pq))
-            pw = pw[ord_d]; pq = pq[ord_d]; pt = pt[ord_d]; po = po[ord_d]; pl = pl[ord_d]
-            keep = np.empty(len(pq), dtype=bool); keep[0] = True
-            keep[1:] = (pq[1:] != pq[:-1]) | (pt[1:] != pt[:-1]) | (po[1:] != po[:-1])
+            keep = _stream.unique_rows((pq, pt, po), dev if use_gpu else None)
             bh = _search_chunk_against_block(
                 qd_p, qa_j_p, qa_p_p, qa_z_p, qb_p,
                 blk, idx, models, e_work, k_work,
                 use_joint_channel, use_dense_prefilter, use_layer2_comp, use_layer3_rev,
                 qg_p, use_gpu, t_accum,
-                preselected=(pw[keep], pq[keep], pt[keep], po[keep], pl[keep]),
+                preselected=(pw[keep], pq[keep], pt[keep], po[keep], pl[keep]), preselected_tau=_win_tau_g,
                 pass2_joint_only=pass2_joint_only,
                 skip_keys=(skip_by_bi.get(bi) if skip_by_bi is not None else None),
             )
@@ -2990,20 +3026,16 @@ def search(
             qg_a = _upload_q(qd_a, qa_j_a, qa_p_a, qb_a)
             round_m = _run_bx_pass_chunk(qd_a, qa_j_a, qa_p_a, qa_z_a, qb_a, qg_a, prev_by_bi=pr["prev_surv_by_bi"], pass2_joint_only=True, skip_by_bi=pr.get("skip_keys_by_bi"))
             del qg_a
-            packed = None
-            if isinstance(merged_hits, _compact.Chains):
-                from ._host_arrays import merge_translated_hits_fast
-                packed = merge_translated_hits_fast(r1_hits_by_q, merged_hits, round_m, ref_q, pr,
-                                                    blk_digs[0], n_iters, e_work, k_work, eff_max_hsps)
-            if packed is not None:
-                merged_hits = packed
-            else:
-                merged_hits = _merge_bx_pass2_hits(r1_hits_by_q, round_m, ref_q, pr["loci_by_ai"], pr["self_digs_by_ai"])
+            merged_hits = _merge_terminal(r1_hits_by_q, round_m, ref_q, pr)
             act_cand = ref_q
         return merged_hits
 
     def _emit_chunk(chained_all: list[list[dict]]):
         nonlocal n_hits_written
+        if isinstance(chained_all, _compact.JoinedChains) and not keep_lines_in_mem and cols == DEFAULT_OUTFMT_COLS:
+            packed = _compact.pack_final((chained_all,), idx.blocks)
+            if packed is not None:
+                chained_all = packed[0]
         if (isinstance(chained_all, _compact.Chains) and not keep_lines_in_mem
                 and cols == DEFAULT_OUTFMT_COLS):
             written = chained_all.write_default(out_tsv, out_fh, float(evalue), max_targets=(int(max_target_seqs) if int(max_target_seqs) < k_work else None))
@@ -3046,7 +3078,12 @@ def search(
         if not has_queries or not idx.blocks:
             pass
         else:
-            idx, prepared = prepare_inputs(idx, use_gpu, lambda: _encode_chunk(first[0]))
+            idx, prepared = prepare_inputs(
+                idx, use_gpu, lambda: _encode_chunk(first[0]),
+                device=models.device,
+                model=models if use_joint_channel else None,
+                profiles=n_iters > 1, dense=use_dense_prefilter,
+            )
         del first
         blocks_by_id = {b.block_id: bi for bi, b in enumerate(idx.blocks)}
         blk_digs = [get_block_digests(b) for b in idx.blocks] if (has_queries and n_iters > 1 and use_joint_channel) else []
@@ -3215,8 +3252,7 @@ def search(
                                     wh = (np.linalg.norm(wp, axis=2) > 1e-6).any(axis=1) if (use_dense_prefilter and use_joint_channel and len(wp) > 0) else np.zeros(0, dtype=bool)
                                     chunk_vws[ci] = np.nonzero(wh)[0] if len(wh) else np.empty(0, dtype=np.int64)
                             # Stage 1 (block-outer): prefilter ALL chunks against each block once!
-                            for bi, blk in enumerate(idx.blocks):
-                                t_gpu_b = blk._seed_store(dev, models=models) if use_gpu else None
+                            for bi, (blk, t_gpu_b) in enumerate(_stream.staged_blocks(idx, dev if use_gpu else None, models)):
                                 csr_g_b = blk.get_gpu_csr(dev, seed_params=_sp_g, ban_masks=_ban_g, store=t_gpu_b, models=models, retain=len(chunk_ids) > 1) if (use_gpu and t_gpu_b is not None) else None
                                 for ci in chunk_ids:
                                     qdata, q_alpha_joint, q_alpha_pref, q_alpha_zero, q_bias = _load_chunk_npz(prefix, ci)
@@ -3379,10 +3415,7 @@ def search(
                                     pq = qdata["win_q_idx"][pw].astype(np.int32)
                                     po = qdata["win_q_off"][pw].astype(np.int32)
                                     pl = qdata["win_q_len"][pw].astype(np.int32)
-                                    ord_d = np.lexsort((po, pt, pq))
-                                    pw = pw[ord_d]; pq = pq[ord_d]; pt = pt[ord_d]; po = po[ord_d]; pl = pl[ord_d]
-                                    keep = np.empty(len(pq), dtype=bool); keep[0] = True
-                                    keep[1:] = (pq[1:] != pq[:-1]) | (pt[1:] != pt[:-1]) | (po[1:] != po[:-1])
+                                    keep = _stream.unique_rows((pq, pt, po), dev if use_gpu else None)
                                     q_gpu = _upload_q(qdata, q_alpha_joint, q_alpha_pref, q_bias)
                                     if skip_by_ci_bi == "disk":
                                         _sk_p = td / f"sk_{prefix}_{bi:04d}_{ci:06d}.npy"
@@ -3597,7 +3630,8 @@ def search(
                             if ci in pr_meta_by_ci:
                                 ref_q_ci, loci_ci, sdigs_ci = pr_meta_by_ci.pop(ci)
                                 refined = _load_hits(hpfx, ci, pfx)
-                                _emit_chunk(_merge_bx_pass2_hits(first, refined, ref_q_ci, loci_ci, sdigs_ci))
+                                _emit_chunk(_merge_terminal(first, refined, ref_q_ci,
+                                                             dict(loci_by_ai=loci_ci, self_digs_by_ai=sdigs_ci)))
                                 del refined
                             else:
                                 _emit_chunk(first)

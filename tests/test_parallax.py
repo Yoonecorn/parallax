@@ -433,13 +433,13 @@ def test_issue2_symmetric_stop_penalty_across_all_kernels():
         rvq_cb, BLOSUM62_NATS, MAT3DI_NATS, 3.8, 0.55, 500.0, -1.8,
     )
     assert np.array_equal(tb_cpp[0], tb_cpp[1])
-    # Verify native ABI version == 7 guard when compiled native libraries are loaded!
+    # All loaded libraries must implement the current native ABI.
     import ctypes
     from parallax import dp as _pdp, prefilter as _ppf, evalue as _pev2
     for lib in (_pdp._DUAL_LIB, _pdp._CUDA_LIB, _ppf._FAST_PREF_LIB, _pev2._EV_CPP_LIB):
         if lib is not None:
             fn = lib.parallax_native_abi_version; fn.restype = ctypes.c_int32
-            assert int(fn()) == 19
+            assert int(fn()) == 20
     # Also verify CUDA DP stop-codon symmetry when GPU is available
     import torch
     if torch.cuda.is_available() and _pdp._CUDA_LIB is not None:
@@ -465,13 +465,13 @@ def test_issue3_offline_esm_from_config_zero_network():
 
 
 def test_native_loader_search_order_and_abi_guard():
-    """Verify _native_loader prioritizes user build-native over bundled _native/ and enforces ABI v8."""
+    """Verify _native_loader prioritizes user build-native over bundled _native/ and enforces the current ABI."""
     from parallax._native_loader import candidate_cpu_lib_paths, NATIVE_ABI_VERSION, load_native_cpu_lib, loaded_cpu_lib_path
     paths = candidate_cpu_lib_paths()
     assert len(paths) >= 2
     assert paths[0].parent.name == "parallax"
     assert paths[-1].parent.name == "_native"
-    assert NATIVE_ABI_VERSION == 19
+    assert NATIVE_ABI_VERSION == 20
     lib = load_native_cpu_lib()
     if lib is not None:
         assert loaded_cpu_lib_path() in paths

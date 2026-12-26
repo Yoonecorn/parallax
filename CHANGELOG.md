@@ -1,5 +1,25 @@
 # Changelog
 
+## [1.0.1] - 2026-12-26
+
+### Added & Changed
+- **Resident-Profile Token Streaming & Exact `Walk` Witness (`src/parallax/csrc/fsw3_dual_cuda.cu`, `src/parallax/dp.py`, `src/parallax/_tok_manifold.py`, `src/parallax/esm3di.py` — `NATIVE_ABI_VERSION = 20`):**
+  - Replaces fixed-size token wave slicing with L2-derived wave capacity, packetized `float4`/`float2` LUT layouts with neutral leading padding, skewed 5-bit direction tapes for frameshift traceback and box-column extraction, fused two-channel scoring with compact 12-byte `Walk` witnesses, host-leased `q_z_i8`, and skipping unused target token quantization during query encoding.
+  - Cuts 10k × 558k Swiss-Prot `blastp -n 2` CLI wall time **2.14x** (150.09 → 70.12 s; warm repeat 116.42 → 56.21 s, **2.07x**) while lowering peak CLI GPU VRAM 19.8% (5,845 → 4,687 MiB, 4.58 GiB) and host RSS 202.5 MB (9,603.1 → 9,400.6 MB).
+  - Cuts *Sulfolobus* CDS × 558k `blastx -n 2` CLI wall time **1.61x** (113.01 → 70.27 s; warm repeat 94.49 → 56.96 s, **1.66x**) while lowering peak CLI GPU VRAM 34.7% (7,347 → 4,799 MiB, 4.69 GiB) and host RSS 256.7 MB (9,018.9 → 8,762.3 MB).
+  - Accelerates all 6/6 standard SCOPe40 and CATH40 suites 1.15x–1.78x (SCOPe40 `blastp` 4.57 → 2.57 s, CATH40 `blastp` 3.26 → 2.46 s, CATH40 full CDS 9.12 → 7.34 s) with 100% SHA-256 bit-exact output across all 26 paired runs.
+- **Query-Directed GPU Prefilter, Zero-Copy `NameColumn` & Exact Ordered Reductions (`src/parallax/_summary.py`, `src/parallax/prefilter.py`, `src/parallax/_host_arrays.py`, `src/parallax/_execution.py`, `src/parallax/_stream.py`, `src/parallax/_compact.py`, `src/parallax/_fold_manifold.py`, `src/parallax/csrc/host_arrays.cpp` — `ARRAYS_ABI_VERSION = 8`):**
+  - Adds single-pass GPU BLAKE2b row identification and global posting census (`_summary.py`), query-directed ranked posting projection (`_projected_csr`), byte-verified adjacent posting-run deduplication (`_posting_runs`), immutable UTF-8 `NameColumn` byte tapes, OpenMP `parallax_select_rows` / `parallax_strict_label_order`, and terminal `_Subjects`/`pack_final` block reductions.
+  - Speeds up 200-query × 10,055,898-target (3.67B AA, 18-block) `blastp -n 2` 1.20x (180.61 → 150.04 s) while reducing host RSS 678.7 MB (8,721.0 → 8,042.3 MB), 100% SHA-256 bit-exact.
+- **Rounded-Tier Profile Seed Fix & Legacy Index Ergonomics (`src/parallax/_iterative.py`, `src/parallax/csrc/host_arrays.cpp`, `src/parallax/modes.py`, `src/parallax/engine.py`):**
+  - Fixes Pass-2 profile seed collection to finish each full rounded `log10(E)` tier before stopping so higher-bitscore hits within the same rounded E-value tier are never dropped.
+  - Emits one concise `stderr` notice when searching a pre-v1.0.0 `.pxdb` index without dual-scale structural tokens (silenced cleanly by `--quiet`), and guards all OpenMP pragmas with `#ifdef _OPENMP` for zero-warning no-OpenMP and Clang builds.
+
+### Verification (Direct Paired H100 vs. v1.0.0 & L40S Full Pytest, `benchmarks/v101_paired_summary.json`)
+- **Bit-Exactness:** 26/26 paired CLI and in-process runs (including 10k × 558k, *Sulfolobus* × 558k, 200q × 10.06M, 6/6 SCOPe40/CATH40, and all null suites) are 100% SHA-256 bit-exact to v1.0.0.
+- **All 5/5 Mandatory Null Classes:** 100% identical to v1.0.0 (Class-4 `1k realQ → 100k revT`: 0/0; Class-1 vs. 558k: `dinuc` 0/0, `lowcomp` 0/0, `rev_sprot.faa` 0/0, `rev_sprot.fna` 1/0, `hg38` 706/687; Class-2 query/target order & `-k` 10 vs. 1000: 0 mismatches; Class-3 5 seeds: 0 flips; Class-5 4-size IID scale null across 11k / 68k / 558k / 1,117,322 targets: 0/0/0/0).
+- **Test & Build Gates:** 461 passed, 1 skipped outside-cwd L40S GPU pytest; CPU wave-split PASS; 9/9 strict C++ compiles (`g++ -fopenmp`, `g++` no-OpenMP, `clang++` `-Wall -Wextra -Werror`); real CPU-only `torch 2.16.0+cpu` outside-cwd pytest PASS (`ABI 20/8/11`).
+
 ## [1.0.0] - 2026-12-26
 
 ### Added & Changed

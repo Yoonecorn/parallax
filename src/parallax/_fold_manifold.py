@@ -334,6 +334,27 @@ def fit_universal_pq_fr_whitener(
     }
 
 
+def _digest_order(h0, h1, dev):
+    """Stable descending rank of unsigned 128-bit keys, in original row order."""
+    n = len(h0)
+    if dev.type == 'cuda' and all(x.dtype == np.uint64 and x.ndim == 1 and x.flags.c_contiguous for x in (h0, h1)):
+        try:
+            # XOR the sign bit to use ordinary signed int64 order.
+            a, b = (torch.tensor(x.view(np.int64), device=dev).bitwise_xor_(-(1 << 63)) for x in (h0, h1))
+            low = torch.argsort(b, stable=True)
+            ids = low[torch.argsort(a[low], stable=True)]
+            inv_rank = torch.empty(n, dtype=torch.int32, device=dev)
+            inv_rank[ids] = torch.arange(n-1, -1, -1, dtype=torch.int32, device=dev)
+            return inv_rank
+        except torch.cuda.OutOfMemoryError:
+            pass
+        torch.cuda.empty_cache()
+    order = np.lexsort((h1, h0))
+    ranks = np.empty(n, dtype=np.int32)
+    ranks[order] = np.arange(n-1, -1, -1, dtype=np.int32)
+    return torch.from_numpy(ranks).to(dev)
+
+
 class UniversalFoldManifold:
     """CPU & GPU compatible Universal PQ-64 Fisher-Rao Midpoint + 3-Channel Corroboration engine."""
 
@@ -425,14 +446,22 @@ class UniversalFoldManifold:
             m_off = (torch.arange(M, device=dev, dtype=torch.int64) * K).unsqueeze(0)
             cb_flat = cb.reshape(M * K, ds)
             N = int(tpq_u8.shape[0])
-            r_T = torch.empty(N, dtype=torch.float32, device=dev)
-            CHUNK = 32768
-            for s in range(0, N, CHUNK):
-                e = min(N, s + CHUNK)
-                codes = tpq_u8[s:e].to(torch.int64)
-                xb = cb_flat[(codes + m_off).reshape(-1)].reshape(e - s, self.dim)
-                wb = self._apply_w_torch(xb, dt)
-                r_T[s:e] = torch.clamp(torch.linalg.norm(wb, dim=1), min=1e-6)
+            from ._stream import geometry
+            rows = geometry.get() if dev.type == 'cuda' and getattr(blk, '_census', None) is not None else None
+            key = self, dev, blk
+            if rows is not None and key in rows:
+                r_T = torch.from_numpy(rows[key]).to(dev)
+            else:
+                r_T = torch.empty(N, dtype=torch.float32, device=dev)
+                CHUNK = 32768
+                for s in range(0, N, CHUNK):
+                    e = min(N, s + CHUNK)
+                    codes = tpq_u8[s:e].to(torch.int64)
+                    xb = cb_flat[(codes + m_off).reshape(-1)].reshape(e - s, self.dim)
+                    wb = self._apply_w_torch(xb, dt)
+                    r_T[s:e] = torch.clamp(torch.linalg.norm(wb, dim=1), min=1e-6)
+                if rows is not None:
+                    rows[key] = r_T.cpu().numpy()
             cache[bkey] = {"cb": cb, "cb_flat": cb_flat, "m_off": m_off, "tpq_u8": tpq_u8, "r_T": r_T, "inv_r_T": 1.0 / r_T}
         return dev, dt, cache[bkey]
 
@@ -574,10 +603,7 @@ class UniversalFoldManifold:
             h0_b, h1_b = blk_digs
             dig_key = (id(h0_b), id(h1_b), N)
             if bg.get("dig_key") != dig_key:
-                ord_d = np.lexsort((h1_b, h0_b))
-                inv_r = np.empty(N, dtype=np.int32)
-                inv_r[ord_d] = np.arange(N - 1, -1, -1, dtype=np.int32)
-                bg["dig_inv_rank"] = torch.from_numpy(inv_r).to(dev)
+                bg["dig_inv_rank"] = _digest_order(h0_b, h1_b, dev)
                 bg["dig_key"] = dig_key
             inv_rank_d = bg["dig_inv_rank"]
 

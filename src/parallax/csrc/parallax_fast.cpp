@@ -62,7 +62,7 @@ static constexpr float TCONF_SQRT_LUT[8] = {
 
 extern "C" {
 
-int32_t parallax_native_abi_version() { return 19; }
+int32_t parallax_native_abi_version() { return 20; }
 static float g_cpu_rvq_conf[8] = {1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
 static int32_t g_cpu_rvq_conf_q8[8] = {256, 256, 256, 256, 256, 256, 256, 256};
 
@@ -2338,10 +2338,14 @@ void compute_tok_self_bias_i8_w_cpp(
 ) {
     const int step = (stride == 1) ? 1 : 3;
     const int n_ph = (step == 1) ? 1 : 3;
+#ifdef _OPENMP
     #pragma omp parallel
+#endif
     {
         std::vector<int8_t> z_buf;
+#ifdef _OPENMP
         #pragma omp for schedule(dynamic, 32)
+#endif
         for (int64_t si = 0; si < N_seq; ++si) {
             const int64_t s0 = offsets[si];
             const int64_t s1 = offsets[si + 1];
@@ -2432,12 +2436,16 @@ void fsw3_tok_v2_dual_score_batch_cpp(
         cb_i8, c256_f32, exp_prof_lut, phi_t_lut8,
         w_tok, kappa_over_denom, psi_tok, 0
     };
+#ifdef _OPENMP
     #pragma omp parallel
+#endif
     {
         std::vector<float> buf;
         float row_p3[256];
         int32_t row_dot[1024];
+#ifdef _OPENMP
         #pragma omp for schedule(dynamic, 16)
+#endif
         for (int32_t p = 0; p < P; ++p) {
             const int32_t qi = pair_q[p], ti = pair_t[p];
             const int64_t qs = q_offsets[qi] + pair_q_off[p];
@@ -2816,12 +2824,16 @@ void fsw3_tok_v2_trace_box_columns_batch_cpp(
     static constexpr int32_t TB_SUPER = 4096;
     static constexpr int32_t TB_SINGLE = 2048;
 
+#ifdef _OPENMP
     #pragma omp parallel
+#endif
     {
         std::vector<float> ring_buf, l1_ckpts, l2_ckpts;
         std::vector<uint8_t> bt_strip;
 
+#ifdef _OPENMP
         #pragma omp for schedule(dynamic, 16)
+#endif
         for (int32_t p = 0; p < P; ++p) {
             out_counts[p] = 0;
             const int32_t qi = pair_q_idx[p], ti = pair_t_idx[p];

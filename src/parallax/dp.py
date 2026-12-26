@@ -670,9 +670,20 @@ if _cand_cu is not None:
         _CUDA_LIB.parallax_cuda_upload_tables.restype = ctypes.c_int
         if hasattr(_CUDA_LIB, "parallax_cuda_precompute_tok_v2_wave"):
             _CUDA_LIB.parallax_cuda_precompute_tok_v2_wave.argtypes = (
-                [ctypes.c_void_p, ctypes.c_int32] + [ctypes.c_void_p] * 5
+                [ctypes.c_int64, ctypes.c_int32] + [ctypes.c_void_p] * 5
             )
             _CUDA_LIB.parallax_cuda_precompute_tok_v2_wave.restype = ctypes.c_int
+            packet = getattr(_CUDA_LIB, 'parallax_cuda_profile_packets', None)
+            if packet:
+                packet.argtypes = [ctypes.c_int64, ctypes.c_int] + [ctypes.c_void_p]*5 + [ctypes.c_int]
+                packet.restype = ctypes.c_int
+        groups = getattr(_CUDA_LIB, 'parallax_cuda_query_groups', None)
+        if groups is not None:
+            groups.argtypes = [ctypes.c_int64]*3 + [ctypes.c_void_p]*8
+            groups.restype = ctypes.c_int
+            grow = _CUDA_LIB.parallax_cuda_expand_profile_rows
+            grow.argtypes = [ctypes.c_int] + [ctypes.c_void_p]*3
+            grow.restype = ctypes.c_int
         if hasattr(_CUDA_LIB, "parallax_cuda_set_rvq_conf_lut"):
             _CUDA_LIB.parallax_cuda_set_rvq_conf_lut.argtypes = [ctypes.c_void_p]
             _CUDA_LIB.parallax_cuda_set_rvq_conf_lut.restype = ctypes.c_int
@@ -696,6 +707,10 @@ if _cand_cu is not None:
             ctypes.c_void_p, ctypes.c_void_p,
         ]
         _CUDA_LIB.parallax_cuda_fsw3_dual.restype = ctypes.c_int
+        witness = getattr(_CUDA_LIB, 'parallax_cuda_score_witness', None)
+        if witness is not None:
+            witness.argtypes = _CUDA_LIB.parallax_cuda_fsw3_dual.argtypes + [ctypes.c_void_p]
+            witness.restype = ctypes.c_int
         if hasattr(_CUDA_LIB, "parallax_cuda_fsw3_transposed"):
             _CUDA_LIB.parallax_cuda_fsw3_transposed.argtypes = list(_CUDA_LIB.parallax_cuda_fsw3_dual.argtypes)
             _CUDA_LIB.parallax_cuda_fsw3_transposed.restype = ctypes.c_int
@@ -853,9 +868,6 @@ def compute_tok_self_bias_i8_cpu(
     return out
 
 
-_TOK_V2_WAVE_RES = 65536  # 16 MiB L2-resident f32 p3_lut256; PQ codebook (16 KB) lives in static SMEM
-
-
 class _CudaTokV2CtxC(ctypes.Structure):
     _fields_ = [
         ("q_p3_lut256", ctypes.c_void_p),
@@ -866,113 +878,62 @@ class _CudaTokV2CtxC(ctypes.Structure):
         ("t_p3_vq", ctypes.c_void_p),
         ("t_tok_pq4", ctypes.c_void_p),
         ("t_tok_bias_u8", ctypes.c_void_p),
-        ("pair_lut_off", ctypes.c_void_p),
+        ("q_lut_base_qp", ctypes.c_int64),
         ("phi_t_lut8", ctypes.c_float * 8),
         ("w_tok", ctypes.c_float),
         ("kappa_over_denom", ctypes.c_float),
         ("psi_tok", ctypes.c_float),
-        ("lut_stride", ctypes.c_int32),
         ("enabled", ctypes.c_int32),
     ]
 
 
-def _plan_tok_waves(r0_np: np.ndarray, r1_np: np.ndarray, max_wave_res: int = _TOK_V2_WAVE_RES):
-    """Pack only unique active query-residue spans into L2-resident waves (<= max_wave_res residues)
-    while preserving original LPTF pair order inside every wave (zero sparse gap waves, zero tail stalls).
+def _plan_tok_waves(r0_np: np.ndarray, r1_np: np.ndarray, max_wave_res: int):
+    """Partition pair query-residue intervals [r0, r1) into L2-resident waves (<= max_wave_res residues).
 
-    Returns `(perm, waves)` where `perm` is None when the whole batch fits in 1 wave, else an int64
-    permutation, and each entry of `waves` is `(p0, p1, active_qps_i64, pair_lut_off_i32)`.
+    Returns `(perm, waves)` where `perm` is None if already sorted by `r0`, else an int64 permutation,
+    and `waves` is a list of `(p0, p1, base_qp, wave_res)` covering `[0, len(r0_np))`.
     """
     n = len(r0_np)
     if n == 0:
         return None, []
-    # Sort by (r0, r1) to find unique active spans and merge overlapping spans in O(N log N)
-    srt = np.lexsort((r1_np, r0_np))
-    r0_s = r0_np[srt]
-    r1_s = r1_np[srt]
+    if n == 1 or bool(np.all(r0_np[1:] >= r0_np[:-1])):
+        perm = None
+        r0 = r0_np
+        r1 = r1_np
+    else:
+        perm = np.lexsort((r1_np, r0_np)).astype(np.int64, copy=False)
+        r0 = r0_np[perm]
+        r1 = r1_np[perm]
+    # Compress runs with identical (r0, r1) so even 500k pairs scan in < 0.2 ms
     chg = np.empty(n, dtype=bool)
     chg[0] = True
-    chg[1:] = (r0_s[1:] != r0_s[:-1]) | (r1_s[1:] != r1_s[:-1])
-    st = np.flatnonzero(chg)
-    en = np.empty_like(st)
-    en[:-1] = st[1:]
-    en[-1] = n
-    u0 = r0_s[st]
-    u1 = r1_s[st]
+    chg[1:] = (r0[1:] != r0[:-1]) | (r1[1:] != r1[:-1])
+    starts = np.flatnonzero(chg)
+    ends = np.empty_like(starts)
+    ends[:-1] = starts[1:]
+    ends[-1] = n
+    u0 = r0[starts]
+    u1 = r1[starts]
 
-    # Merge overlapping unique spans into disjoint active intervals [(ia, ib), ...]
-    m_st = []
-    m_en = []
-    m_ia = []
-    m_ib = []
-    ca = int(u0[0]); cb = int(u1[0]); cs = int(st[0]); ce = int(en[0])
-    for k in range(1, len(st)):
-        a = int(u0[k]); b = int(u1[k])
-        if a <= cb:
-            if b > cb:
-                cb = b
-            ce = int(en[k])
-        else:
-            m_st.append(cs); m_en.append(ce); m_ia.append(ca); m_ib.append(cb)
-            ca, cb, cs, ce = a, b, int(st[k]), int(en[k])
-    m_st.append(cs); m_en.append(ce); m_ia.append(ca); m_ib.append(cb)
-
-    # Greedily pack disjoint active intervals into waves of <= max_wave_res unique active residues
-    raw_waves = []
-    wi_lo = 0
-    w_res = max(1, m_ib[0] - m_ia[0])
-    for k in range(1, len(m_ia)):
-        ln_k = max(1, m_ib[k] - m_ia[k])
-        if w_res + ln_k <= max_wave_res:
-            w_res += ln_k
-        else:
-            raw_waves.append((wi_lo, k, w_res))
-            wi_lo = k
-            w_res = ln_k
-    raw_waves.append((wi_lo, len(m_ia), w_res))
-
-    def _build_active_qps(lo_i: int, hi_i: int, tot_r: int):
-        if hi_i - lo_i == 1:
-            a0 = m_ia[lo_i]; b0 = max(a0 + 1, m_ib[lo_i])
-            return np.arange(a0, b0, dtype=np.int64), np.array([a0], dtype=np.int64), np.array([0], dtype=np.int32)
-        ia_arr = np.asarray(m_ia[lo_i:hi_i], dtype=np.int64)
-        ib_arr = np.maximum(ia_arr + 1, np.asarray(m_ib[lo_i:hi_i], dtype=np.int64))
-        lens = ib_arr - ia_arr
-        bases = np.zeros(len(lens), dtype=np.int32)
-        if len(lens) > 1:
-            np.cumsum(lens[:-1], out=bases[1:])
-        # Vectorized segment-arange in O(tot_r)
-        active = np.empty(tot_r, dtype=np.int64)
-        pos = 0
-        for a, b in zip(ia_arr.tolist(), ib_arr.tolist()):
-            ln = b - a
-            active[pos:pos + ln] = np.arange(a, b, dtype=np.int64)
-            pos += ln
-        return active, ia_arr, bases
-
-    if len(raw_waves) == 1:
-        # Entire slab fits in 1 wave! Keep original LPTF order untouched (perm = None)!
-        lo_i, hi_i, tot_r = raw_waves[0]
-        active_qps, ia_arr, bases = _build_active_qps(lo_i, hi_i, tot_r)
-        iv_idx = np.searchsorted(ia_arr, r0_np, side="right") - 1
-        pair_lut_off = (bases[iv_idx] + (r0_np - ia_arr[iv_idx])).astype(np.int32, copy=False)
-        return None, [(0, n, active_qps, pair_lut_off, ia_arr, bases)]
-
-    # Multi-wave: preserve original LPTF order INSIDE each wave!
-    perm_parts = []
     waves = []
-    cur_p = 0
-    for lo_i, hi_i, tot_r in raw_waves:
-        active_qps, ia_arr, bases = _build_active_qps(lo_i, hi_i, tot_r)
-        orig_idx = np.sort(srt[m_st[lo_i]:m_en[hi_i - 1]]).astype(np.int64, copy=False)
-        r0_w = r0_np[orig_idx]
-        iv_idx = np.searchsorted(ia_arr, r0_w, side="right") - 1
-        pair_lut_off = (bases[iv_idx] + (r0_w - ia_arr[iv_idx])).astype(np.int32, copy=False)
-        nw = len(orig_idx)
-        perm_parts.append(orig_idx)
-        waves.append((cur_p, cur_p + nw, active_qps, pair_lut_off, ia_arr, bases))
-        cur_p += nw
-    return np.concatenate(perm_parts), waves
+    w_p0 = int(starts[0])
+    w_p1 = int(ends[0])
+    w_r0 = int(u0[0])
+    w_r1 = int(u1[0])
+    for idx in range(1, len(starts)):
+        s_i = int(starts[idx])
+        e_i = int(ends[idx])
+        a_i = int(u0[idx])
+        b_i = int(u1[idx])
+        cand_r1 = b_i if b_i > w_r1 else w_r1
+        if (cand_r1 - w_r0) <= max_wave_res:
+            w_r1 = cand_r1
+            w_p1 = e_i
+        else:
+            waves.append((w_p0, w_p1, w_r0, max(1, w_r1 - w_r0)))
+            w_p0, w_p1, w_r0, w_r1 = s_i, e_i, a_i, b_i
+    waves.append((w_p0, w_p1, w_r0, max(1, w_r1 - w_r0)))
+    return perm, waves
 
 
 class _TokV2WaveRunner:
@@ -994,8 +955,7 @@ class _TokV2WaveRunner:
         self.q_gpu = q_gpu
         self.t_gpu = t_gpu
         self._lut256 = None
-        self._qps_buf = None
-        self._poff_buf = None
+        self._profile_pack = None
         self._cap = 0
         self._exp_t = None
         self.q_offsets_cpu = None
@@ -1016,57 +976,131 @@ class _TokV2WaveRunner:
             self._psi = float(meta["psi_tok"])
 
     def __enter__(self):
+        # Query vectors are large and read only by token alignments. Keep
+        # them for all launches in this stream, not between profile passes.
+        if self.active:
+            self._raw_query = self.q_gpu
+            self._raw_z = self._query_z = self.q_gpu["q_z_i8"].to(self.dev, non_blocking=True)
         return self
 
     def __exit__(self, exc_type, exc, tb):
+        self._query_z = self._raw_z = None
+        if self.active:
+            self.q_gpu = self._raw_query
         self._lut256 = None
-        self._qps_buf = None
-        self._poff_buf = None
         self._cap = 0
         return False
 
-    def prepare_wave(self, active_qps: np.ndarray, pair_lut_off: np.ndarray, stream_ptr: int) -> _CudaTokV2CtxC:
-        wave_res = int(len(active_qps))
-        if wave_res > self._cap:
-            self._lut256 = None
-            cap = max(wave_res, _TOK_V2_WAVE_RES)
-            self._lut256 = torch.empty((256, cap), dtype=torch.float32, device=self.dev)
-            self._qps_buf = torch.empty((cap,), dtype=torch.int64, device=self.dev)
-            self._cap = cap
-        nw = int(len(pair_lut_off))
-        if self._poff_buf is None or nw > self._poff_buf.numel():
-            self._poff_buf = torch.empty((max(nw, 65536),), dtype=torch.int32, device=self.dev)
-        target_stream = torch.cuda.default_stream(self.dev) if stream_ptr == 0 else torch.cuda.current_stream(self.dev)
-        with torch.cuda.stream(target_stream):
-            self._qps_buf[:wave_res].copy_(torch.from_numpy(np.ascontiguousarray(active_qps, dtype=np.int64)))
-            self._poff_buf[:nw].copy_(torch.from_numpy(np.ascontiguousarray(pair_lut_off, dtype=np.int32)))
-        rc = _CUDA_LIB.parallax_cuda_precompute_tok_v2_wave(
-            self._qps_buf.data_ptr(), int(wave_res),
-            self.q_gpu["q_3di_prof"].data_ptr(),
-            self.q_gpu["_tok_c256_f32"].data_ptr(),
-            self._exp_t.data_ptr(),
-            self._lut256.data_ptr(),
-            stream_ptr,
-        )
-        if rc != 0:
-            raise RuntimeError(f"CUDA precompute_tok_v2_wave failed ({rc})")
+    def prioritize(self, query, offset, length, units, can_inline):
+        self.q_gpu = self._raw_query
+        self._query_z = self._raw_z
+        old = self.q_offsets_cpu
+        group = getattr(_CUDA_LIB, 'parallax_cuda_query_groups', None)
+        if group is not None and not can_inline and len(query):
+            q, off, size = (np.ascontiguousarray(x, np.int32) for x in (query, offset, length))
+            n = len(old)-1
+            l2, _ = _get_cuda_l2_sm(self.dev.index)
+            capacity = l2 // (256 * np.dtype(np.float32).itemsize)
+            order = np.empty(len(q), np.int64)
+            starts = np.zeros(len(old), np.int64)
+            spans = np.empty((min(n,len(q)),3), np.int64)
+            schedule = np.empty((len(spans),4), np.int64)
+            buffers = (q, off, size, old, order, starts, spans, schedule)
+            count = group(len(q), n, capacity, *(a.ctypes.data for a in buffers))
+            if count < 0:
+                raise ValueError('Invalid token query interval')
+            if count:
+                rows = int(starts[-1])
+                waves = schedule[:count].tolist()
+                if not rows:
+                    return None, waves
+                total = waves[-1][2]+waves[-1][3]
+                starts[-1] = total
+                try:
+                    runs = torch.from_numpy(spans[:rows]).to(self.dev, non_blocking=True)
+                    take = torch.empty(total, dtype=torch.long, device=self.dev)
+                    stream = torch.cuda.current_stream(self.dev).cuda_stream
+                    rc = _CUDA_LIB.parallax_cuda_expand_profile_rows(rows, runs.data_ptr(), take.data_ptr(), stream)
+                    if rc:
+                        raise RuntimeError(f'CUDA profile indexing failed ({rc})')
+                    packed = dict(self._raw_query)
+                    # The shifted entries are origins plus the caller's unchanged
+                    # pair offset, not physical sequence boundaries.
+                    packed['s_offsets'] = torch.from_numpy(starts).to(self.dev, non_blocking=True)
+                    for name in ('q_aa','q_alpha','q_3di','q_bias','q_phi_u8','q_tok_bias_u8','q_3di_prof'):
+                        a = self._raw_query[name]
+                        packed[name] = a.reshape(-1,20 if name=='q_3di_prof' else 1).index_select(0,take)
+                    self._query_z = self._raw_z.reshape(-1,64).index_select(0,take)
+                    self.q_gpu = packed
+                    return order, waves
+                except torch.cuda.OutOfMemoryError:
+                    self.q_gpu = self._raw_query
+                    self._query_z = self._raw_z
+        start = old[query] + offset
+        return self.plan(start, start+length, units, can_inline)
+
+    def plan(self, begin, end, units, can_inline):
+        # Use the actual profile row size and device cache. Keep an entire
+        # resident wave of warps busy if possible. Gathering from unrelated
+        # strands is cheaper than computing all intervening query profiles
+        # only on the direct kernel path (one task per block).
+        l2, _ = _get_cuda_l2_sm(self.dev.index)
+        capacity = l2 // (256 * np.dtype(np.float32).itemsize)
+        perm, waves = _plan_tok_waves(begin, end, capacity)
+        if (can_inline and len(waves) > 1 and len(begin) < units * len(waves)
+                and hasattr(_CUDA_LIB, 'parallax_cuda_direct_profiles')):
+            return None, [(0, len(begin), None, 0)]
+        # Reuse the complete incoming priority order in each wave. Even if
+        # already in group order, sparse query ranges may cross wave gaps.
+        if perm is not None:
+            for i, j, *_ in waves:
+                perm[i:j].sort()
+        return perm, waves
+
+    def prepare_wave(self, base_qp: int | None, wave_res: int, stream_ptr: int, lanes=1) -> _CudaTokV2CtxC:
+        if base_qp is None:
+            if self._profile_pack is None:
+                self._profile_pack = torch.cat((self._exp_t.reshape(-1), self.q_gpu['_tok_c256_f32'].reshape(-1)))
+            table = self._profile_pack
+        else:
+            produce = _CUDA_LIB.parallax_cuda_precompute_tok_v2_wave
+            packet = getattr(_CUDA_LIB, 'parallax_cuda_profile_packets', None)
+            if not packet:
+                lanes = 1
+            if lanes > 1:
+                produce = packet
+            padded = ((int(wave_res)+lanes-1)//lanes)*lanes
+            if padded > self._cap:
+                self._lut256 = None
+                self._lut256 = torch.empty((padded, 256), dtype=torch.float32, device=self.dev)
+                self._cap = padded
+            rc = produce(
+                int(base_qp), int(wave_res),
+                self.q_gpu["q_3di_prof"].data_ptr(),
+                self.q_gpu["_tok_c256_f32"].data_ptr(),
+                self._exp_t.data_ptr(),
+                self._lut256.data_ptr(),
+                stream_ptr, *((lanes,) if lanes>1 else ()),
+            )
+            if rc != 0:
+                raise RuntimeError(f"CUDA precompute_tok_v2_wave failed ({rc})")
+            table = self._lut256
         ctx = _CudaTokV2CtxC()
-        ctx.q_p3_lut256 = self._lut256.data_ptr()
-        ctx.q_z_i8 = self.q_gpu["q_z_i8"].data_ptr()
+        ctx.q_p3_lut256 = table.data_ptr()
+        ctx.q_z_i8 = self._query_z.data_ptr()
         ctx.d_cb_i8 = self.q_gpu["_tok_cb_i8"].data_ptr()
         ctx.q_phi_u8 = self.q_gpu["q_phi_u8"].data_ptr()
         ctx.q_tok_bias_u8 = self.q_gpu["q_tok_bias_u8"].data_ptr()
         ctx.t_p3_vq = self.t_gpu["t_p3_vq"].data_ptr()
         ctx.t_tok_pq4 = self.t_gpu["t_tok_pq4"].data_ptr()
         ctx.t_tok_bias_u8 = self.t_gpu["t_tok_bias"].data_ptr()
-        ctx.pair_lut_off = self._poff_buf.data_ptr()
+        ctx.q_lut_base_qp = int(base_qp or 0)
         for i in range(8):
             ctx.phi_t_lut8[i] = self._phi_arr[i]
         ctx.w_tok = self._w_tok
         ctx.kappa_over_denom = self._kappa
         ctx.psi_tok = self._psi
-        ctx.lut_stride = int(wave_res)
-        ctx.enabled = 1
+        ctx.enabled = 2 if base_qp is None else lanes
         return ctx
 
 
@@ -1368,6 +1402,7 @@ def fsw3_dual_score_batch_cuda(
     q_stride: int = 3, cpu_arrays: dict | None = None,
     t_offsets_cpu: np.ndarray | None = None,
     go_j: float | None = None, ge_j: float | None = None, fs_j: float | None = None,
+    witness: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     P = len(pair_q_idx)
     if P == 0:
@@ -1407,7 +1442,14 @@ def fsw3_dual_score_batch_cuda(
         and t_gpu.get("t_tok_pq4") is not None and t_gpu.get("t_tok_bias") is not None
         and q_gpu.get("_tok_meta") is not None
     )
-    _strip_width = (6 if _tok_active_plan else 9) * 32
+    fuse = (witness is not None and not reverse_target and q_stride == 1
+            and _tok_active_plan and _can_tr and hasattr(_CUDA_LIB, 'parallax_cuda_score_witness'))
+    if witness is not None:
+        if witness.dtype != np.int32 or witness.shape != (P, 3):
+            raise ValueError('Invalid path summary layout')
+        witness[:, 0] = -1
+    lanes = 4 if q_stride == 1 else 6
+    _strip_width = (lanes * 32 - (lanes - 1)) if _tok_active_plan else 9 * 32
     resident = None
     if P >= 65536:
         try:
@@ -1435,6 +1477,7 @@ def fsw3_dual_score_batch_cuda(
       for order, use_cta, max_lq in plans:
           use_transpose = _can_tr and not use_cta
           Ps = len(order)
+          collect = fuse and use_transpose
           if resident is not None:
               pq_s, pt_s, po_s, pl_s = (x.index_select(0, order) for x in device_fields)
           else:
@@ -1445,10 +1488,11 @@ def fsw3_dual_score_batch_cuda(
           else:
               n_blocks = min(sm_count * 8, max(32, (Ps + 7) // 8))
               if use_transpose:
-                  need = (4 if q_stride != 1 else 1) * max_lq
+                  scale = 2 if collect else (4 if q_stride != 1 else 1)
+                  need = scale * max_lq
                   free_b, _ = torch.cuda.mem_get_info(dev_idx)
                   budget_b = min(256 * 1024 * 1024, max(32 * 1024 * 1024, int(free_b // 6)))
-                  per_row = 8 * 16 * (4 if q_stride != 1 else 1)
+                  per_row = 8 * 16 * scale
                   budget_b = min(budget_b, n_blocks * 1024 * per_row)
                   max_nb = max(1, budget_b // max(1, 8 * need * 16))
                   n_blocks = min(n_blocks, max_nb)
@@ -1458,10 +1502,13 @@ def fsw3_dual_score_batch_cuda(
           oj_g = torch.empty(Ps, dtype=torch.float32, device=dev) if compute_jnt else torch.empty(1, dtype=torch.float32, device=dev)
           score = _CUDA_LIB.parallax_cuda_fsw3_transposed if use_transpose else _default_stream_only(_CUDA_LIB.parallax_cuda_fsw3_dual, dev)
           if tok_run.active:
+              if collect:
+                  score = _CUDA_LIB.parallax_cuda_score_witness
+                  evidence = torch.empty((Ps, 3), dtype=torch.int32, device=dev)
               ord_cpu = order.cpu().numpy() if isinstance(order, torch.Tensor) else order
-              r0_s = tok_run.q_offsets_cpu[pq_np[ord_cpu]] + po_np[ord_cpu].astype(np.int64)
-              r1_s = r0_s + pl_np[ord_cpu].astype(np.int64)
-              w_perm, waves = _plan_tok_waves(r0_s, r1_s)
+              w_perm, waves = tok_run.prioritize(pq_np[ord_cpu], po_np[ord_cpu], pl_np[ord_cpu], sm_count, use_cta)
+              q_gpu = tok_run.q_gpu
+              qp_ptr = q_gpu['q_3di_prof'].data_ptr()
               if w_perm is not None:
                   w_perm_g = torch.from_numpy(w_perm).to(dev, non_blocking=True)
                   pq_w = pq_s.index_select(0, w_perm_g); pt_w = pt_s.index_select(0, w_perm_g)
@@ -1469,8 +1516,8 @@ def fsw3_dual_score_batch_cuda(
                   oe_w = torch.empty_like(oe_g); oj_w = torch.empty_like(oj_g)
               else:
                   pq_w, pt_w, po_w, pl_w, oe_w, oj_w = pq_s, pt_s, po_s, pl_s, oe_g, oj_g
-              for p0, p1, active_qps, pair_lut_off, _ia, _bs in waves:
-                  ctx = tok_run.prepare_wave(active_qps, pair_lut_off, st_ptr)
+              for p0, p1, base_qp, wave_res in waves:
+                  ctx = tok_run.prepare_wave(base_qp, wave_res, st_ptr, lanes if use_transpose else 1)
                   nw = p1 - p0
                   nb_w = min(n_blocks, nw if use_cta else max(1, (nw + 7) // 8))
                   rc = score(
@@ -1480,15 +1527,20 @@ def fsw3_dual_score_batch_cuda(
                       q_gpu["q_alpha"].data_ptr(), q_gpu["q_bias"].data_ptr(),
                       t_gpu["t_offsets"].data_ptr(), t_gpu["t_aa"].data_ptr(), t_gpu["t_3di"].data_ptr(),
                       t_gpu["t_rvq"].data_ptr(), tb_ptr,
-                      bnd_buf.data_ptr(), int(max_lq), int(nb_w), cursor.data_ptr(), 1 if use_cta else 0,
+                      bnd_buf.data_ptr(), int(max_lq//2 if collect else max_lq), int(nb_w), cursor.data_ptr(), 1 if use_cta else 0,
                       float(go), float(ge), float(fs), float(stop_pen),
                       g_oj, g_ej, f_sj,
                       1 if reverse_target else 0, 1 if compute_jnt else 0, int(q_stride),
                       qp_ptr, oe_w[p0:].data_ptr(), oj_w[p0:].data_ptr(),
                       st_ptr, ctypes.byref(ctx),
+                      *((evidence[p0:].data_ptr(),) if collect else ()),
                   )
                   if rc != 0:
                       raise RuntimeError(f"CUDA fsw3_dual kernel launch failed with error {rc}")
+              if collect:
+                  witnessed = ord_cpu if w_perm is None else ord_cpu[w_perm]
+                  witness[witnessed] = evidence.cpu().numpy()
+                  del evidence, witnessed
               if w_perm is not None:
                   oe_g.scatter_(0, w_perm_g, oe_w)
                   oj_g.scatter_(0, w_perm_g, oj_w)
@@ -1613,6 +1665,37 @@ def fsw3_traceback_batch_fast(
     )
 
 
+def _direction_batches(order, pl, lt, budget):
+    # Each direction word covers six rows of a lane. The strip spans
+    # 192 positions and may start with up to five neutral positions.
+    # Charge the entire 8 float2 boundary and one word per lane and strip.
+    q, t = pl[order].astype(np.int64), lt[order]
+    if np.any((q + 192) * t > np.iinfo(np.int32).max):
+        return None
+    size = t * (64 + 128 * ((q + 5 + 191) // 192))
+    if size.max(initial=0) > budget:
+        return None
+    # Queue order is already decreasing in cell count. One unusually
+    # long job must not reserve its slot for the lifetime of the tail.
+    # Each prefix reuses the arena in stream order and owns one slot
+    # per matrix, including the shorter prefix at the end of the queue.
+    prefix = np.empty(len(size)+1, np.int64)
+    prefix[0] = 0
+    np.cumsum(size, out=prefix[1:])
+    batches = []
+    offsets = []
+    used = start = peak = 0
+    while start < len(order):
+        end = int(np.searchsorted(prefix, prefix[start] + budget, side='right')) - 1
+        local = prefix[start:end+1] - prefix[start]
+        batches.append((start, end, used, (end-start+7)//8))
+        offsets.append(local)
+        peak = max(peak, int(local[-1]))
+        start = end
+        used += len(local)
+    return np.concatenate(offsets), peak, batches
+
+
 def _trace_plan(order, pl, lt, workers, use_cta, s_chk_strips, step):
     # One first-wave pair per active worker; the entire tail fits every slot so workers drain it safely.
     q, t = pl[order].astype(np.int64), lt[order]
@@ -1640,15 +1723,61 @@ def _trace_plan(order, pl, lt, workers, use_cta, s_chk_strips, step):
     return order, starts
 
 
+def _reuse_walk(records, result, rows):
+    # Same fields and bit layout as the unit-step Walk kernel: two
+    # 12-bit gap counts, a split 13-bit diagonal count, identities,
+    # gap openings and two 12-bit end coordinates.
+    end, a, b = records[rows].view(np.uint32).T
+    vertical, horizontal = a & 4095, (a >> 12) & 4095
+    count = (a >> 24) + ((b & 31) << 8)
+    qi, ti = end >> 12, end & 4095
+    shift = (count > 0).astype(np.uint32)
+    result[rows, 0] = qi + shift - vertical - count
+    result[rows, 1] = qi
+    result[rows, 2] = ti + shift - horizontal - count
+    result[rows, 3] = ti
+    result[rows, 4] = count + vertical + horizontal
+    result[rows, 5] = (b >> 5) & 8191
+    result[rows, 6] = count - result[rows, 5]
+    result[rows, 7] = b >> 18
+    result[rows, 8] = 0
+
+
 def fsw3_traceback_batch_cuda(
+    pair_q_idx, pair_t_idx, pair_q_off, pair_q_len,
+    q_gpu: dict, t_gpu: dict, t_offsets_cpu: np.ndarray, rvq_cb, b62, m3di,
+    go, ge, fs, stop_pen, use_jnt: bool, q_stride: int = 3,
+    witness: np.ndarray | None = None,
+) -> np.ndarray:
+    import math
+    P = len(pair_q_idx)
+    if P == 0:
+        return np.zeros((0, 9), dtype=np.int32)
+    if witness is not None:
+        if not (q_stride == 1 and use_jnt and witness.shape == (P, 3) and witness.dtype == np.int32):
+            raise ValueError('Unexpected path summary')
+        result = np.empty((P, 9), np.int32)
+        covered = witness[:, 0] >= 0
+        _reuse_walk(witness, result, np.flatnonzero(covered))
+        missing = np.flatnonzero(~covered)
+        if len(missing):
+            leftover = (np.asarray(a)[missing] for a in (pair_q_idx, pair_t_idx, pair_q_off, pair_q_len))
+            result[missing] = _trace_rows_cuda(
+                *leftover, q_gpu, t_gpu, t_offsets_cpu, rvq_cb, b62, m3di,
+                go, ge, fs, stop_pen, use_jnt, q_stride,
+            )
+        return result
+    return _trace_rows_cuda(pair_q_idx, pair_t_idx, pair_q_off, pair_q_len, q_gpu, t_gpu,
+                            t_offsets_cpu, rvq_cb, b62, m3di, go, ge, fs, stop_pen, use_jnt, q_stride)
+
+
+def _trace_rows_cuda(
     pair_q_idx, pair_t_idx, pair_q_off, pair_q_len,
     q_gpu: dict, t_gpu: dict, t_offsets_cpu: np.ndarray, rvq_cb, b62, m3di,
     go, ge, fs, stop_pen, use_jnt: bool, q_stride: int = 3,
 ) -> np.ndarray:
     import math
     P = len(pair_q_idx)
-    if P == 0:
-        return np.zeros((0, 9), dtype=np.int32)
     dev = q_gpu["q_aa"].device
     dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
     torch.cuda.set_device(dev_idx)
@@ -1680,6 +1809,8 @@ def fsw3_traceback_batch_cuda(
     eligible = (walk is not None and q_stride == 1 and ge >= 0 and stop_pen <= 0 and qp_ptr % 4 == 0)
     compact = (pl_np <= 4096) & ~cta_mask if eligible else np.zeros(P, dtype=bool)
     with _TokV2WaveRunner(q_gpu, t_gpu, dev, bool(use_jnt)) as tok_run:
+      if tok_run.active:
+          budget_b = min(budget_b, 256 * 1024 * 1024)
       st_ptr = torch.cuda.current_stream(dev).cuda_stream
       for use_walk, use_cta, subset in ((True, False, compact), (False, False, ~compact & ~cta_mask), (False, True, cta_mask)):
           idx_sub = np.flatnonzero(subset)
@@ -1718,9 +1849,9 @@ def fsw3_traceback_batch_cuda(
           workers = n_blocks if use_cta else n_blocks * 8
           intervals = getattr(_CUDA_LIB, "parallax_cuda_fsw3_traceback_intervals", None)
           if tok_run.active:
-              r0_s = tok_run.q_offsets_cpu[pq_np[order]] + po_np[order].astype(np.int64)
-              r1_s = r0_s + pl_np[order].astype(np.int64)
-              w_perm, waves = _plan_tok_waves(r0_s, r1_s)
+              w_perm, waves = tok_run.prioritize(pq_np[order], po_np[order], pl_np[order], sm_count, use_cta)
+              q_gpu = tok_run.q_gpu
+              qp_ptr = q_gpu['q_3di_prof'].data_ptr()
               w_order = order[w_perm] if w_perm is not None else order
               if use_walk:
                   scratch = torch.empty(workers * work_bytes, dtype=torch.uint8, device=dev)
@@ -1729,8 +1860,8 @@ def fsw3_traceback_batch_cuda(
                   po_g = torch.from_numpy(po_np[w_order]).to(dev, non_blocking=True)
                   pl_g = torch.from_numpy(pl_np[w_order]).to(dev, non_blocking=True)
                   out_g = torch.empty((Ps, 9), dtype=torch.int32, device=dev)
-                  for p0, p1, active_qps, pair_lut_off, _ia, _bs in waves:
-                      ctx = tok_run.prepare_wave(active_qps, pair_lut_off, st_ptr)
+                  for p0, p1, base_qp, wave_res in waves:
+                      ctx = tok_run.prepare_wave(base_qp, wave_res, st_ptr, 4)
                       nw = p1 - p0
                       nb_w = min(n_blocks, max(1, (nw + 7) // 8))
                       rc = walk(
@@ -1755,39 +1886,48 @@ def fsw3_traceback_batch_cuda(
                       raise RuntimeError("CUDA traceback scratch size mismatch")
                   out_tb[w_order] = host
               else:
-                  for p0, p1, active_qps, _poff_unused, ia_arr, bases in waves:
+                  for p0, p1, base_qp, wave_res in waves:
                       sub_ord = w_order[p0:p1]
                       nw = len(sub_ord)
                       nb_w = min(n_blocks, nw if use_cta else max(1, (nw + 7) // 8))
                       wrk_w = nb_w if use_cta else nb_w * 8
-                      w_ord_p, starts = _trace_plan(sub_ord, pl_np, lt_np, wrk_w, use_cta, s_chk_strips, 1 if q_stride == 1 else 3)
-                      r0_p = tok_run.q_offsets_cpu[pq_np[w_ord_p]] + po_np[w_ord_p].astype(np.int64)
-                      iv_p = np.searchsorted(ia_arr, r0_p, side="right") - 1
-                      poff_p = (bases[iv_p] + (r0_p - ia_arr[iv_p])).astype(np.int32, copy=False)
-                      scratch = torch.empty(int(starts[-1]), dtype=torch.uint8, device=dev)
+                      direction = None
+                      if (q_stride == 3 and not use_cta and ge >= 0 and fs >= 0 and stop_pen <= 0
+                              and base_qp is not None and hasattr(_CUDA_LIB, 'parallax_cuda_has_direction_tape')):
+                          direction = _direction_batches(sub_ord, pl_np, lt_np, budget_b)
+                      if direction is None:
+                          strips = s_chk_strips
+                          w_ord_p, starts = _trace_plan(sub_ord, pl_np, lt_np, wrk_w, use_cta, strips, 1 if q_stride == 1 else 3)
+                          peak = int(starts[-1])
+                          batches = [(0, nw, 0, nb_w)]
+                      else:
+                          strips, w_ord_p = 0, sub_ord
+                          starts, peak, batches = direction
+                      scratch = torch.empty(peak, dtype=torch.uint8, device=dev)
                       offsets = torch.from_numpy(starts).to(dev, non_blocking=True)
                       pq_g = torch.from_numpy(pq_np[w_ord_p]).to(dev, non_blocking=True)
                       pt_g = torch.from_numpy(pt_np[w_ord_p]).to(dev, non_blocking=True)
                       po_g = torch.from_numpy(po_np[w_ord_p]).to(dev, non_blocking=True)
                       pl_g = torch.from_numpy(pl_np[w_ord_p]).to(dev, non_blocking=True)
                       out_g = torch.empty((nw, 9), dtype=torch.int32, device=dev)
-                      ctx = tok_run.prepare_wave(active_qps, poff_p, st_ptr)
-                      rc = intervals(
-                          int(nw), pq_g.data_ptr(), pt_g.data_ptr(), po_g.data_ptr(), pl_g.data_ptr(),
-                          q_gpu["s_offsets"].data_ptr(), q_gpu["q_aa"].data_ptr(), q_gpu["q_3di"].data_ptr(),
-                          q_gpu["q_alpha"].data_ptr(), q_gpu["q_bias"].data_ptr(),
-                          t_gpu["t_offsets"].data_ptr(), t_gpu["t_aa"].data_ptr(), t_gpu["t_3di"].data_ptr(),
-                          t_gpu["t_rvq"].data_ptr(), tb_ptr,
-                          0, 0, 0,
-                          int(max_lq), int(s_chk_strips), int(max_ckpts), int(nb_w),
-                          cursor.data_ptr(), 1 if use_cta else 0,
-                          float(go), float(ge), float(fs), float(stop_pen),
-                          1 if use_jnt else 0, int(q_stride), qp_ptr, out_g.data_ptr(),
-                          scratch.data_ptr(), offsets.data_ptr(), int(len(starts) - 1), int(scratch.numel()),
-                          st_ptr, ctypes.byref(ctx),
-                      )
-                      if rc != 0:
-                          raise RuntimeError(f"CUDA traceback intervals launch failed with error {rc}")
+                      ctx = tok_run.prepare_wave(base_qp, wave_res, st_ptr, 6 if direction is not None else 1)
+                      for i, j, off, nb_w in batches:
+                          rc = intervals(
+                              int(j-i), pq_g[i:].data_ptr(), pt_g[i:].data_ptr(), po_g[i:].data_ptr(), pl_g[i:].data_ptr(),
+                              q_gpu["s_offsets"].data_ptr(), q_gpu["q_aa"].data_ptr(), q_gpu["q_3di"].data_ptr(),
+                              q_gpu["q_alpha"].data_ptr(), q_gpu["q_bias"].data_ptr(),
+                              t_gpu["t_offsets"].data_ptr(), t_gpu["t_aa"].data_ptr(), t_gpu["t_3di"].data_ptr(),
+                              t_gpu["t_rvq"].data_ptr(), tb_ptr,
+                              0, 0, 0,
+                              int(max_lq), int(strips), int(max_ckpts), int(nb_w),
+                              cursor.data_ptr(), 1 if use_cta else 0,
+                              float(go), float(ge), float(fs), float(stop_pen),
+                              1 if use_jnt else 0, int(q_stride), qp_ptr, out_g[i:].data_ptr(),
+                              scratch.data_ptr(), offsets[off:].data_ptr(), int(j-i if direction is not None else len(starts)-1), int(scratch.numel()),
+                              st_ptr, ctypes.byref(ctx),
+                          )
+                          if rc != 0:
+                              raise RuntimeError(f"CUDA traceback intervals launch failed with error {rc}")
                       host = out_g.cpu().numpy()
                       del scratch, offsets, pq_g, pt_g, po_g, pl_g, out_g
                       if (host[:, 4] < 0).any():
@@ -2104,17 +2244,33 @@ def fsw3_trace_box_columns_batch_cuda(
     scratch_budget = min(256 * 1024 * 1024, max(32 * 1024 * 1024, int(free_b * 0.15)))
     order, jobs = _box_schedule(cells, ptl, sm_count, scratch_budget)
     q_off_hint = cpu_fallback_args[0] if cpu_fallback_args is not None else None
+    # The profile table is produced on the calling stream. Preserve the
+    # legacy entry point's ordered stream-zero handoff for both formats.
     launch = _default_stream_only(_CUDA_LIB.parallax_cuda_trace_box_columns, dev)
+    producer = torch.cuda.current_stream(dev).cuda_stream
     st_ptr = 0
     with _TokV2WaveRunner(q_gpu, t_gpu, dev, True, q_offsets_cpu=q_off_hint) as tok_run:
         job_waves = []
+        lanes = 4 if qs_step == 1 else 6
         if tok_run.active:
             order = order.copy()
-            for begin, end, *_ in jobs:
+            width = lanes*32
+            tape = (fs >= 0 and stop_pen <= 0 and hasattr(_CUDA_LIB, 'parallax_cuda_has_column_tape')
+                    and hasattr(_CUDA_LIB, 'parallax_cuda_profile_packets'))
+            for job, (begin, end, stride, cap, blocks, _) in enumerate(jobs):
                 sub_ord = order[begin:end]
                 r0_j = tok_run.q_offsets_cpu[pq[sub_ord]] + pqo[sub_ord].astype(np.int64)
-                r1_j = r0_j + pql[sub_ord].astype(np.int64)
-                w_perm, waves = _plan_tok_waves(r0_j, r1_j)
+                length = pql[sub_ord].astype(np.int64)
+                r1_j = r0_j + length
+                if tape and np.all(length > 0) and np.all(ptl[sub_ord] > 0):
+                    # A strip needs one word per lane. The first at most
+                    # lanes-1 positions are neutralized before scoring.
+                    strips = (length + lanes-1 + width-1)//width
+                    size = int((ptl[sub_ord] * (64+128*strips)).max())
+                    count = min(blocks, scratch_budget // (4*size))
+                    if count and np.all((length+width)*ptl[sub_ord] <= np.iinfo(np.int32).max):
+                        jobs[job] = (begin, end, 0, size, count, count*4*size)
+                w_perm, waves = tok_run.plan(r0_j, r1_j, sm_count, jobs[job][2]!=0)
                 if w_perm is not None:
                     order[begin:end] = sub_ord[w_perm]
                 job_waves.append(waves)
@@ -2144,8 +2300,8 @@ def fsw3_trace_box_columns_batch_cuda(
 
         for job, (begin, end, max_stride, bt_cap, n_blocks, _) in enumerate(jobs):
             if tok_run.active:
-                for p0, p1, active_qps, pair_lut_off, _ia, _bs in job_waves[job]:
-                    ctx = tok_run.prepare_wave(active_qps, pair_lut_off, st_ptr)
+                for p0, p1, base_qp, wave_res in job_waves[job]:
+                    ctx = tok_run.prepare_wave(base_qp, wave_res, producer, lanes if not max_stride else 1)
                     nw = p1 - p0
                     wb = begin + p0
                     nb_w = min(n_blocks, max(1, (nw + 3) // 4))

@@ -1,6 +1,7 @@
 """Columnar storage for per-window hits, with stable reference ordering."""
 from __future__ import annotations
 from typing import NamedTuple
+from ._host_arrays import target_names
 import numpy as np
 
 from .tables import BLOSUM62_NATS, CALIBRATED_GE, CALIBRATED_GE_J, MAT3DI_NATS
@@ -340,7 +341,7 @@ def rows(h, c, trace, offset, selected, qdata):
                 q0, q1 = base + a, base + b + 3
                 strand = si & 1
                 qs, qe = (ql - q0, ql + 1 - q1) if strand else (q0 + 1, q1)
-                out.append({'qseqid': qname, 'sseqid': block.names[loc],
+                out.append({'qseqid': qname, 'sseqid': target_names(block)[loc],
                             'pident': 100.0 * n_id / max(1, alen), 'length': alen,
                             'mismatch': n_mm, 'gapopen': n_go, 'qstart': qs, 'qend': qe,
                             'sstart': t0 + 1, 'send': t1 + 1, 'evalue': ev, 'bitscore': bits,
@@ -398,13 +399,14 @@ class Chains:
             q0, q1 = base + a, base + b + 3
             strand = si & 1
             qs, qe = (ql - q0, ql + 1 - q1) if strand else (q0 + 1, q1)
-            out.append({'qseqid': qname, 'sseqid': block.names[loc],
+            source, row = block.lookup(loc) if isinstance(block, _Subjects) else (block, loc)
+            out.append({'qseqid': qname, 'sseqid': target_names(source)[row],
                         'pident': 100.0 * n_id / max(1, alen), 'length': alen,
                         'mismatch': n_mm, 'gapopen': n_go, 'qstart': qs, 'qend': qe,
                         'sstart': t0 + 1, 'send': t1 + 1, 'evalue': ev, 'bitscore': bits,
                         'qlen': ql, 'slen': sl, 'qcovhsp': 100.0 * (q1 - q0) / max(1, ql),
                         'frames': str((q0 % 3 + 1) * (1 - 2 * strand)),
-                        'g_ti': block.global_t_offset + loc, 'block_id': block.block_id, 'loc_ti': loc,
+                        'g_ti': source.global_t_offset + row, 'block_id': source.block_id, 'loc_ti': row,
                         'si': si, 'strand': strand, 'ch_j': bool(ch), 'win_off': win_off, 'win_len': win_len,
                         's_qstart': q0, 's_qend': q1})
         return out
@@ -414,6 +416,11 @@ class Chains:
         import os
         import stat
         from ._host_arrays import write_blastp_def12_tsv_fast
+        # Joined tables previously used Python sequence slicing for the
+        # subject limit. The native one-block convention treats nonpositive
+        # limits as unlimited, so let the original emitter handle these.
+        if isinstance(self.block, _Subjects) and max_targets is not None and max_targets <= 0:
+            return None
         if path is None or str(path) == '-' or str(path).lower().endswith('.gz'):
             return None
         try:
@@ -434,7 +441,7 @@ class Chains:
         if np.any(tied):
             ix = np.flatnonzero(np.r_[False, tied] | np.r_[tied, False])
             sub = i[ix]
-            names = np.array([self.block.names[t] for t in self.rows[sub, 0].tolist()], dtype=object)
+            names = np.array([target_names(self.block)[t] for t in self.rows[sub, 0].tolist()], dtype=object)
             i[ix] = sub[np.lexsort((names, -bits[sub], e[sub], q[sub]))]
         if max_targets is not None and max_targets > 0:
             qi_s = q[i]
@@ -449,6 +456,21 @@ class Chains:
             i = i[keep_t[inv]]
             if not len(i):
                 return 0
+            if isinstance(self.block, _Subjects) and np.any(tied):
+                # In the grouped emitter a target cut puts all of one
+                # target's HSPs together before the last stable sort. With
+                # duplicate labels this can change the order of exact ties.
+                rank = np.empty_like(ord_t)
+                rank[ord_t] = np.arange(len(ord_t))
+                trimmed = np.bincount(q_first, minlength=len(self)) > max_targets
+                x, y = i[1:], i[:-1]
+                tied = (q[x] == q[y]) & (e[x] == e[y]) & (bits[x] == bits[y]) & trimmed[q[x]]
+                ix = np.flatnonzero(np.r_[False, tied] | np.r_[tied, False])
+                if len(ix):
+                    sub = i[ix]
+                    targets = rank[inv[keep_t[inv]]][ix]
+                    labels = np.array([target_names(self.block)[t] for t in self.rows[sub, 0].tolist()], dtype=object)
+                    i[ix] = sub[np.lexsort((targets, labels, -bits[sub], e[sub], q[sub]))]
         r = self.rows[i]
         tb = r[:, 6:].copy()
         rev = r[:, 1] & 1
@@ -461,7 +483,7 @@ class Chains:
         tb[:, 1] = np.where(rev, back - b, b)
         handle.flush()
         if not write_blastp_def12_tsv_fast(str(path), True, q[i], None, r[:, 0], tb, e[i], bits[i],
-                                          self.names, (self.block.names,)):
+                                          self.names, (target_names(self.block),)):
             return None
         handle.seek(0, 2)
         return len(i)
@@ -512,6 +534,12 @@ class JoinedChains:
     def __getitem__(self, q):
         return self.expand(q)
 
+    def skip_groups(self, qi, strand, rounds, floor):
+        # Only skip the grouped iterator where it cannot trim a target.
+        if sum(t.starts[qi+1] - t.starts[qi] for t in self.parts) > self.maximum:
+            return None
+        return [(t.block.block_id, t.skip_targets(qi, strand, rounds, floor)) for t in self.parts]
+
     def expand(self, q, below=None):
         parts = [t for t in self.parts if t.starts[q] < t.starts[q+1]]
         n = sum(t.starts[q+1] - t.starts[q] for t in parts)
@@ -531,3 +559,78 @@ class JoinedChains:
         if below is not None:
             hits = [h for h in hits if h["evalue"] < below]
         return hits
+
+class _Subjects:
+    """Directory for final rows, keyed by (block, local id), never by name.
+
+    Only subjects referenced by one of the incoming tables occupy a slot.
+    Both passes use the same slots, including when a name or digest repeats.
+    """
+    def __init__(self, blocks, ids, ends):
+        self.blocks = blocks
+        self.ids = ids
+        self.block_index = np.searchsorted(ends, ids, side='right')
+        self.local = ids - np.r_[0, ends[:-1]][self.block_index]
+        self.names = [target_names(blocks[b])[t] for b, t in zip(self.block_index.tolist(), self.local.tolist())]
+        self.t_offsets = np.zeros(len(ids) + 1, dtype=np.int64)
+        for b, sl, targets in self._groups():
+            off = blocks[b].t_offsets
+            self.t_offsets[1:][sl] = off[targets+1] - off[targets]
+        np.cumsum(self.t_offsets, out=self.t_offsets)
+
+    def lookup(self, row):
+        return self.blocks[self.block_index[row]], int(self.local[row])
+
+    def _groups(self):
+        keys, first = np.unique(self.block_index, return_index=True)
+        for b, i, j in zip(keys, first, np.r_[first[1:], len(self.ids)]):
+            yield b, slice(i, j), self.local[i:j]
+
+    def digests(self, source):
+        h = np.empty((2, len(self.ids)), dtype=np.uint64)
+        for b, sl, targets in self._groups():
+            for i in range(2):
+                h[i, sl] = source[b][i][targets]
+        return h[0], h[1]
+
+
+def pack_final(tables, blocks):
+    """Copy query groups in block encounter order, for the terminal merge.
+
+    Input offsets and post-merge block identities stay unchanged. This is a
+    representation change only. A narrower pre-merge target limit needs the
+    grouped iterator's trimming, so cannot use a plain concatenation.
+    """
+    ends = np.cumsum([b.n_targets for b in blocks], dtype=np.int64)
+    if (not len(ends) or any(b.global_t_offset != stop-b.n_targets for b, stop in zip(blocks, ends))
+            or any(not t.parts or t.maximum < ends[-1] for t in tables)):
+        return None
+    encoded = []
+    for table in tables:
+        for part in table.parts:
+            t = part.rows[:, 0]
+            if len(t) and (t.min() < 0 or t.max() >= part.block.n_targets):
+                return None
+            encoded.append(t.astype(np.int64) + part.block.global_t_offset)
+    ids, slots = np.unique(np.concatenate(encoded), return_inverse=True)
+    if not len(ids) or len(ids) > np.iinfo(np.int32).max:
+        return None
+    subjects = _Subjects(blocks, ids, ends)
+    results, src = [], 0
+    for table in tables:
+        starts = sum((p.starts for p in table.parts), np.zeros(len(table)+1, dtype=np.int64))
+        rows = np.empty((starts[-1], 15), dtype=np.int32)
+        scores = np.empty((starts[-1], 2), dtype=np.float64)
+        cursor = starts[:-1].copy()
+        for part in table.parts:
+            n = len(part.rows)
+            counts = np.diff(part.starts)
+            dest = np.arange(n) + np.repeat(cursor - part.starts[:-1], counts)
+            rows[dest] = part.rows
+            rows[dest, 0] = slots[src:src+n]
+            scores[dest] = part.scores
+            src += n
+            cursor += counts
+        first = table.parts[0]
+        results.append(Chains(subjects, first.names, first.lengths, starts, rows, scores))
+    return results

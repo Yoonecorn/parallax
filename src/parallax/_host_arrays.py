@@ -8,7 +8,7 @@ import numpy as np
 from . import tables as t, dp as d, evalue as e
 
 _I, _L, _D, _P = C.c_int32, C.c_int64, C.c_double, C.c_void_p
-ARRAYS_ABI_VERSION = 7
+ARRAYS_ABI_VERSION = 8
 _EXT = ".dylib" if sys.platform == "darwin" else ".so"
 try:
     lib = C.CDLL(str(Path(__file__).parent / "_native" / f"libparallax_arrays{_EXT}"))
@@ -230,10 +230,78 @@ def score_survivors_batch_numba(nom, q, t_idx, w, o, fe, fj, re, rj, tau, y, y3,
     return out
 
 
+_SELECT_ROWS = getattr(lib, "parallax_select_rows", None) if lib is not None else None
+if _SELECT_ROWS is not None:
+    _SELECT_ROWS.argtypes = [_L] * 5 + [_P] * 5
+    _SELECT_ROWS.restype = _I
+_STRICT_LABEL_ORDER = getattr(lib, "parallax_strict_label_order", None) if lib is not None else None
+if _STRICT_LABEL_ORDER is not None:
+    _STRICT_LABEL_ORDER.argtypes = [_L, _L, C.c_char_p, _P, _P]
+    _STRICT_LABEL_ORDER.restype = _I
+
+
+class NameColumn:
+    """UTF-8 tape shared by tie comparison, profile construction and output."""
+    def __init__(self, tape, offsets):
+        self.tape, self.offsets = tape, offsets
+        self.offsets.flags.writeable = False
+
+    @classmethod
+    def read(cls, path):
+        # The text stream translates CRLF/CR and validates the file encoding
+        # before we publish any index, exactly as in a line-by-line read.
+        with path.open() as file:
+            text = file.read()
+        if text.isascii() and text.endswith('\n'):
+            buf = text.encode('ascii')
+            raw = np.frombuffer(buf, dtype=np.uint8)
+            ends = np.flatnonzero(raw == 10).astype(np.int64, copy=False)
+            # An internal identifier may contain spaces or control characters.
+            # A byte above ASCII space at both ends proves strip() is a no-op.
+            if (len(ends) and ends[0] and raw[0] > 32 and (raw[ends[:-1]+1] > 32).all()
+                    and (raw[ends-1] > 32).all()):
+                off = np.empty(len(ends)+1, dtype=np.int64)
+                off[0] = 0
+                off[1:] = ends - np.arange(len(ends), dtype=np.int64)
+                return cls(buf.replace(b'\n', b''), off)
+        return [s for line in text.split('\n') if (s := line.strip())]
+
+    def slice_rows(self, start: int, stop: int) -> "NameColumn":
+        b0 = int(self.offsets[start])
+        b1 = int(self.offsets[stop])
+        return NameColumn(self.tape[b0:b1], self.offsets[start:stop + 1] - b0)
+
+    def __len__(self):
+        return len(self.offsets)-1
+
+    def __getitem__(self, row):
+        if isinstance(row, slice):
+            return [self[i] for i in range(*row.indices(len(self)))]
+        i = row.__index__()
+        if i < 0:
+            i += len(self)
+        if not 0 <= i < len(self):
+            raise IndexError(i)
+        return self.tape[self.offsets[i]:self.offsets[i+1]].decode()
+
+    def increasing(self, tied):
+        if _STRICT_LABEL_ORDER is None or len(tied) != len(self) - 1:
+            return False
+        linked = np.ascontiguousarray(tied, np.uint8)
+        return bool(_STRICT_LABEL_ORDER(len(self), len(self.tape), self.tape, self.offsets.ctypes.data, linked.ctypes.data))
+
+
+def target_names(block):
+    """Internal read-only access. Do not materialize a public name list."""
+    return block._name_data if hasattr(block, '_name_data') else block.names
+
+
 _TNAMES_BYTES_CACHE: list[tuple[list[str], bytes, np.ndarray]] = []
 
 
 def _encode_names_cached(nl: list[str], cache_it: bool = False) -> tuple[bytes, np.ndarray]:
+    if isinstance(nl, NameColumn):
+        return nl.tape, nl.offsets
     if cache_it:
         for obj, buf_c, off_c in _TNAMES_BYTES_CACHE:
             if obj is nl and len(off_c) == len(nl) + 1:
@@ -541,7 +609,7 @@ def merge_translated_hits_fast(first, previous, refined, qi, profile, digests, r
     tables = previous, first, refined
     if fn is None or not all(isinstance(t, Chains) for t in tables):
         return None
-    nq, na, nt = len(first), len(qi), len(first.block.names)
+    nq, na, nt = len(first), len(qi), len(target_names(first.block))
     if not (0 < nq < 2**31 and 0 < nt < 2**31 and 0 < hsps and 0 < k and hsps*k < 2**63):
         return None
     if (len(previous) != nq or len(refined) != na or len(profile['loci_by_ai']) != na
@@ -573,7 +641,7 @@ def merge_translated_hits_fast(first, previous, refined, qi, profile, digests, r
     d = np.asarray(seeds, dtype=np.uint64)
     if b.shape != (len(bounds), 3) or (seeds and d.shape != (len(seeds), 2)):
         return None
-    names, names_off = _encode_names_cached(first.block.names, cache_it=True)
+    names, names_off = _encode_names_cached(target_names(first.block), cache_it=True)
     sizes = np.diff(previous.starts)
     sizes[qi] = np.minimum(k*hsps, np.diff(first.starts)[qi] + np.diff(refined.starts))
     cap = np.zeros(nq+1, dtype=np.int64); np.cumsum(sizes, out=cap[1:])
@@ -591,25 +659,124 @@ def merge_translated_hits_fast(first, previous, refined, qi, profile, digests, r
         return None
     return Chains(first.block, first.names, lengths, starts, rows[:n], scores[:n])
 
-def profile_seed_rows(q, target, ev, bits, h, query_digest, cap, inclusion, names):
-    """Exact row identities for grouped, single-block profiles; -1 counts mean retry."""
-    fn = getattr(lib, 'profile_seed_rows', None)
-    nq, nt = len(query_digest[0]), len(h[0])
-    if (fn is None or not (0 < nq < 2**31 and 0 < nt < 2**31 and 0 < cap < 2**31)
+# The extensions are optional. Bind once before the library is used by any
+# query worker; an earlier library falls back to the same Python ordering.
+for _name, _signature, _returns in (
+    ('parallax_rank_named_hits', [_L, _I, _I, _L] + [_P]*7, _L),
+    ('parallax_seed_rows', [_I, _I, _I, _D] + [_P]*10, None),
+    ('parallax_merge_lists', [_L, _I, _I, _I, _I, _L, _P, _P, _P, _L, _P, _P, _P, _P], _I),
+):
+    _method = getattr(lib, _name, None)
+    if _method is not None:
+        _method.argtypes = _signature
+        _method.restype = _returns
+
+
+class _LabelView(C.Structure):
+    _fields_ = [('letters', C.c_char_p), ('offsets', _P), ('count', _L), ('h0', _P), ('h1', _P)]
+
+
+def _label_views(names, digests=None):
+    if not 0 < len(names) < 2**31 or (digests is not None and len(digests) != len(names)):
+        return None
+    views = (_LabelView * len(names))()
+    views.owners = []
+    for bi, column in enumerate(names):
+        nt = len(column)
+        if digests is not None:
+            d = digests[bi]
+            if len(d) != 2 or not all(array(v, 'u8', nt) for v in d):
+                return None
+            h0, h1 = d
+        else:
+            h0 = h1 = None
+        try:
+            text, offsets = _encode_names_cached(column)
+        except (UnicodeError, AttributeError):
+            return None
+        if not isinstance(text, bytes) or not offsets_ok(offsets, len(text)) or len(offsets) != nt+1:
+            return None
+        views.owners.append((text, offsets, h0, h1))
+        views[bi] = _LabelView(text, ptr(offsets), nt, ptr(h0), ptr(h1))
+    return views
+
+
+def rank_named_hits(q, block, target, ev, bits, names, nq, k):
+    """Return row indices ordered by (query, E, -bits, name, original row)."""
+    fn = getattr(lib, 'parallax_rank_named_hits', None)
+    if (fn is None or not (0 < nq < 2**31 and 0 < k < 2**63)
+            or not all(array(a, 'i4', len(q)) for a in (q, block, target))
+            or not array(ev, 'f8', len(q)) or not array(bits, 'f4', len(q))):
+        return None
+    index = np.empty(len(q), np.int64)
+    if not len(q):
+        return index
+    views = _label_views(names)
+    if views is None:
+        return None
+    n = fn(len(q), nq, len(names), k, *map(ptr, (q,block,target,ev,bits)), views, ptr(index))
+    return index[:n] if n >= 0 else None
+
+
+def profile_seed_rows(q, target, ev, bits, h, query_digest, cap, inclusion, names, block=None):
+    """Exact profile row identities; -1 counts retry the decimal ordering in Python."""
+    fn = getattr(lib, 'parallax_seed_rows', None)
+    nq = len(query_digest[0])
+    if (fn is None or not (0 < nq < 2**31 and 0 < cap < 2**31)
             or not array(q, 'i4') or not bounded(q, nq) or np.any(q[1:] < q[:-1])
             or not array(target, 'i4', len(q)) or not array(ev, 'f8', len(q)) or not array(bits, 'f4', len(q))
             or not np.all(np.isfinite(bits)) or not np.all(np.isfinite(ev))
-            or len(h) != 2 or len(query_digest) != 2 or not all(array(a, 'u8', nt) for a in h)
-            or not all(array(a, 'u8', nq) for a in query_digest)):
+            or len(query_digest) != 2 or not all(array(a, 'u8', nq) for a in query_digest)):
+        return None
+    if block is None:
+        names, h = (names,), (h,)
+    elif not array(block, 'i4', len(q)):
+        return None
+    views = _label_views(names, h)
+    if views is None:
         return None
     starts = np.searchsorted(q, np.arange(nq+1, dtype=np.int32)).astype(np.int64)
     rows = np.empty((nq, cap), dtype=np.int64)
     counts = np.empty(nq, dtype=np.int32)
-    fn.restype = None
-    if len(names) != nt:
-        return None
-    buf, off = _encode_names_cached(names, cache_it=True)
-    fn.argtypes = [_I, _I, _I, _D] + [_P]*8 + [C.c_char_p, _P, _P, _P]
-    fn(nq, nt, cap, inclusion, *map(ptr, (starts, target, ev, bits, *h, *query_digest)),
-       buf, ptr(off), ptr(rows), ptr(counts))
+    fn(nq, len(names), cap, inclusion, *map(ptr, (starts, target, ev, bits, *query_digest)),
+       views, ptr(block), ptr(rows), ptr(counts))
     return rows, counts
+
+
+class _RowColumns(C.Structure):
+    _fields_ = [(key, _P) for key in ('block','target','value','hi','lo')]
+
+
+def merge_lists(prev, block, ids, values, k, offsets, digests):
+    """Merge complete, possibly strided lists; None leaves the caller's inputs intact."""
+    fn = getattr(lib, 'parallax_merge_lists', None)
+    if fn is None:
+        return None
+    height, width = ids.shape
+    prior = prev[0].shape[1] if prev else 0
+    if not (0 < height and 0 < width and 0 < k <= prior+width < 2**31
+            and 0 <= block < 2**31 and ids.shape == values.shape):
+        return None
+    types = ['i4','i4','f4']
+    h0 = h1 = None
+    targets = -1
+    if digests is not None:
+        h0, h1 = digests[block]
+        targets = len(h0)
+        if not (array(h0, 'u8') and array(h1, 'u8', targets)):
+            return None
+        types += ['u8','u8']
+        offsets = None
+    if offsets is not None and (not array(offsets, 'i8') or block >= len(offsets)):
+        return None
+    if prev and (len(prev) != len(types) or not all(
+            a.shape == (height,prior) and a.flags.c_contiguous and a.flags.aligned and a.dtype == dt
+            for a, dt in zip(prev, types))):
+        return None
+    ids = np.require(ids, np.int32, ('C', 'A'))
+    values = np.require(values, np.float32, ('C', 'A'))
+    new = tuple(np.empty((height,k), dt) for dt in types)
+    old_c, new_c = _RowColumns(*map(ptr,prev)), _RowColumns(*map(ptr,new))
+    ok = fn(height, prior, width, k, block, targets, ptr(ids), ptr(values), ptr(offsets),
+            0 if offsets is None else len(offsets), ptr(h0), ptr(h1), C.byref(old_c), C.byref(new_c))
+    return new if ok else None

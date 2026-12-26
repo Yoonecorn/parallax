@@ -81,8 +81,8 @@ def test_stale_abi_16_cuda_and_abi_5_arrays_rejected():
     from parallax._native_loader import NATIVE_ABI_VERSION, check_native_abi
     from parallax import _host_arrays as ha
 
-    assert NATIVE_ABI_VERSION == 19
-    assert ha.lib is not None and int(ha.lib.parallax_arrays_abi_version()) == 7
+    assert NATIVE_ABI_VERSION == 20
+    assert ha.lib is not None and int(ha.lib.parallax_arrays_abi_version()) == 8
 
     class _FakeFn:
         def __init__(self, v):
@@ -98,7 +98,8 @@ def test_stale_abi_16_cuda_and_abi_5_arrays_rejected():
     assert check_native_abi(_FakeLib(16)) is False
     assert check_native_abi(_FakeLib(17)) is False
     assert check_native_abi(_FakeLib(18)) is False
-    assert check_native_abi(_FakeLib(19)) is True
+    assert check_native_abi(_FakeLib(19)) is False
+    assert check_native_abi(_FakeLib(20)) is True
 
 
 def test_modes_pooled_tail_serialized_under_numba_workqueue_fallback():

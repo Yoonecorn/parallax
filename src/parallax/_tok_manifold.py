@@ -115,6 +115,7 @@ class UniversalTokenManifold:
         p3_f: torch.Tensor,        # (B, L, 20) float32
         aa_idx_t: torch.Tensor,    # (B, L) long/int in 0..21
         need_query_z_i8: bool = True,
+        need_target_codes: bool = True,
     ):
         """Project ProstT5 hidden states & 3Di posteriors directly on device in-flight.
 
@@ -130,7 +131,7 @@ class UniversalTokenManifold:
             z_u8 = torch.empty((B, L), dtype=torch.uint8, device=dev)
             z_i32 = torch.empty((B, L), dtype=torch.int32, device=dev)
             z_i8 = torch.empty((B, L, 64), dtype=torch.int8, device=dev) if need_query_z_i8 else None
-            return z_u8, z_i32, z_i8
+            return (z_u8, z_i32, z_i8) if need_target_codes else (None, None, z_i8)
 
         aa_cl = aa_idx_t.reshape(N).clamp(0, 21).long()
         hc = h_f.reshape(N, D) - dt["mu_aa"].index_select(0, aa_cl)
@@ -144,6 +145,13 @@ class UniversalTokenManifold:
                 proj_fn = getattr(_assignment, "project_linear", None)
         z = proj_fn(hc, dt["W_tok"]) if proj_fn is not None else (hc @ dt["W_tok"])
         z = z / torch.linalg.norm(z, dim=1, keepdim=True).clamp_min(1e-8)
+
+        # The search side consumes the unquantized-direction byte vector,
+        # never the database-only centroid IDs. Keep their construction local
+        # to the index builder or a caller asking for both outputs.
+        z_i8 = torch.round(z * 127.0).clamp(-127.0, 127.0).to(torch.int8).view(B, L, 64) if need_query_z_i8 else None
+        if not need_target_codes:
+            return None, None, z_i8
 
         # 1-byte Hellinger 256-VQ of 3Di posterior
         sp3 = torch.sqrt(p3_f.reshape(N, 20).clamp_min(0.0))
@@ -171,7 +179,6 @@ class UniversalTokenManifold:
                     pq_u32 = pq_u32 | (cm << (8 * m))
             pq_u32 = pq_u32.view(B, L)
 
-        z_i8 = torch.round(z * 127.0).clamp(-127.0, 127.0).to(torch.int8).view(B, L, 64) if need_query_z_i8 else None
         return p3_vq, pq_u32, z_i8
 
     def compute_target_tok_bias_u8(
@@ -221,7 +228,9 @@ class UniversalTokenManifold:
         if q_gpu is None or q_tok is None:
             return
         dt = self._dev_tensors(dev)
-        q_gpu["q_z_i8"] = torch.from_numpy(q_tok["q_z_i8"]).to(dev, non_blocking=True)
+        # The alignment workspace owns the device copy. The host reference
+        # is already kept in _host_tok, including during model reloading.
+        q_gpu["q_z_i8"] = torch.from_numpy(q_tok["q_z_i8"])
         q_gpu["q_phi_u8"] = torch.from_numpy(q_tok["q_phi_u8"]).to(dev, non_blocking=True)
         q_gpu["q_tok_bias_u8"] = torch.from_numpy(q_tok["q_tok_bias_u8"]).to(dev, non_blocking=True)
         q_gpu["_tok_cb_i8"] = dt["d_cb_i8"]

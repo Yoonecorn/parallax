@@ -9,6 +9,7 @@
 #endif
 #include <math_constants.h>
 #include <cstdint>
+#include <vector>
 #include <cmath>
 #include <cstdio>
 #include <cuda_runtime.h>
@@ -25,7 +26,7 @@ __constant__ float c_rvq_conf[8] = {
 };
 
 struct _CudaTokV2Ctx {
-    const float* q_p3_lut256;       // (256, lut_stride) float32 TRANSPOSED: V consecutive query residues share 1 L2 sector!
+    const float* q_p3_lut256;       // (wave_res, 256) float32: exact logf(fmaxf(1e-6f, sum exp_prof * c256))
     const int8_t* q_z_i8;           // (L_q, 64) int8, 16-byte aligned rows
     const int8_t* d_cb_i8;          // (4, 256, 16) int8 (16 KB L1/SMEM-resident PQ codebook)
     const uint8_t* q_phi_u8;        // (L_q,) uint8
@@ -33,12 +34,11 @@ struct _CudaTokV2Ctx {
     const uint8_t* t_p3_vq;         // (L_t,) uint8
     const uint32_t* t_tok_pq4;      // (L_t,) uint32
     const uint8_t* t_tok_bias_u8;   // (L_t,) uint8 (0.05 nat/step)
-    const int32_t* pair_lut_off;    // (P,) int32: compact LUT col offset for each pair p in wave
+    int64_t q_lut_base_qp;          // base residue offset for this query wave
     float phi_t_lut8[8];
     float w_tok;
     float kappa_over_denom;
     float psi_tok;
-    int32_t lut_stride;
     int32_t enabled;
 };
 
@@ -60,7 +60,7 @@ __device__ __forceinline__ int32_t _dp4a_i4(int4 a, int4 b, int32_t c) {
 }
 
 __global__ void __launch_bounds__(256) tok_v2_precompute_wave_luts_kernel(
-    const int64_t* __restrict__ active_qps,
+    int64_t base_qp,
     int32_t wave_res,
     const int8_t* __restrict__ q_3di_prof_flat,
     const float* __restrict__ d_c256_f32,
@@ -69,7 +69,7 @@ __global__ void __launch_bounds__(256) tok_v2_precompute_wave_luts_kernel(
 ) {
     const int32_t local_r = (int32_t)blockIdx.x;
     if (local_r >= wave_res) return;
-    const int64_t qp = active_qps[local_r];
+    const int64_t qp = base_qp + (int64_t)local_r;
     const int v = (int)threadIdx.x;
 
     __shared__ float sh_ep[20];
@@ -84,17 +84,73 @@ __global__ void __launch_bounds__(256) tok_v2_precompute_wave_luts_kernel(
     for (int a = 0; a < 20; ++a) {
         acc_p3 += sh_ep[a] * __ldg(&cr[a]);
     }
-    out_p3_lut256[(int64_t)v * (int64_t)wave_res + local_r] = logf(fmaxf(1e-6f, acc_p3));
+    out_p3_lut256[(int64_t)local_r * 256 + v] = logf(fmaxf(1e-6f, acc_p3));
+}
+
+template<int V>
+__global__ void __launch_bounds__(256) profile_packets_kernel(
+    int64_t base, int rows, const int8_t* __restrict__ packed,
+    const float* __restrict__ centroid, const float* __restrict__ exponential,
+    float* __restrict__ table
+) {
+    static_assert(V==4 || V==6);
+    __shared__ float query[V][20];
+    const int v=threadIdx.x;
+    const int64_t first=int64_t(blockIdx.x)*V;
+    if(v<V*20){
+        int64_t r=first+v/20;
+        query[v/20][v%20]=r<rows ? __ldg(exponential+(uint8_t)packed[20*(base+r)+v%20]) : 0.f;
+    }
+    __syncthreads();
+    float sums[V]={};
+    #pragma unroll
+    for(int a=0;a<20;++a){
+        float y=__ldg(centroid+v*20+a);
+        #pragma unroll
+        for(int i=0;i<V;++i)sums[i]+=query[i][a]*y;
+    }
+    #pragma unroll
+    for(int i=0;i<V;++i)sums[i]=logf(fmaxf(1e-6f,sums[i]));
+    float *out=table+first*256;
+    reinterpret_cast<float4*>(out)[v]=make_float4(sums[0],sums[1],sums[2],sums[3]);
+    if constexpr(V==6)reinterpret_cast<float2*>(out+4*256)[v]=make_float2(sums[4],sums[5]);
+}
+
+// Constant offsets let all kernels consume this small launch argument
+// directly rather than copying its dynamic array to each thread's stack.
+__device__ __forceinline__ float token_phi(const _CudaTokV2Ctx& ctx,int b) {
+    float x0=(b&1)?ctx.phi_t_lut8[1]:ctx.phi_t_lut8[0];
+    float x1=(b&1)?ctx.phi_t_lut8[3]:ctx.phi_t_lut8[2];
+    float x2=(b&1)?ctx.phi_t_lut8[5]:ctx.phi_t_lut8[4];
+    float x3=(b&1)?ctx.phi_t_lut8[7]:ctx.phi_t_lut8[6];
+    return (b&4) ? ((b&2) ? x3 : x2) : ((b&2) ? x1 : x0);
+}
+
+__device__ __forceinline__ float query_profile(const _CudaTokV2Ctx &ctx,
+        int64_t qp,int v,const int8_t* __restrict__ profile) {
+    if (ctx.enabled == 2) {
+        // Same accumulation order and logf as tok_v2_precompute_wave_luts_kernel.
+        const float* __restrict__ lut=ctx.q_p3_lut256;
+        const float* __restrict__ center=lut+256+v*20;
+        float acc=0.f;
+        #pragma unroll
+        for(int a=0;a<20;++a) {
+            float x=__ldg(lut+(uint8_t)__ldg(profile+qp*20+a));
+            acc+=x*__ldg(center+a);
+        }
+        return logf(fmaxf(1e-6f,acc));
+    }
+    return __ldg(&ctx.q_p3_lut256[(qp-ctx.q_lut_base_qp)*256+v]);
 }
 
 __device__ __forceinline__ float _eval_tok_v2_lut(
-    const _CudaTokV2Ctx& ctx, int32_t lut_row, int64_t qp, int64_t tp, int c_code, float b3_val
+    const _CudaTokV2Ctx& ctx, int64_t qp, int64_t tp, int c_code, float b3_val, const int8_t* profile
 ) {
     const uint8_t v = __ldg(&ctx.t_p3_vq[tp]);
-    const float s3_net = __ldg(&ctx.q_p3_lut256[(int64_t)v * (int64_t)ctx.lut_stride + (int64_t)lut_row]) - b3_val;
+    const float s3_net = query_profile(ctx,qp,v,profile) - b3_val;
 
     const uint8_t p_u8 = __ldg(&ctx.q_phi_u8[qp]);
-    const float w_eff = ctx.w_tok * ((float)p_u8 * (1.0f / 255.0f)) * ctx.phi_t_lut8[c_code & 7];
+    const float w_eff = ctx.w_tok * ((float)p_u8 * (1.0f / 255.0f)) * token_phi(ctx,c_code);
     if (!(w_eff > 0.0f)) return s3_net;
 
     const uint32_t pk = __ldg(&ctx.t_tok_pq4[tp]);
@@ -123,7 +179,7 @@ __device__ __forceinline__ void _warp_sub_score(
     const int8_t* __restrict__ q_3di_prof_flat,
     const float* __restrict__ sh_rvq, const float* __restrict__ sh_b62, const float* __restrict__ sh_m3di,
     bool has_tbias, float stop_pen, float neg_val,
-    float& se, float& sj, int64_t tp_g = -1, const _CudaTokV2Ctx* tok_ctx = nullptr, int32_t lut_row = 0
+    float& se, float& sj, int64_t tp_g = -1, const _CudaTokV2Ctx* tok_ctx = nullptr
 ) {
     se = neg_val; sj = neg_val;
     if (aa < 20) {
@@ -161,7 +217,7 @@ __device__ __forceinline__ void _warp_sub_score(
                         float s_str = s3_v - bi;
                         if constexpr (HAS_PROF) {
                             if (tok_ctx != nullptr && tok_ctx->enabled && tp_g >= 0) {
-                                s_str = _eval_tok_v2_lut(*tok_ctx, lut_row, qp, tp_g, (t3d >> 5) & 7, bi);
+                                s_str = _eval_tok_v2_lut(*tok_ctx, qp, tp_g, (t3d >> 5) & 7, bi, q_3di_prof_flat);
                             }
                         }
                         sj = (1.0f - al) * s_evo + al * s_str;
@@ -229,7 +285,65 @@ __device__ __forceinline__ float local_max3(float d,float i,float e) {
     return fmaxf(fmaxf(d,i),fmaxf(e,0.f));
 #endif
 }
-template <bool COMPUTE_JNT, int QS_STEP, bool HAS_PROF, bool TOK_V2 = false>
+// Six adjacent query rows fit in one word. Each five-bit record stores
+// the winning predecessor plus *outgoing* horizontal/vertical continuation
+// bits. Following a gap thus consults the predecessor's word.
+struct DirectionTape {
+    uint8_t *arena;
+    const int64_t *starts;
+    int slots;
+    int64_t bytes;
+    int *out;
+    // Uniform slots are used when writing the matched columns of a box.
+    int64_t stride;
+    const int *offset, *length;
+    const int64_t *column;
+    int *query, *target;
+};
+__device__ __forceinline__ bool trace_slot_fits(const int64_t*,int,int,int64_t,int64_t);
+
+template<int S,int V,bool Columns>
+__device__ __forceinline__ void finish_tape(const uint32_t *words,int lt,
+        const uint8_t *query,const uint8_t *target,int32_t *out,int endpoint,int pad,int *oq,int *ot,int64_t cap,int qb,int tb) {
+    int i=0,j=0,first_i=0,first_j=0,length=0,id=0,miss=0,opens=0,shifts=0;
+    if(endpoint>=0){
+        i=endpoint/lt; j=endpoint%lt;
+        int x=i,y=j,gap=0;
+        while(x>=0 && y>=0){
+            const int group=(x+pad)/V, lane=group&31;
+            const int64_t tick=int64_t(group>>5)*lt+(y+lane)%lt;
+            const unsigned bits=words[32*tick+lane]>>(5*((x+pad)%V));
+            const bool more=(gap==4 && (bits&8u)) || (gap==5 && (bits&16u));
+            const int step=more ? gap : int(bits&7u);
+            if(!step)break;
+            first_i=x;first_j=y;++length;
+            if(step<=3){
+                if constexpr(Columns){
+                    if(id<cap){oq[id]=qb+x;ot[id]=tb+y;++id;}
+                }else if(query[x]==target[y] && query[x]<20)++id; else ++miss;
+                if(step!=1){ ++shifts; ++opens; }
+                x-=step==1?S:step==2?2:4; --y;gap=0;
+            } else {
+                if(!more)++opens;
+                if(step==4)--y; else x-=S;
+                gap=step;
+            }
+        }
+    }
+    if constexpr(Columns){
+        const int count=id+miss;
+        *out=count;
+        for(int a=0,b=count-1;a<b;++a,--b){
+            const int q=oq[a],t=ot[a];
+            oq[a]=oq[b];ot[a]=ot[b];oq[b]=q;ot[b]=t;
+        }
+    } else {
+        out[0]=first_i;out[1]=i;out[2]=first_j;out[3]=j;
+        out[4]=length;out[5]=id;out[6]=miss;out[7]=opens;out[8]=shifts;
+    }
+}
+
+template <bool COMPUTE_JNT, int QS_STEP, bool HAS_PROF, bool TOK_V2 = false, bool TRACE=false, bool Columns=false>
 __global__ void __launch_bounds__(64) fsw3_systolic_kernel(
     int32_t P,
     const int32_t* __restrict__ pair_q_idx, const int32_t* __restrict__ pair_t_idx,
@@ -245,10 +359,10 @@ __global__ void __launch_bounds__(64) fsw3_systolic_kernel(
     float go_j, float ge_j, float fs_j, int32_t reverse_target,
     const int8_t* __restrict__ q_3di_prof_flat,
     float* __restrict__ out_evo, float* __restrict__ out_jnt,
-    _CudaTokV2Ctx tok_ctx
+    _CudaTokV2Ctx tok_ctx, DirectionTape tape
 ) {
     constexpr int S=QS_STEP;
-    constexpr int V = TOK_V2 ? 6 : 9;
+    constexpr int V = TOK_V2 ? (S == 1 ? 4 : 6) : 9;
     constexpr int W = 2;
     constexpr int width=V*32;
     static_assert(V%S==0 && (S==1 || V>=4),"whole periods and a complete border");
@@ -256,11 +370,11 @@ __global__ void __launch_bounds__(64) fsw3_systolic_kernel(
     __shared__ unsigned profiles[W][(COMPUTE_JNT && HAS_PROF && !TOK_V2 && S != 1) ? V : 1][(COMPUTE_JNT && HAS_PROF && !TOK_V2 && S != 1) ? 5 : 1][32];
     __shared__ float2 state[W][64];
     __shared__ int type[W][64];
-    __shared__ uint8_t sh_tvq[W][TOK_V2 ? 64 : 1];
+    // One defined packet for every position in the 64-slot ring. Missing
+    // residues have zero confidence, so their operands never affect a score.
+    __shared__ unsigned sh_tvq[W][TOK_V2 ? 64 : 1];
     __shared__ uint32_t sh_tpq4[W][TOK_V2 ? 64 : 1];
-    __shared__ uint8_t sh_ttb[W][TOK_V2 ? 64 : 1];
     __shared__ float sh_tphi[W][TOK_V2 ? 64 : 1];
-    __shared__ uint8_t sh_tok_ok[W][TOK_V2 ? 64 : 1];
     __shared__ int4 sh_cb[TOK_V2 ? 1024 : 1];
     __shared__ float sh_rvq[1280],sh_b62[400],sh_m3di[21*21];
     for(int i=threadIdx.x;i<1280;i+=32*W)sh_rvq[i]=c_rvq_T[i];
@@ -277,22 +391,72 @@ __global__ void __launch_bounds__(64) fsw3_systolic_kernel(
     }
     __syncthreads();
     const int lane=threadIdx.x&31,warp=threadIdx.x>>5;
-    float2* bounds=bnd_buf+(int64_t)(blockIdx.x*W+warp)*max_lq_stride*2;
+    const int worker=blockIdx.x*W+warp;
+    float2* bounds=TRACE?nullptr:bnd_buf+(int64_t)worker*max_lq_stride*2;
+    if constexpr(TRACE){if(worker>=P)return;}
+    bool initial=TRACE;
     const float2 z=make_float2(0,0);
     const float2 g=make_float2(go,go_j),d=make_float2(ge,ge_j),f=make_float2(fs,fs_j);
     while(true){
-        int p=(lane==0)?atomicAdd(cursor,1):0;
+        int p=0;
+        if(lane==0){
+            p=initial?worker:int(min(unsigned(P),unsigned(TRACE?gridDim.x*W:0)+unsigned(atomicAdd(cursor,1))));
+        }
+        initial=false;
         p=__shfl_sync(0xffffffffu,p,0);
         if(p>=P)break;
-        const int64_t qs=q_offsets[pair_q_idx[p]]+pair_q_off[p],ts=t_offsets[pair_t_idx[p]];
-        const int Lq=pair_q_len[p],Lt=(int)(t_offsets[pair_t_idx[p]+1]-ts);
+        const int qi=pair_q_idx[p],ti=pair_t_idx[p];
+        const int qb=pair_q_off[p],tb=Columns?tape.offset[p]:0;
+        const int Lq=pair_q_len[p];
+        if constexpr(Columns){
+            if(qi<0 || ti<0 || qb<0 || tb<0 || Lq<S || tape.length[p]<=0 ||
+               tape.column[p+1]<=tape.column[p]){
+                if(!lane)tape.out[p]=0;
+                continue;
+            }
+        }
+        const int64_t qs=q_offsets[qi]+qb,ts=t_offsets[ti]+tb;
+        const int Lt=Columns?tape.length[p]:int(t_offsets[ti+1]-ts);
+        if constexpr(Columns){
+            if(qs+Lq>q_offsets[qi+1] || ts+Lt>t_offsets[ti+1]){
+                if(!lane)tape.out[p]=0;
+                continue;
+            }
+        }
+        // A leading run of at most V-1 neutral rows makes query packets
+        // agree with lane boundaries. No padded cell can start a local path.
+        const int pad=TOK_V2 && tok_ctx.enabled==V ? int((qs-tok_ctx.q_lut_base_qp)%V) : 0;
+        int where=INT_MAX;
+        uint32_t* words=nullptr;
+        if constexpr(TRACE){
+            static_assert((S==3 || Columns) && TOK_V2);
+            if constexpr(!Columns){
+                if(Lq<S || Lt<=0){
+                    if(lane<9)tape.out[int64_t(p)*9+lane]=0;
+                    continue;
+                }
+            }
+            // Store a complete four-row affine frontier plus one word
+            // per group of V cells. Marks are read after the warp joins.
+            const int64_t span=int64_t(Lt)*(64+128*(1+(int64_t(Lq)+pad-1)/width));
+            const bool fits=Columns ? span<=tape.stride :
+                trace_slot_fits(tape.starts,worker,tape.slots,span,tape.bytes);
+            if((!Columns && Lt>4096) || Lq>INT_MAX-width || Lt>INT_MAX-31 ||
+                    (int64_t(Lq)+width)*Lt>INT_MAX || !fits){
+                if(lane==0)tape.out[Columns?p:int64_t(p)*9+4]=-1;
+                continue;
+            }
+            const int64_t base=Columns?int64_t(worker)*tape.stride:tape.starts[worker];
+            bounds=reinterpret_cast<float2*>(tape.arena+base);
+            words=reinterpret_cast<uint32_t*>(bounds+8*int64_t(Lt));
+        }
         float2 best=z;
         // A warp strip covers V residues per lane. Distribute the full
         // number of 32-residue groups evenly: no strip pads except the
         // last, and no strip uses more registers than the full one.
-        const int strips = 1 + (Lq - 1) / width;
+        const int strips = 1 + (int64_t(Lq) + pad - 1) / width;
         const int groups = 1 + (Lq - 1) / 32;
-        if (Lq>=S && Lt) for (int depth=0,i0=0; depth<strips; ++depth) {
+        if (Lq>=S && Lt) for (int depth=0,i0=-pad; depth<strips; ++depth) {
             const int tile = (S==1 && COMPUTE_JNT && HAS_PROF && !TOK_V2)
                            ? groups/strips + (depth < groups%strips) : V;
             const auto stripe = [&](auto columns) {
@@ -300,25 +464,26 @@ __global__ void __launch_bounds__(64) fsw3_systolic_kernel(
             int qa[V];
             [[maybe_unused]] int qstate[V];
             [[maybe_unused]] float alpha[V], bias[V];
-            [[maybe_unused]] const int32_t lut_base = TOK_V2 ? tok_ctx.pair_lut_off[p] : 0;
             [[maybe_unused]] int32_t qr_loc[TOK_V2 ? V : 1];
             [[maybe_unused]] float q_wphi[TOK_V2 ? V : 1];
             [[maybe_unused]] int32_t q_tb[TOK_V2 ? V : 1];
+            [[maybe_unused]] int4 qz0[TOK_V2 ? V : 1], qz1[TOK_V2 ? V : 1], qz2[TOK_V2 ? V : 1], qz3[TOK_V2 ? V : 1];
             [[maybe_unused]] unsigned packed[(COMPUTE_JNT && HAS_PROF && !TOK_V2 && S == 1) ? V : 1][(COMPUTE_JNT && HAS_PROF && !TOK_V2 && S == 1) ? 5 : 1];
             #pragma unroll
             for (int c=0;c<V;++c){
                 const int local=V*lane+c;
-                const bool valid=local<Lq-i0;
-                const int off_i = valid ? i0+local : 0;
-                const int64_t r=qs+off_i;
+                const bool valid=i0+local>=0 && i0+local<Lq;
+                const int64_t r=qs+(valid ? i0+local : 0);
                 const int a=valid ? min(21,(int)q_aa_flat[r]) : 20;
                 qa[c]=a;
                 if constexpr(COMPUTE_JNT){
                     alpha[c]=a<20?fmaxf(0.f,q_alpha_flat[r]):0.f;bias[c]=q_bias_flat[r];
                     if constexpr(TOK_V2){
-                        qr_loc[c]=lut_base + off_i;
+                        qr_loc[c]=(int32_t)(r-tok_ctx.q_lut_base_qp);
                         q_wphi[c]=tok_ctx.w_tok*((float)__ldg(&tok_ctx.q_phi_u8[r])*(1.f/255.f));
                         q_tb[c]=(int32_t)__ldg(&tok_ctx.q_tok_bias_u8[r]);
+                        const int4* __restrict__ qr = reinterpret_cast<const int4*>(tok_ctx.q_z_i8 + (r * 64));
+                        qz0[c]=__ldg(qr+0); qz1[c]=__ldg(qr+1); qz2[c]=__ldg(qr+2); qz3[c]=__ldg(qr+3);
                     } else if constexpr(HAS_PROF){
                         auto* row=reinterpret_cast<const unsigned*>(q_3di_prof_flat+20*r);
                         #pragma unroll
@@ -332,7 +497,10 @@ __global__ void __launch_bounds__(64) fsw3_systolic_kernel(
             #pragma unroll 4
             for(int a=0;a<22;++a)sh_evo[warp][a][32+lane]=0.f;
             state[warp][32+lane]=z;type[warp][32+lane]=0;
-            if constexpr(TOK_V2) sh_tok_ok[warp][32+lane]=0;
+            if constexpr(TOK_V2) {
+                sh_tvq[warp][32+lane]=sh_tpq4[warp][32+lane]=0;
+                sh_tphi[warp][32+lane]=0.f;
+            }
             __syncwarp();
             float2 h[V],e[V],carry[S],border[4],prev[4], edge[S==1?2:7];
             #pragma unroll
@@ -341,7 +509,7 @@ __global__ void __launch_bounds__(64) fsw3_systolic_kernel(
             for(int c=0;c<4;++c)prev[c]=border[c]=z;
             #pragma unroll
             for(int c=0;c<S;++c)carry[c]=z;
-            const bool first=i0==0,last=V*32>=Lq-i0;
+            const bool first=i0<=0,last=V*32>=Lq-i0;
             const int end=Lt+min(31,(Lq-1-i0)/V);
             #pragma unroll 1
             for(int u=0;u<end;++u){
@@ -372,14 +540,9 @@ __global__ void __launch_bounds__(64) fsw3_systolic_kernel(
                         type[warp][v&63]=min(20,b&31);
                     }
                     if constexpr(TOK_V2){
-                        const bool ok=(v<Lt && a<20);
-                        sh_tok_ok[warp][v&63]=ok?1:0;
-                        if(ok){
-                            sh_tvq[warp][v&63]=__ldg(&tok_ctx.t_p3_vq[t]);
-                            sh_tpq4[warp][v&63]=__ldg(&tok_ctx.t_tok_pq4[t]);
-                            sh_ttb[warp][v&63]=__ldg(&tok_ctx.t_tok_bias_u8[t]);
-                            sh_tphi[warp][v&63]=tok_ctx.phi_t_lut8[(b>>5)&7];
-                        }
+                        sh_tvq[warp][v&63]=unsigned(__ldg(&tok_ctx.t_p3_vq[t]))+256u*__ldg(&tok_ctx.t_tok_bias_u8[t]);
+                        sh_tpq4[warp][v&63]=__ldg(&tok_ctx.t_tok_pq4[t]);
+                        sh_tphi[warp][v&63]=token_phi(tok_ctx,b>>5);
                     }
                     __syncwarp();
                 }
@@ -405,24 +568,35 @@ __global__ void __launch_bounds__(64) fsw3_systolic_kernel(
                                              __shfl_sync(0xffffffffu,source.y,u&31));
                     if(lane==0)carry[k]=b;
                 }
-                [[maybe_unused]] bool tok_ta_ok=false;
+                [[maybe_unused]] unsigned direction=0;
                 [[maybe_unused]] int ttb_j=0;
                 [[maybe_unused]] float tphi_j=0.f;
-                [[maybe_unused]] const float* p3_row_j=nullptr;
                 [[maybe_unused]] int4 cb0, cb1, cb2, cb3;
+                [[maybe_unused]] float p3[TOK_V2 ? V : 1];
                 if constexpr(TOK_V2){
-                    if(live && sh_tok_ok[warp][j&63]){
-                        tok_ta_ok=true;
-                        const int tvq_j=(int)sh_tvq[warp][j&63];
-                        p3_row_j=tok_ctx.q_p3_lut256+(int64_t)tvq_j*(int64_t)tok_ctx.lut_stride;
-                        const uint32_t tpk_j=sh_tpq4[warp][j&63];
-                        ttb_j=(int)sh_ttb[warp][j&63];
-                        tphi_j=sh_tphi[warp][j&63];
-                        cb0=sh_cb[      (int)(tpk_j&255u)];
-                        cb1=sh_cb[256 + (int)((tpk_j>>8)&255u)];
-                        cb2=sh_cb[512 + (int)((tpk_j>>16)&255u)];
-                        cb3=sh_cb[768 + (int)((tpk_j>>24)&255u)];
+                    const unsigned tag=sh_tvq[warp][j&63];
+                    const uint32_t keys=sh_tpq4[warp][j&63];
+                    ttb_j=int(tag>>8);
+                    tphi_j=sh_tphi[warp][j&63];
+                    if(tok_ctx.enabled==V){
+                        const int offset=i0+V*lane;
+                        const int64_t base=qs-tok_ctx.q_lut_base_qp+(offset<Lq?offset:-pad);
+                        const float *row=tok_ctx.q_p3_lut256+base*256;
+                        const unsigned v=tag&255u;
+                        const auto a=__ldg(reinterpret_cast<const float4*>(row)+v);
+                        p3[0]=a.x;p3[1]=a.y;p3[2]=a.z;p3[3]=a.w;
+                        if constexpr(V==6){
+                            const auto b=__ldg(reinterpret_cast<const float2*>(row+4*256)+v);
+                            p3[4]=b.x;p3[5]=b.y;
+                        }
+                    } else {
+                        #pragma unroll
+                        for(int c=0;c<V;c++)p3[c]=__ldg(tok_ctx.q_p3_lut256+int64_t(qr_loc[c])*256+(tag&255u));
                     }
+                    cb0=sh_cb[      (keys&255u)];
+                    cb1=sh_cb[256 + ((keys>>8)&255u)];
+                    cb2=sh_cb[512 + ((keys>>16)&255u)];
+                    cb3=sh_cb[768 + (keys>>24)];
                 }
                 #pragma unroll
                 for(int c=0;c<V;++c){
@@ -433,23 +607,18 @@ __global__ void __launch_bounds__(64) fsw3_systolic_kernel(
                         float bi=t_bias_flat?.5f*(bias[c]+tdata.y):bias[c];
                         float s_str=0.f;
                         if constexpr(TOK_V2){
-                            if(tok_ta_ok && qa[c]<20 && w>0.f){
-                                const float s3_n=__ldg(&p3_row_j[qr_loc[c]])-bi;
-                                const float w_ef=q_wphi[c]*tphi_j;
-                                if(!(w_ef>0.f)){
-                                    s_str=s3_n;
-                                } else {
-                                    const int64_t r_c = qs + (int64_t)(qr_loc[c] - lut_base);
-                                    const int4* __restrict__ qr = reinterpret_cast<const int4*>(tok_ctx.q_z_i8 + (r_c * 64));
-                                    int32_t d_i32=_dp4a_i4(__ldg(qr + 0), cb0, 0);
-                                    d_i32=_dp4a_i4(__ldg(qr + 1), cb1, d_i32);
-                                    d_i32=_dp4a_i4(__ldg(qr + 2), cb2, d_i32);
-                                    d_i32=_dp4a_i4(__ldg(qr + 3), cb3, d_i32);
-                                    const float ell=(float)d_i32*tok_ctx.kappa_over_denom-tok_ctx.psi_tok;
-                                    const float b_tk=0.025f*(float)(q_tb[c]+ttb_j);
-                                    s_str=(1.f-w_ef)*s3_n+w_ef*(ell-b_tk);
-                                }
-                            }
+                            // Four independent sums over disjoint signed-byte products.
+                            // The full bound 64*128*128 fits in int32 and exact FP32.
+                            int d0=_dp4a_i4(qz0[c],cb0,0);
+                            int d1=_dp4a_i4(qz1[c],cb1,0);
+                            int d2=_dp4a_i4(qz2[c],cb2,0);
+                            int d3=_dp4a_i4(qz3[c],cb3,0);
+                            float ell=float((d0+d1)+(d2+d3))*tok_ctx.kappa_over_denom-tok_ctx.psi_tok;
+                            float btk=.025f*float(q_tb[c]+ttb_j);
+                            float rel=q_wphi[c]*tphi_j;
+                            float net=p3[c]-bi;
+                            float mixed=rel>0.f?(1.f-rel)*net+rel*(ell-btk):net;
+                            s_str=w>0.f?mixed:0.f;
                         } else if constexpr(HAS_PROF){
                             unsigned word;
                             if constexpr (S==1) {
@@ -469,17 +638,41 @@ __global__ void __launch_bounds__(64) fsw3_systolic_kernel(
                         sj=(1.f-w)*se+w*s_str;
                     }
                     float2 parent=diagonal[0];
-                    if constexpr(S==3)parent=_f2_max(diagonal[2],_f2_sub(_f2_max(diagonal[1],diagonal[3]),f));
+                    unsigned source=1;
+                    if constexpr(TRACE && S==3){
+                        parent=diagonal[2];
+                        const float left=diagonal[1].y-f.y,right=diagonal[3].y-f.y;
+                        if(left>parent.y){parent.y=left;source=2;}
+                        if(right>parent.y){parent.y=right;source=3;}
+                    } else if constexpr(S==3)parent=_f2_max(diagonal[2],_f2_sub(_f2_max(diagonal[1],diagonal[3]),f));
                     #pragma unroll
                     for(int k=3;k>0;--k)diagonal[k]=diagonal[k-1];
                     diagonal[0]=h[c];
-                    const float2 dp=make_float2(parent.x+se,parent.y+sj);
+                    const float2 dp=make_float2(TRACE?0.f:parent.x+se,parent.y+sj);
                     const auto inc=carry[c%S];
-                    h[c]=make_float2(local_max3(dp.x,inc.x,e[c].x),COMPUTE_JNT?local_max3(dp.y,inc.y,e[c].y):0.f);
+                    h[c]=make_float2(TRACE?0.f:local_max3(dp.x,inc.x,e[c].x),COMPUTE_JNT?local_max3(dp.y,inc.y,e[c].y):0.f);
                     const float2 open=_f2_sub(h[c],g);
+                    if constexpr(TRACE){
+                        unsigned code=dp.y>0.f?source:0u;
+                        if(e[c].y>fmaxf(0.f,dp.y))code=4u;
+                        if(inc.y>fmaxf(0.f,fmaxf(dp.y,e[c].y)))code=5u;
+                        if(e[c].y-d.y>open.y)code|=8u;
+                        if(inc.y-d.y>open.y)code|=16u;
+                        direction|=code<<(5*c);
+                        // A nonnegative gap cost cannot improve on its source
+                        // or precede it on a row-major tie.
+                        const int pos=(i0+V*lane+c)*Lt+j;
+                        if(dp.y>best.y || (dp.y==best.y && pos<where)){where=pos;best.y=dp.y;}
+                    }
                     e[c]=_f2_max(open,_f2_sub(e[c],d));
                     carry[c%S]=_f2_max(open,_f2_sub(inc,d));
-                    best=_f2_max(best,dp);
+                    if constexpr(!TRACE)best=_f2_max(best,dp);
+                }
+                if constexpr(TRACE){
+                    if(live){
+                        const int slot=u<Lt?u:u%Lt;
+                        words[(int64_t(depth)*Lt+slot)*32+lane]=direction;
+                    }
                 }
                 #pragma unroll
                 for(int k=0;k<(S==1?1:4);++k)border[k]=h[V-1-k];
@@ -506,19 +699,29 @@ __global__ void __launch_bounds__(64) fsw3_systolic_kernel(
                     case 8: stripe(std::integral_constant<int,8>{}); break;
                     default: stripe(std::integral_constant<int,V>{});
                 }
-            } else if constexpr(S==1 && COMPUTE_JNT && HAS_PROF && TOK_V2) {
-                switch (tile) {
-                    case 1: stripe(std::integral_constant<int,1>{}); break;
-                    case 2: stripe(std::integral_constant<int,2>{}); break;
-                    case 3: stripe(std::integral_constant<int,3>{}); break;
-                    default: stripe(std::integral_constant<int,V>{});
-                }
             } else stripe(std::integral_constant<int,V>{});
             if (depth+1 < strips) i0+=32*tile;
         }
-        #pragma unroll
-        for(int distance=16;distance>0;distance>>=1)best=_f2_max(best,_f2_shfl_down(best,distance));
-        if(lane==0){out_evo[p]=best.x;if constexpr(COMPUTE_JNT)out_jnt[p]=best.y;}
+        if constexpr(TRACE){
+            #pragma unroll
+            for(int distance=16;distance>0;distance>>=1){
+                const float score=__shfl_down_sync(0xffffffffu,best.y,distance);
+                const int pos=__shfl_down_sync(0xffffffffu,where,distance);
+                if(score>best.y || (score==best.y && pos<where)){best.y=score;where=pos;}
+            }
+            if(!lane){
+                const int64_t pos=Columns?tape.column[p]:0;
+                finish_tape<S,V,Columns>(words,Lt,q_aa_flat+qs,t_aa_flat+ts,
+                    tape.out+(Columns?p:int64_t(p)*9),best.y>0.f?where:-1,pad,
+                    Columns?tape.query+pos:nullptr,Columns?tape.target+pos:nullptr,
+                    Columns?tape.column[p+1]-pos:0,qb,tb);
+            }
+            __syncwarp();
+        } else {
+            #pragma unroll
+            for(int distance=16;distance>0;distance>>=1)best=_f2_max(best,_f2_shfl_down(best,distance));
+            if(lane==0){out_evo[p]=best.x;if constexpr(COMPUTE_JNT)out_jnt[p]=best.y;}
+        }
     }
 }
 
@@ -552,7 +755,7 @@ __device__ __forceinline__ void walk_choose(Walk &best,int &where,Walk x,int pos
     const bool better=(x.h>best.h)||(x.h==best.h&&pos<where);
     best=better?x:best;where=better?pos:where;
 }
-template <bool COMPUTE_JNT, bool HAS_PROF, bool TOK_V2 = false>
+template <bool COMPUTE_JNT, bool HAS_PROF, bool TOK_V2 = false, bool SCORE=false>
 __global__ void __launch_bounds__(64) fsw3_walk_kernel(
     int32_t P,
     const int32_t* __restrict__ pair_q_idx, const int32_t* __restrict__ pair_t_idx,
@@ -567,9 +770,9 @@ __global__ void __launch_bounds__(64) fsw3_walk_kernel(
     float go, float ge, float fs, float stop_pen,
     const int8_t* __restrict__ q_3di_prof_flat,
     int32_t* __restrict__ out_tb,
-    _CudaTokV2Ctx tok_ctx
+    _CudaTokV2Ctx tok_ctx, float* oe, float* oj, float seq_go, float seq_ge
 ) {
-    constexpr int V = 6;
+    constexpr int V = TOK_V2 ? 4 : 6;
     constexpr int W = 2;
     constexpr int width=V*32;
     constexpr int S=1;
@@ -578,11 +781,11 @@ __global__ void __launch_bounds__(64) fsw3_walk_kernel(
     __shared__ unsigned profiles[W][(COMPUTE_JNT && HAS_PROF && !TOK_V2) ? V : 1][(COMPUTE_JNT && HAS_PROF && !TOK_V2) ? 5 : 1][32];
     __shared__ float2 state[W][64];
     __shared__ int type[W][64];
-    __shared__ uint8_t sh_tvq[W][TOK_V2 ? 64 : 1];
+    // One defined packet for every position in the 64-slot ring. Missing
+    // residues have zero confidence, so their operands never affect a score.
+    __shared__ unsigned sh_tvq[W][TOK_V2 ? 64 : 1];
     __shared__ uint32_t sh_tpq4[W][TOK_V2 ? 64 : 1];
-    __shared__ uint8_t sh_ttb[W][TOK_V2 ? 64 : 1];
     __shared__ float sh_tphi[W][TOK_V2 ? 64 : 1];
-    __shared__ uint8_t sh_tok_ok[W][TOK_V2 ? 64 : 1];
     __shared__ int4 sh_cb[TOK_V2 ? 1024 : 1];
     __shared__ float sh_rvq[1280],sh_b62[400],sh_m3di[21*21];
     for(int i=threadIdx.x;i<1280;i+=32*W)sh_rvq[i]=c_rvq_T[i];
@@ -599,7 +802,14 @@ __global__ void __launch_bounds__(64) fsw3_walk_kernel(
     }
     __syncthreads();
     const int lane=threadIdx.x&31,warp=threadIdx.x>>5;
-    Walk* bounds=bnd_buf+(int64_t)(blockIdx.x*W+warp)*max_lq_stride*2;
+    // A joint path can be retained while scoring both channels. The
+    // two joint boundaries require 24 bytes, plus eight for the other
+    // score and its vertical gap. Non-scoring walks keep the original size.
+    static_assert(sizeof(Walk)==12);
+    const int64_t worker=int64_t(blockIdx.x)*W+warp;
+    Walk* bounds=reinterpret_cast<Walk*>(reinterpret_cast<uint8_t*>(bnd_buf)
+                        +worker*max_lq_stride*(SCORE?32:24));
+    auto* aux=reinterpret_cast<float2*>(bounds+2*int64_t(max_lq_stride));
     const float2 z=make_float2(0,0);
     __shared__ unsigned taa[W][64];
     while(true){
@@ -608,32 +818,41 @@ __global__ void __launch_bounds__(64) fsw3_walk_kernel(
         if(p>=P)break;
         const int64_t qs=q_offsets[pair_q_idx[p]]+pair_q_off[p],ts=t_offsets[pair_t_idx[p]];
         const int Lq=pair_q_len[p],Lt=(int)(t_offsets[pair_t_idx[p]+1]-ts);
+        // A leading run of at most V-1 neutral rows makes query packets
+        // agree with lane boundaries. No padded cell can start a local path.
+        const int pad=TOK_V2 && tok_ctx.enabled==V ? int((qs-tok_ctx.q_lut_base_qp)%V) : 0;
         Walk best{};int where=-1;
-        if(Lq>4096||Lt>4096||Lt>max_lq_stride){
-            if(!lane)out_tb[(int64_t)p*9+4]=-1;
+        float seq_max=0.f;
+        const bool known=Lq<=4096 && Lt<=4096;
+        if((!SCORE && !known) || (Lt>max_lq_stride && Lq+int64_t(pad)>width)){
+            if(!lane){
+                if constexpr(SCORE){oe[p]=oj[p]=CUDART_NAN_F;out_tb[int64_t(p)*3]=-1;}
+                else out_tb[int64_t(p)*9+4]=-1;
+            }
             continue;
         }
-        if(Lq>=S && Lt)for(int i0=0;i0<Lq;i0+=width){
+        if(Lq>=S && Lt)for(int i0=-pad;i0<Lq;i0+=width){
             int qa[V];
             [[maybe_unused]] int qstate[V];
             [[maybe_unused]] float alpha[V], bias[V];
-            [[maybe_unused]] const int32_t lut_base = TOK_V2 ? tok_ctx.pair_lut_off[p] : 0;
             [[maybe_unused]] int32_t qr_loc[TOK_V2 ? V : 1];
             [[maybe_unused]] float q_wphi[TOK_V2 ? V : 1];
             [[maybe_unused]] int32_t q_tb[TOK_V2 ? V : 1];
+            [[maybe_unused]] int4 qz0[TOK_V2 ? V : 1], qz1[TOK_V2 ? V : 1], qz2[TOK_V2 ? V : 1], qz3[TOK_V2 ? V : 1];
             #pragma unroll
             for (int c=0;c<V;++c){
                 const int i=i0+V*lane+c;
-                const int off_i = (i<Lq?i:0);
-                const int64_t r=qs+off_i;
-                const int a=i<Lq?min(21,(int)q_aa_flat[r]):20;
+                const int64_t r=qs+(i>=0&&i<Lq?i:0);
+                const int a=i>=0&&i<Lq?min(21,(int)q_aa_flat[r]):20;
                 qa[c]=a;
                 if constexpr(COMPUTE_JNT){
                     alpha[c]=a<20?fmaxf(0.f,q_alpha_flat[r]):0.f;bias[c]=q_bias_flat[r];
                     if constexpr(TOK_V2){
-                        qr_loc[c]=lut_base + off_i;
+                        qr_loc[c]=(int32_t)(r-tok_ctx.q_lut_base_qp);
                         q_wphi[c]=tok_ctx.w_tok*((float)__ldg(&tok_ctx.q_phi_u8[r])*(1.f/255.f));
                         q_tb[c]=(int32_t)__ldg(&tok_ctx.q_tok_bias_u8[r]);
+                        const int4* __restrict__ qr = reinterpret_cast<const int4*>(tok_ctx.q_z_i8 + (r * 64));
+                        qz0[c]=__ldg(qr+0); qz1[c]=__ldg(qr+1); qz2[c]=__ldg(qr+2); qz3[c]=__ldg(qr+3);
                     } else if constexpr(HAS_PROF){
                         auto* row=reinterpret_cast<const unsigned*>(q_3di_prof_flat+20*r);
                         #pragma unroll
@@ -644,12 +863,16 @@ __global__ void __launch_bounds__(64) fsw3_walk_kernel(
             #pragma unroll 4
             for(int a=0;a<22;++a)sh_evo[warp][a][32+lane]=0.f;
             state[warp][32+lane]=z;type[warp][32+lane]=0;taa[warp][32+lane]=20;
-            if constexpr(TOK_V2) sh_tok_ok[warp][32+lane]=0;
+            if constexpr(TOK_V2) {
+                sh_tvq[warp][32+lane]=sh_tpq4[warp][32+lane]=0;
+                sh_tphi[warp][32+lane]=0.f;
+            }
             __syncwarp();
             Walk h[V],e[V],border{},carry{},prev{};
+            float seq[V]={},egap[V]={},left=0.f,tail=0.f,up=0.f;
             #pragma unroll
             for(int c=0;c<V;++c)h[c]=e[c]=Walk{};
-            const bool first=i0==0,last=i0+width>=Lq;
+            const bool first=i0<=0,last=i0+width>=Lq;
             const int end=Lt+min(31,(Lq-1-i0)/V);
             #pragma unroll 1
             for(int u=0;u<end;++u){
@@ -674,14 +897,9 @@ __global__ void __launch_bounds__(64) fsw3_walk_kernel(
                         type[warp][v&63]=min(20,b&31);
                     }
                     if constexpr(TOK_V2){
-                        const bool ok=(v<Lt && a<20);
-                        sh_tok_ok[warp][v&63]=ok?1:0;
-                        if(ok){
-                            sh_tvq[warp][v&63]=__ldg(&tok_ctx.t_p3_vq[t]);
-                            sh_tpq4[warp][v&63]=__ldg(&tok_ctx.t_tok_pq4[t]);
-                            sh_ttb[warp][v&63]=__ldg(&tok_ctx.t_tok_bias_u8[t]);
-                            sh_tphi[warp][v&63]=tok_ctx.phi_t_lut8[(b>>5)&7];
-                        }
+                        sh_tvq[warp][v&63]=unsigned(__ldg(&tok_ctx.t_p3_vq[t]))+256u*__ldg(&tok_ctx.t_tok_bias_u8[t]);
+                        sh_tpq4[warp][v&63]=__ldg(&tok_ctx.t_tok_pq4[t]);
+                        sh_tphi[warp][v&63]=token_phi(tok_ctx,b>>5);
                     }
                     __syncwarp();
                 }
@@ -695,25 +913,44 @@ __global__ void __launch_bounds__(64) fsw3_walk_kernel(
                     prev=(!first&&live)?bounds[2*j]:Walk{};
                     carry=(!first&&live)?bounds[2*j+1]:Walk{};
                 }
+                float prev_seq=left;
+                if constexpr(SCORE){
+                    left=__shfl_up_sync(0xffffffffu,tail,1);
+                    up=__shfl_up_sync(0xffffffffu,up,1);
+                    if(!lane){
+                        const auto open=(!first&&live)?aux[j]:z;
+                        left=open.x;up=open.y;
+                    }
+                }
                 unsigned ta=taa[warp][j&63];
-                [[maybe_unused]] bool tok_ta_ok=false;
                 [[maybe_unused]] int ttb_j=0;
                 [[maybe_unused]] float tphi_j=0.f;
-                [[maybe_unused]] const float* p3_row_j=nullptr;
                 [[maybe_unused]] int4 cb0, cb1, cb2, cb3;
+                [[maybe_unused]] float p3[TOK_V2 ? V : 1];
                 if constexpr(TOK_V2){
-                    if(live && sh_tok_ok[warp][j&63]){
-                        tok_ta_ok=true;
-                        const int tvq_j=(int)sh_tvq[warp][j&63];
-                        p3_row_j=tok_ctx.q_p3_lut256+(int64_t)tvq_j*(int64_t)tok_ctx.lut_stride;
-                        const uint32_t tpk_j=sh_tpq4[warp][j&63];
-                        ttb_j=(int)sh_ttb[warp][j&63];
-                        tphi_j=sh_tphi[warp][j&63];
-                        cb0=sh_cb[      (int)(tpk_j&255u)];
-                        cb1=sh_cb[256 + (int)((tpk_j>>8)&255u)];
-                        cb2=sh_cb[512 + (int)((tpk_j>>16)&255u)];
-                        cb3=sh_cb[768 + (int)((tpk_j>>24)&255u)];
+                    const unsigned tag=sh_tvq[warp][j&63];
+                    const uint32_t keys=sh_tpq4[warp][j&63];
+                    ttb_j=int(tag>>8);
+                    tphi_j=sh_tphi[warp][j&63];
+                    if(tok_ctx.enabled==V){
+                        const int offset=i0+V*lane;
+                        const int64_t base=qs-tok_ctx.q_lut_base_qp+(offset<Lq?offset:-pad);
+                        const float *row=tok_ctx.q_p3_lut256+base*256;
+                        const unsigned v=tag&255u;
+                        const auto a=__ldg(reinterpret_cast<const float4*>(row)+v);
+                        p3[0]=a.x;p3[1]=a.y;p3[2]=a.z;p3[3]=a.w;
+                        if constexpr(V==6){
+                            const auto b=__ldg(reinterpret_cast<const float2*>(row+4*256)+v);
+                            p3[4]=b.x;p3[5]=b.y;
+                        }
+                    } else {
+                        #pragma unroll
+                        for(int c=0;c<V;c++)p3[c]=__ldg(tok_ctx.q_p3_lut256+int64_t(qr_loc[c])*256+(tag&255u));
                     }
+                    cb0=sh_cb[      (keys&255u)];
+                    cb1=sh_cb[256 + ((keys>>8)&255u)];
+                    cb2=sh_cb[512 + ((keys>>16)&255u)];
+                    cb3=sh_cb[768 + (keys>>24)];
                 }
                 #pragma unroll
                 for(int c=0;c<V;++c){
@@ -724,23 +961,18 @@ __global__ void __launch_bounds__(64) fsw3_walk_kernel(
                         float bi=t_bias_flat?.5f*(bias[c]+tdata.y):bias[c];
                         float s_str=0.f;
                         if constexpr(TOK_V2){
-                            if(tok_ta_ok && qa[c]<20 && w>0.f){
-                                const float s3_n=__ldg(&p3_row_j[qr_loc[c]])-bi;
-                                const float w_ef=q_wphi[c]*tphi_j;
-                                if(!(w_ef>0.f)){
-                                    s_str=s3_n;
-                                } else {
-                                    const int64_t r_c = qs + (int64_t)(qr_loc[c] - lut_base);
-                                    const int4* __restrict__ qr = reinterpret_cast<const int4*>(tok_ctx.q_z_i8 + (r_c * 64));
-                                    int32_t d_i32=_dp4a_i4(__ldg(qr + 0), cb0, 0);
-                                    d_i32=_dp4a_i4(__ldg(qr + 1), cb1, d_i32);
-                                    d_i32=_dp4a_i4(__ldg(qr + 2), cb2, d_i32);
-                                    d_i32=_dp4a_i4(__ldg(qr + 3), cb3, d_i32);
-                                    const float ell=(float)d_i32*tok_ctx.kappa_over_denom-tok_ctx.psi_tok;
-                                    const float b_tk=0.025f*(float)(q_tb[c]+ttb_j);
-                                    s_str=(1.f-w_ef)*s3_n+w_ef*(ell-b_tk);
-                                }
-                            }
+                            // Four independent sums over disjoint signed-byte products.
+                            // The full bound 64*128*128 fits in int32 and exact FP32.
+                            int d0=_dp4a_i4(qz0[c],cb0,0);
+                            int d1=_dp4a_i4(qz1[c],cb1,0);
+                            int d2=_dp4a_i4(qz2[c],cb2,0);
+                            int d3=_dp4a_i4(qz3[c],cb3,0);
+                            float ell=float((d0+d1)+(d2+d3))*tok_ctx.kappa_over_denom-tok_ctx.psi_tok;
+                            float btk=.025f*float(q_tb[c]+ttb_j);
+                            float rel=q_wphi[c]*tphi_j;
+                            float net=p3[c]-bi;
+                            float mixed=rel>0.f?(1.f-rel)*net+rel*(ell-btk):net;
+                            s_str=w>0.f?mixed:0.f;
                         } else {
                             float s3;
                             if constexpr(HAS_PROF){
@@ -751,11 +983,20 @@ __global__ void __launch_bounds__(64) fsw3_walk_kernel(
                         }
                         sj=(1.f-w)*se+w*s_str;
                     }
+                    if constexpr(SCORE){
+                        const float d=prev_seq+se;
+                        prev_seq=seq[c];
+                        seq_max=fmaxf(seq_max,d);
+                        seq[c]=local_max3(d,up,egap[c]);
+                        const float open=seq[c]-seq_go;
+                        up=fmaxf(open,up-seq_ge);
+                        egap[c]=fmaxf(open,egap[c]-seq_ge);
+                    }
                     const Walk diag=walk_match(diagonal,COMPUTE_JNT?sj:se,ta<20&&ta==qa[c]);
                     // All gap penalties are nonnegative. No gap extension can
                     // improve the global maximum or precede its source in
                     // row-major order. Only diagonal ends need be considered.
-                    const int pos=((i0+V*lane+c)<<12)+j;
+                    const int pos=known?(i0+V*lane+c)*4096+j:0;
                     walk_choose(best,where,diag,pos);
                     diagonal=h[c];
                     h[c]=walk_max(diag,e[c],carry);
@@ -764,7 +1005,11 @@ __global__ void __launch_bounds__(64) fsw3_walk_kernel(
                     carry=walk_gap(h[c],carry,open,ge,ADV_Q);
                 }
                 border=h[V-1];
-                if(!last&&lane==31&&live){bounds[2*j]=border;bounds[2*j+1]=carry;}
+                if constexpr(SCORE)tail=seq[V-1];
+                if(!last&&lane==31&&live){
+                    bounds[2*j]=border;bounds[2*j+1]=carry;
+                    if constexpr(SCORE)aux[j]=make_float2(tail,up);
+                }
             }
             __syncwarp();
         }
@@ -772,9 +1017,18 @@ __global__ void __launch_bounds__(64) fsw3_walk_kernel(
         for(int d=16;d>0;d>>=1){
             Walk x{__shfl_down_sync(0xffffffffu,best.h,d),__shfl_down_sync(0xffffffffu,best.a,d),__shfl_down_sync(0xffffffffu,best.b,d)};
             walk_choose(best,where,x,__shfl_down_sync(0xffffffffu,where,d));
+            if constexpr(SCORE)seq_max=fmaxf(seq_max,__shfl_down_sync(0xffffffffu,seq_max,d));
         }
         if(!lane){
             if(best.h<=0.f)best=Walk{};
+            if constexpr(SCORE){
+                oe[p]=seq_max; oj[p]=best.h;
+                int* rec=out_tb+int64_t(p)*3;
+                // Bits are sufficient only within the same envelope as
+                // a standalone compact walk; all other rows are replayed.
+                rec[0]=known?(best.h>0.f?where:0):-1;
+                rec[1]=int(best.a); rec[2]=int(best.b);
+            }else{
             int32_t* out=out_tb+(int64_t)p*9;
             const int vertical=best.a&4095u,horizontal=(best.a>>12)&4095u;
             const int diags=(best.a>>24)+((best.b&31u)<<8);
@@ -782,10 +1036,11 @@ __global__ void __launch_bounds__(64) fsw3_walk_kernel(
             out[0]=best.h>0.f?out[1]-vertical-diags+1:0;out[2]=best.h>0.f?out[3]-horizontal-diags+1:0;
             out[4]=diags+vertical+horizontal;out[5]=(best.b>>5)&8191u;
             out[6]=diags-out[5];out[7]=best.b>>18;out[8]=0;
+            }
         }
     }
 }
-template <bool COMPUTE_JNT, int QS_STEP, bool HAS_PROF, bool TOK_V2 = false>
+template <bool COMPUTE_JNT, int QS_STEP, bool HAS_PROF>
 __global__ void __launch_bounds__(128) fsw3_dual_warp_f32_kernel(
     int32_t P,
     const int32_t* __restrict__ pair_q_idx, const int32_t* __restrict__ pair_t_idx,
@@ -809,16 +1064,11 @@ __global__ void __launch_bounds__(128) fsw3_dual_warp_f32_kernel(
     constexpr int W = 4;
     constexpr int tile = 32 * V;
     __shared__ float sh_evo[W][V][20][32];
-    __shared__ int4 sh_cb[TOK_V2 ? 1024 : 1];
     __shared__ float sh_rvq[1280], sh_b62[400], sh_m3di[400];
     for (int a = threadIdx.x; a < 1280; a += W * 32) sh_rvq[a] = c_rvq_T[a];
     for (int a = threadIdx.x; a < 400; a += W * 32) {
         sh_b62[a] = c_b62_T[a];
         if constexpr (COMPUTE_JNT && !HAS_PROF) sh_m3di[a] = c_m3di[a];
-    }
-    if constexpr (TOK_V2) {
-        const int4* __restrict__ src_cb = reinterpret_cast<const int4*>(tok_ctx.d_cb_i8);
-        for (int a = threadIdx.x; a < 1024; a += W * 32) sh_cb[a] = __ldg(src_cb + a);
     }
     __syncthreads();
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
@@ -835,15 +1085,11 @@ __global__ void __launch_bounds__(128) fsw3_dual_warp_f32_kernel(
         const int64_t ts = t_offsets[pair_t_idx[p]];
         const int Lq = pair_q_len[p], Lt = (int)(t_offsets[pair_t_idx[p] + 1] - ts);
         float2 best = z;
-        [[maybe_unused]] const int32_t lut_base = TOK_V2 ? tok_ctx.pair_lut_off[p] : 0;
         if (Lq >= QS_STEP && Lt >= 1) {
             for (int j0 = 0; j0 < Lt; j0 += tile) {
                 bool valid[V], stop[V], active[V];
                 int t3d[V];
                 float tbi[V], tconf[V];
-                [[maybe_unused]] int tvq[TOK_V2 ? V : 1], ttb[TOK_V2 ? V : 1];
-                [[maybe_unused]] uint32_t tpq4[TOK_V2 ? V : 1];
-                [[maybe_unused]] float tphi[TOK_V2 ? V : 1];
                 #pragma unroll
                 for (int c = 0; c < V; ++c) {
                     const int j = j0 + lane * V + c;
@@ -857,16 +1103,6 @@ __global__ void __launch_bounds__(128) fsw3_dual_warp_f32_kernel(
                     tbi[c] = (active[c] && has_tbias) ? ((float)t_bias_flat[it] * 0.02f) : 0.0f;
                     valid[c] = (ta < 20);
                     stop[c] = (ta == 20);
-                    if constexpr (TOK_V2) {
-                        if (active[c] && valid[c]) {
-                            tvq[c] = (int)__ldg(&tok_ctx.t_p3_vq[it]);
-                            tpq4[c] = __ldg(&tok_ctx.t_tok_pq4[it]);
-                            ttb[c] = (int)__ldg(&tok_ctx.t_tok_bias_u8[it]);
-                            tphi[c] = tok_ctx.phi_t_lut8[(t3_raw >> 5) & 7];
-                        } else {
-                            tvq[c] = 0; tpq4[c] = 0u; ttb[c] = 0; tphi[c] = 0.0f;
-                        }
-                    }
                     #pragma unroll 4
                     for (int a = 0; a < 20; ++a) {
                         float se, sj;
@@ -902,26 +1138,10 @@ __global__ void __launch_bounds__(128) fsw3_dual_warp_f32_kernel(
                     const int aa = q_aa_flat[qp];
                     float alpha = 0.0f, qbi = 0.0f;
                     int q3 = 0;
-                    [[maybe_unused]] int32_t q_lut_col = 0;
-                    [[maybe_unused]] float q_wphi = 0.0f;
-                    [[maybe_unused]] int q_tb = 0;
-                    [[maybe_unused]] int4 qz0, qz1, qz2, qz3;
                     if constexpr (COMPUTE_JNT) {
                         alpha = q_alpha_flat[qp];
                         qbi = q_bias_flat[qp];
-                        if constexpr (TOK_V2) {
-                            if (aa < 20 && alpha > 0.0f) {
-                                q_lut_col = lut_base + i;
-                                q_wphi = tok_ctx.w_tok * ((float)__ldg(&tok_ctx.q_phi_u8[qp]) * (1.0f / 255.0f));
-                                q_tb = (int)__ldg(&tok_ctx.q_tok_bias_u8[qp]);
-                                if (q_wphi > 0.0f) {
-                                    const int4* __restrict__ qr = reinterpret_cast<const int4*>(tok_ctx.q_z_i8 + (qp * 64));
-                                    qz0 = __ldg(qr + 0); qz1 = __ldg(qr + 1); qz2 = __ldg(qr + 2); qz3 = __ldg(qr + 3);
-                                }
-                            }
-                        } else if constexpr (!HAS_PROF) {
-                            q3 = (int)(q_3di_flat[qp] & 31u);
-                        }
+                        if constexpr (!HAS_PROF) q3 = (int)(q_3di_flat[qp] & 31u);
                     }
                     float2 prev1 = b1, prev2 = b2, prev3 = b3, prev4 = b4;
                     b4 = b3; b3 = b2; b2 = b1; b1 = left_h;
@@ -933,28 +1153,18 @@ __global__ void __launch_bounds__(128) fsw3_dual_warp_f32_kernel(
                         if constexpr (COMPUTE_JNT) {
                             if (aa < 20 && valid[c] && alpha > 0.0f) {
                                 const float al_eff = fminf(1.0f, alpha * tconf[c]);
+                                float s3 = 0.0f;
+                                if (t3d[c] < 20) {
+                                    if constexpr (HAS_PROF) s3 = (float)q_3di_prof_flat[qp * 20 + t3d[c]] * 0.0625f;
+                                    else if (q3 < 20) s3 = sh_m3di[q3 * 20 + t3d[c]];
+                                }
                                 const float bi = has_tbias ? (0.5f * (qbi + tbi[c])) : qbi;
-                                float s_str;
-                                if constexpr (TOK_V2) {
-                                    s_str = __ldg(&tok_ctx.q_p3_lut256[(int64_t)tvq[c] * (int64_t)tok_ctx.lut_stride + (int64_t)q_lut_col]) - bi;
-                                    const float w_eff = q_wphi * tphi[c];
-                                    if (w_eff > 0.0f) {
-                                        const uint32_t pk = tpq4[c];
-                                        int32_t d_i32 = _dp4a_i4(qz0, sh_cb[(int)(pk & 255u)], 0);
-                                        d_i32 = _dp4a_i4(qz1, sh_cb[256 + (int)((pk >> 8) & 255u)], d_i32);
-                                        d_i32 = _dp4a_i4(qz2, sh_cb[512 + (int)((pk >> 16) & 255u)], d_i32);
-                                        d_i32 = _dp4a_i4(qz3, sh_cb[768 + (int)((pk >> 24) & 255u)], d_i32);
-                                        const float ell = (float)d_i32 * tok_ctx.kappa_over_denom - tok_ctx.psi_tok;
-                                        const float b_tok = 0.025f * (float)(q_tb + ttb[c]);
-                                        s_str = (1.0f - w_eff) * s_str + w_eff * (ell - b_tok);
+                                float s_str = s3 - bi;
+                                if constexpr (HAS_PROF) {
+                                    if (tok_ctx.enabled && active[c]) {
+                                        const int64_t tp_t = ts + (reverse_target ? (Lt - 1 - j) : j);
+                                        s_str = _eval_tok_v2_lut(tok_ctx, qp, tp_t, t_3di_flat[tp_t] >> 5, bi, q_3di_prof_flat);
                                     }
-                                } else {
-                                    float s3 = 0.0f;
-                                    if (t3d[c] < 20) {
-                                        if constexpr (HAS_PROF) s3 = (float)q_3di_prof_flat[qp * 20 + t3d[c]] * 0.0625f;
-                                        else if (q3 < 20) s3 = sh_m3di[q3 * 20 + t3d[c]];
-                                    }
-                                    s_str = s3 - bi;
                                 }
                                 sj = (1.0f - al_eff) * se + al_eff * s_str;
                             }
@@ -1065,7 +1275,6 @@ __global__ void __launch_bounds__(1024) fsw3_dual_cta_f32_kernel(
             float2 bh1 = v_zero, bh2 = v_zero, bh3 = v_zero, bh4 = v_zero;
             const bool has_prev = (j0 > 0), has_next = (j0 + 1024 < Lt);
 
-            const int32_t cta_lut_base = (tok_ctx.enabled && tok_ctx.pair_lut_off) ? tok_ctx.pair_lut_off[p] : 0;
             for (int32_t i = 0; i < Lq; ++i) {
                 const int64_t qp = qs + i;
                 float se, sj;
@@ -1073,7 +1282,7 @@ __global__ void __launch_bounds__(1024) fsw3_dual_cta_f32_kernel(
                     lane, q_aa_flat[qp], active_j, ta_valid, ta_stop,
                     ta, t3d, r0, r1, r2, r3, t_bi, qp,
                     q_3di_flat, q_alpha_flat, q_bias_flat, q_3di_prof_flat,
-                    sh_rvq, sh_b62, sh_m3di, has_tbias, stop_pen, -1e9f, se, sj, tj_col, &tok_ctx, cta_lut_base + i
+                    sh_rvq, sh_b62, sh_m3di, has_tbias, stop_pen, -1e9f, se, sj, tj_col, &tok_ctx
                 );
                 float2 v_s = make_float2(se, sj);
                 float2 in_h = v_zero, in_e = v_neg;
@@ -1208,7 +1417,7 @@ __device__ __forceinline__ bool trace_slot_fits(const int64_t* starts, int id, i
     return 0 <= lo && (lo % alignof(float2)) == 0 && lo <= hi && hi <= arena_bytes && bytes <= hi - lo;
 }
 
-template <bool USE_JNT, int QS_STEP, bool HAS_PROF, bool TOK_V2 = false>
+template <bool USE_JNT, int QS_STEP, bool HAS_PROF>
 __global__ void __launch_bounds__(128) fsw3_traceback_warp_ckpt_kernel(
     int32_t P,
     const int32_t* __restrict__ pair_q_idx, const int32_t* __restrict__ pair_t_idx,
@@ -1232,16 +1441,11 @@ __global__ void __launch_bounds__(128) fsw3_traceback_warp_ckpt_kernel(
     constexpr int W = 4;
     constexpr int tile = V * 32;
     __shared__ float sh_evo[W][V][20][32];
-    __shared__ int4 sh_cb[TOK_V2 ? 1024 : 1];
     __shared__ float sh_rvq[1280], sh_b62[400], sh_m3di[400];
     for (int a = threadIdx.x; a < 1280; a += W * 32) sh_rvq[a] = c_rvq_T[a];
     for (int a = threadIdx.x; a < 400; a += W * 32) {
         sh_b62[a] = c_b62_T[a];
         if constexpr (USE_JNT && !HAS_PROF) sh_m3di[a] = c_m3di[a];
-    }
-    if constexpr (TOK_V2) {
-        const int4* __restrict__ src_cb = reinterpret_cast<const int4*>(tok_ctx.d_cb_i8);
-        for (int a = threadIdx.x; a < 1024; a += W * 32) sh_cb[a] = __ldg(src_cb + a);
     }
     __syncthreads();
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
@@ -1297,13 +1501,9 @@ __global__ void __launch_bounds__(128) fsw3_traceback_warp_ckpt_kernel(
                 const float2* src = (j0 == blk_j0 && j0 > 0) ? (my_ckpt + (int64_t)(j0 / s_chk - 1) * max_lq_stride) : my_bnd;
                 float2* dst = ckpt ? (my_ckpt + (int64_t)(je / s_chk - 1) * max_lq_stride) : nullptr;
                 const int64_t tape_base = write ? ((int64_t)(j0 - blk_j0) * max_lq_stride) : 0;
-                [[maybe_unused]] const int32_t lut_base = TOK_V2 ? tok_ctx.pair_lut_off[p] : 0;
                 bool valid[V], stop[V], active[V];
                 int t3d[V];
                 float tbi[V], tconf[V];
-                [[maybe_unused]] int tvq[TOK_V2 ? V : 1], ttb[TOK_V2 ? V : 1];
-                [[maybe_unused]] uint32_t tpq4[TOK_V2 ? V : 1];
-                [[maybe_unused]] float tphi[TOK_V2 ? V : 1];
                 #pragma unroll
                 for (int c = 0; c < V; ++c) {
                     const int j = j0 + lane * V + c;
@@ -1317,16 +1517,6 @@ __global__ void __launch_bounds__(128) fsw3_traceback_warp_ckpt_kernel(
                     tbi[c] = (active[c] && has_tbias) ? ((float)t_bias_flat[it] * 0.02f) : 0.0f;
                     valid[c] = (ta < 20);
                     stop[c] = (ta == 20);
-                    if constexpr (TOK_V2) {
-                        if (active[c] && valid[c]) {
-                            tvq[c] = (int)__ldg(&tok_ctx.t_p3_vq[it]);
-                            tpq4[c] = __ldg(&tok_ctx.t_tok_pq4[it]);
-                            ttb[c] = (int)__ldg(&tok_ctx.t_tok_bias_u8[it]);
-                            tphi[c] = tok_ctx.phi_t_lut8[(t3_raw >> 5) & 7];
-                        } else {
-                            tvq[c] = 0; tpq4[c] = 0u; ttb[c] = 0; tphi[c] = 0.0f;
-                        }
-                    }
                     #pragma unroll 4
                     for (int a = 0; a < 20; ++a) {
                         float se, sj;
@@ -1358,26 +1548,10 @@ __global__ void __launch_bounds__(128) fsw3_traceback_warp_ckpt_kernel(
                     const int64_t qp = qs + i;
                     float alpha = 0.0f, qbi = 0.0f;
                     int q3 = 0;
-                    [[maybe_unused]] int32_t q_lut_col = 0;
-                    [[maybe_unused]] float q_wphi = 0.0f;
-                    [[maybe_unused]] int q_tb = 0;
-                    [[maybe_unused]] int4 qz0, qz1, qz2, qz3;
                     if constexpr (USE_JNT) {
                         alpha = q_alpha_flat[qp];
                         qbi = q_bias_flat[qp];
-                        if constexpr (TOK_V2) {
-                            if (aa < 20 && alpha > 0.0f) {
-                                q_lut_col = lut_base + i;
-                                q_wphi = tok_ctx.w_tok * ((float)__ldg(&tok_ctx.q_phi_u8[qp]) * (1.0f / 255.0f));
-                                q_tb = (int)__ldg(&tok_ctx.q_tok_bias_u8[qp]);
-                                if (q_wphi > 0.0f) {
-                                    const int4* __restrict__ qr = reinterpret_cast<const int4*>(tok_ctx.q_z_i8 + (qp * 64));
-                                    qz0 = __ldg(qr + 0); qz1 = __ldg(qr + 1); qz2 = __ldg(qr + 2); qz3 = __ldg(qr + 3);
-                                }
-                            }
-                        } else if constexpr (!HAS_PROF) {
-                            q3 = (int)(q_3di_flat[qp] & 31u);
-                        }
+                        if constexpr (!HAS_PROF) q3 = (int)(q_3di_flat[qp] & 31u);
                     }
                     float prev1 = b1, prev2 = b2, prev3 = b3, prev4 = b4;
                     b4 = b3; b3 = b2; b2 = b1; b1 = left_h;
@@ -1390,28 +1564,18 @@ __global__ void __launch_bounds__(128) fsw3_traceback_warp_ckpt_kernel(
                         if constexpr (USE_JNT) {
                             if (aa < 20 && valid[c] && alpha > 0.0f) {
                                 const float al_eff = fminf(1.0f, alpha * tconf[c]);
+                                float s3 = 0.0f;
+                                if (t3d[c] < 20) {
+                                    if constexpr (HAS_PROF) s3 = (float)q_3di_prof_flat[qp * 20 + t3d[c]] * 0.0625f;
+                                    else if (q3 < 20) s3 = sh_m3di[q3 * 20 + t3d[c]];
+                                }
                                 const float bi = has_tbias ? (0.5f * (qbi + tbi[c])) : qbi;
-                                float s_str;
-                                if constexpr (TOK_V2) {
-                                    s_str = __ldg(&tok_ctx.q_p3_lut256[(int64_t)tvq[c] * (int64_t)tok_ctx.lut_stride + (int64_t)q_lut_col]) - bi;
-                                    const float w_eff = q_wphi * tphi[c];
-                                    if (w_eff > 0.0f) {
-                                        const uint32_t pk = tpq4[c];
-                                        int32_t d_i32 = _dp4a_i4(qz0, sh_cb[(int)(pk & 255u)], 0);
-                                        d_i32 = _dp4a_i4(qz1, sh_cb[256 + (int)((pk >> 8) & 255u)], d_i32);
-                                        d_i32 = _dp4a_i4(qz2, sh_cb[512 + (int)((pk >> 16) & 255u)], d_i32);
-                                        d_i32 = _dp4a_i4(qz3, sh_cb[768 + (int)((pk >> 24) & 255u)], d_i32);
-                                        const float ell = (float)d_i32 * tok_ctx.kappa_over_denom - tok_ctx.psi_tok;
-                                        const float b_tok = 0.025f * (float)(q_tb + ttb[c]);
-                                        s_str = (1.0f - w_eff) * s_str + w_eff * (ell - b_tok);
+                                float s_str = s3 - bi;
+                                if constexpr (HAS_PROF) {
+                                    if (tok_ctx.enabled && active[c]) {
+                                        const int64_t tp_t = ts + j;
+                                        s_str = _eval_tok_v2_lut(tok_ctx, qp, tp_t, t_3di_flat[tp_t] >> 5, bi, q_3di_prof_flat);
                                     }
-                                } else {
-                                    float s3 = 0.0f;
-                                    if (t3d[c] < 20) {
-                                        if constexpr (HAS_PROF) s3 = (float)q_3di_prof_flat[qp * 20 + t3d[c]] * 0.0625f;
-                                        else if (q3 < 20) s3 = sh_m3di[q3 * 20 + t3d[c]];
-                                    }
-                                    s_str = s3 - bi;
                                 }
                                 s = (1.0f - al_eff) * se + al_eff * s_str;
                             }
@@ -1575,14 +1739,13 @@ __global__ void __launch_bounds__(1024) fsw3_traceback_cta_ckpt_kernel(
             const float2* ck_in = has_prev ? (my_ckpt + (int64_t)(st - 1) * max_lq_stride) : nullptr;
             float2* ck_out = has_next ? (my_ckpt + (int64_t)st * max_lq_stride) : nullptr;
 
-            const int32_t cta_lut_base = (tok_ctx.enabled && tok_ctx.pair_lut_off) ? tok_ctx.pair_lut_off[p] : 0;
             for (int32_t i = 0; i < Lq; ++i) {
                 float se, sj;
                 _warp_sub_score<USE_JNT, HAS_PROF>(
                     lane, q_aa_flat[qs + i], active_j, ta_valid, ta_stop,
                     ta, t3d, r0, r1, r2, r3, t_bi, qs + i,
                     q_3di_flat, q_alpha_flat, q_bias_flat, q_3di_prof_flat,
-                    sh_rvq, sh_b62, sh_m3di, has_tbias, stop_pen, NEG_INF, se, sj, tj_col, &tok_ctx, cta_lut_base + i
+                    sh_rvq, sh_b62, sh_m3di, has_tbias, stop_pen, NEG_INF, se, sj, tj_col, &tok_ctx
                 );
                 float s_ij = USE_JNT ? sj : se;
                 float in_h = 0.0f, in_e = NEG_INF;
@@ -1683,14 +1846,13 @@ __global__ void __launch_bounds__(1024) fsw3_traceback_cta_ckpt_kernel(
             const bool has_prev = (cur_st > 0);
             const float2* ck_in = has_prev ? (my_ckpt + (int64_t)(cur_st - 1) * max_lq_stride) : nullptr;
 
-            const int32_t cta_lut_base = (tok_ctx.enabled && tok_ctx.pair_lut_off) ? tok_ctx.pair_lut_off[p] : 0;
             for (int32_t i = 0; i < n_rows; ++i) {
                 float se, sj;
                 _warp_sub_score<USE_JNT, HAS_PROF>(
                     lane, q_aa_flat[qs + i], active_j, ta_valid, ta_stop,
                     ta, t3d, r0, r1, r2, r3, t_bi, qs + i,
                     q_3di_flat, q_alpha_flat, q_bias_flat, q_3di_prof_flat,
-                    sh_rvq, sh_b62, sh_m3di, has_tbias, stop_pen, NEG_INF, se, sj, tj_col, &tok_ctx, cta_lut_base + i
+                    sh_rvq, sh_b62, sh_m3di, has_tbias, stop_pen, NEG_INF, se, sj, tj_col, &tok_ctx
                 );
                 float s_ij = USE_JNT ? sj : se;
                 float in_h = 0.0f, in_e = NEG_INF;
@@ -1766,7 +1928,7 @@ __global__ void __launch_bounds__(1024) fsw3_traceback_cta_ckpt_kernel(
 // 3. MULTI-CTA L2-RESIDENT PACKED-TARGET DUAL-ALPHABET PREFILTER (EXACT PARITY)
 // =============================================================================
 struct SeedTask { int64_t ls; int32_t pos; uint16_t len; uint8_t tbl; uint8_t rank; };
-struct TblPtrs { const int64_t* ind[6]; const uint32_t* pt[6]; const uint32_t* pp[6]; const uint4* pages; int page_bits; };
+struct TblPtrs { const int64_t* ind[6]; const uint32_t* pt[6]; const uint32_t* pp[6]; const uint4* pages; int page_bits; bool ranked; };
 
 __device__ __forceinline__ uint32_t _f2u_pos(float f) { return (f <= 0.0f) ? 0u : __float_as_uint(f); }
 __device__ __forceinline__ int _score_bucket_log256(float sc) {
@@ -1817,13 +1979,59 @@ __device__ __forceinline__ int32_t _compute_seed_key(
 // Compute the same per-key multiset as build_block_seed_csr_cpp, without materializing
 // or copying six posting tables on the host. _compute_seed_key masks (s3d[p] & 0x1F)
 // so high-3-bit target confidence (t_3di >> 5) never alters seed hashes.
+__global__ void mark_query_words(
+    const int32_t* wq, const int32_t* wo, const int32_t* wl,
+    const int64_t* qo, const uint8_t* qa, const uint8_t* qs, const uint8_t* translate,
+    int table, int wm, int nm, int w3, int n3, int step,
+    const uint8_t* excluded, uint32_t* image
+) {
+    const int i = blockIdx.x;
+    const int64_t start = qo[wq[i]] + wo[i];
+    const int length = wl[i], width = table < 4 ? nm : n3;
+    for (int64_t p = threadIdx.x; p < length; p += blockDim.x) {
+        int k = _compute_seed_key(table, int(p), length, step, qa + start, qs + start,
+                                  translate, wm, nm, w3, n3);
+        if (unsigned(k) < unsigned(width) && !excluded[k]) {
+            const uint32_t word = uint32_t(k) >> 5;
+            const uint32_t bit = uint32_t(1) << (k & 31);
+            const uint32_t prior = atomicOr(image+word, bit);
+            if (!(prior & bit)) {
+                const uint32_t words = (uint32_t(width)+31u) >> 5;
+                atomicAdd(image+words+1+word, 1u);
+            }
+        }
+    }
+}
+
+extern "C" int parallax_cuda_mark_query_ranks(
+    int windows, const int32_t* wq, const int32_t* wo, const int32_t* wl,
+    const int64_t* qo, const uint8_t* qa, const uint8_t* qs, const uint8_t* translate,
+    int table, int wm, int nm, int w3, int n3, int step,
+    const uint8_t* excluded, uint32_t* image, cudaStream_t stream
+) {
+    if (!windows) return 0;
+    if (windows < 0 || unsigned(table) >= 6 || !image || !excluded || (step != 1 && step != 3))
+        return int(cudaErrorInvalidValue);
+    mark_query_words<<<windows, 128, 0, stream>>>(wq, wo, wl, qo, qa, qs, translate,
+                                                table, wm, nm, w3, n3, step, excluded, image);
+    return int(cudaGetLastError());
+}
+
+__device__ __forceinline__ int32_t visible_rank(const uint32_t* image, int width, int key) {
+    const uint32_t i = uint32_t(key) >> 5, bit = uint32_t(1) << (key & 31);
+    const uint32_t m = image[i];
+    if (!(m & bit)) return -1;
+    return int32_t(image[((uint32_t(width)+31u)>>5)+i] + __popc(m & (bit-1u)));
+}
+
 template <int TABLE, bool FILL>
 __global__ void build_seed_table_kernel(
     const int64_t* __restrict__ offsets, const uint8_t* __restrict__ aa,
     const uint8_t* __restrict__ s3d, const uint8_t* __restrict__ aa2m11,
     int32_t w_m11, int32_t n_m11, int32_t w_3di, int32_t n_3di, int32_t stride,
     uint32_t* __restrict__ cursor, const int64_t* __restrict__ ind,
-    uint32_t* __restrict__ pt, uint4* __restrict__ pages, int page_bits
+    uint32_t* __restrict__ pt, uint4* __restrict__ pages, int page_bits,
+    const uint32_t* __restrict__ image
 ) {
     const int32_t ti = blockIdx.x;
     const int64_t start = offsets[ti];
@@ -1838,9 +2046,13 @@ __global__ void build_seed_table_kernel(
         }
     }
     for (int64_t pos = (int64_t)threadIdx.x * stride; pos < len; pos += (int64_t)blockDim.x * stride) {
-        const int32_t key = _compute_seed_key(TABLE, (int32_t)pos, len, 1, aa + start, s3d + start,
+        int32_t key = _compute_seed_key(TABLE, (int32_t)pos, len, 1, aa + start, s3d + start,
                                                aa2m11, w_m11, n_m11, w_3di, n_3di);
         if ((uint32_t)key >= (uint32_t)n_keys) continue;
+        if (image) {
+            key = visible_rank(image, n_keys, key);
+            if (key < 0) continue;
+        }
         if constexpr (FILL) {
             const int64_t first = ind[key];
             if (ind[key + 1] != first) {
@@ -1853,16 +2065,16 @@ __global__ void build_seed_table_kernel(
     }
 }
 
-extern "C" int parallax_cuda_build_seed_table_paged(
+extern "C" int parallax_cuda_build_seed_table_ranked(
     int32_t n_targets, const int64_t* offsets, const uint8_t* aa,
     const uint8_t* s3d, const uint8_t* aa2m11,
     int32_t table, int32_t w_m11, int32_t n_m11, int32_t w_3di, int32_t n_3di, int32_t stride,
-    uint32_t* cursor, const int64_t* ind, uint32_t* pt, uint4* pages, int32_t page_bits, cudaStream_t stream
+    uint32_t* cursor, const int64_t* ind, uint32_t* pt, uint4* pages, int32_t page_bits, const uint32_t* image, cudaStream_t stream
 ) {
     if (n_targets == 0) return 0;
     if (stride <= 0 || n_targets < 0 || (ind && !pt) || !pages || page_bits < 0 || page_bits > 31) return (int)cudaErrorInvalidValue;
 #define BUILD(T, FILL) build_seed_table_kernel<T, FILL><<<n_targets, 128, 0, stream>>>( \
-    offsets, aa, s3d, aa2m11, w_m11, n_m11, w_3di, n_3di, stride, cursor, ind, pt, pages, page_bits)
+    offsets, aa, s3d, aa2m11, w_m11, n_m11, w_3di, n_3di, stride, cursor, ind, pt, pages, page_bits, image)
 #define TABLE_CASE(T) case T: if (ind) { BUILD(T, true); } else { BUILD(T, false); } break
     switch (table) {
         TABLE_CASE(0); TABLE_CASE(1); TABLE_CASE(2); TABLE_CASE(3); TABLE_CASE(4); TABLE_CASE(5);
@@ -1871,6 +2083,16 @@ extern "C" int parallax_cuda_build_seed_table_paged(
 #undef TABLE_CASE
 #undef BUILD
     return (int)cudaGetLastError();
+}
+
+extern "C" int parallax_cuda_build_seed_table_paged(
+    int32_t n_targets, const int64_t* offsets, const uint8_t* aa,
+    const uint8_t* s3d, const uint8_t* aa2m11,
+    int32_t table, int32_t w_m11, int32_t n_m11, int32_t w_3di, int32_t n_3di, int32_t stride,
+    uint32_t* cursor, const int64_t* ind, uint32_t* pt, uint4* pages, int32_t page_bits, cudaStream_t stream
+) {
+    return parallax_cuda_build_seed_table_ranked(n_targets, offsets, aa, s3d, aa2m11,
+        table, w_m11, n_m11, w_3di, n_3di, stride, cursor, ind, pt, pages, page_bits, nullptr, stream);
 }
 
 __global__ void pack_target_u32_kernel(
@@ -1916,6 +2138,10 @@ __global__ void pref_prep_tasks_kernel(
         for (int32_t pos = threadIdx.x; pos < q_len; pos += 256) {
             int32_t key = _compute_seed_key(tbl, pos, q_len, q_step, qa, q3, sh_m11, w_m11, n_m11, w_3di, n_3di);
             if ((uint32_t)key < (uint32_t)n_keys_tbl) {
+                if (tp.ranked) {
+                    key = visible_rank(tp.pp[tbl], n_keys_tbl, key);
+                    if (key < 0) continue;
+                }
                 int64_t ls = indp[key], le = indp[key + 1], df = le - ls;
                 if (df > 0 && df <= max_df) {
                     int32_t nc = (int32_t)((df + chunk_sz - 1) / chunk_sz);
@@ -2538,17 +2764,137 @@ static inline _CudaTokV2Ctx _copy_tok_ctx(const _CudaTokV2Ctx* p) {
     return h;
 }
 
+// This ABI accepts a direct profile table in place of precomputed rows.
+int parallax_cuda_direct_profiles() { return 1; }
+
+// Stable two-pass distribution of the work queue by query span. Each
+// span occupies one contiguous part of the profile bank; retain the
+// order in which its heaviest pending matrix first appears. This is a
+// host operation on the host copies of the four input columns.
+int parallax_cuda_query_groups(
+    int64_t n, int64_t rows, int64_t capacity,
+    const int32_t* q, const int32_t* off, const int32_t* length,
+    const int64_t* source, int64_t* perm, int64_t* start,
+    int64_t* spans, int64_t* waves
+) {
+    if(n<=0 || rows<=0 || capacity<=0 || rows>INT_MAX || n>INT_MAX ||
+       !q || !off || !length || !source || !perm || !start || !spans || !waves)return -1;
+    struct Row { int64_t first, last, count, wave; };
+    try {
+        std::vector<Row> row(rows);
+        int64_t k=0, lo=INT64_MAX, hi=0;
+        for(int64_t p=0;p<n;++p){
+            const int i=q[p];
+            if(i<0 || i>=rows || off[p]<0 || length[p]<0 || source[i]<0 ||
+                    source[i+1]<source[i] || source[i+1]-source[i]<int64_t(off[p])+length[p])return -1;
+            const int64_t a=source[i]+off[p], b=a+length[p];
+            Row& x=row[i];
+            if(!x.count++){
+                spans[3*k++]=i;
+                x.first=a; x.last=b;
+            }else{
+                if(a<x.first)x.first=a;
+                if(b>x.last)x.last=b;
+            }
+            if(a<lo)lo=a;
+            if(b>hi)hi=b;
+        }
+        if(hi-lo<=capacity){
+            waves[0]=0; waves[1]=n; waves[2]=lo; waves[3]=(hi>lo?hi-lo:1);
+            start[rows]=0;
+            return 1;
+        }
+        int64_t end=0, w=-1, total=0;
+        for(int64_t j=0;j<k;++j){
+            const int64_t i=spans[3*j];
+            Row& x=row[i];
+            const int64_t width=x.last-x.first;
+            // Very long sparsely visited strands use the existing
+            // interval scheduler so disjoint windows never inflate a bank.
+            if(width<=0 || width>capacity || width>INT64_MAX-total)return 0;
+            if(!j || waves[4*w+3]+width>capacity){
+                ++w;
+                waves[4*w]=waves[4*w+1]=end;
+                waves[4*w+2]=total; waves[4*w+3]=0;
+            }
+            end+=x.count; x.wave=w;
+            waves[4*w+3]+=width;
+            start[i]=total-(x.first-source[i]);
+            spans[3*j]=x.first; spans[3*j+1]=total; spans[3*j+2]=width;
+            total+=width;
+        }
+        // Count up within each disjoint bucket, preserving priority.
+        for(int64_t p=0;p<n;++p)perm[waves[4*row[q[p]].wave+1]++]=p;
+        start[rows]=k;
+        return int(w+1);
+    }catch(...){return 0;}
+}
+
+__global__ void expand_profile_rows(const int64_t* spans,int64_t* out){
+    const int64_t* s=spans+int64_t(blockIdx.x)*3;
+    for(int64_t i=threadIdx.x;i<s[2];i+=blockDim.x)out[s[1]+i]=s[0]+i;
+}
+
+int parallax_cuda_expand_profile_rows(int n,const int64_t* spans,int64_t* out,cudaStream_t stream){
+    if(n<=0 || !spans || !out)return int(cudaErrorInvalidValue);
+    expand_profile_rows<<<n,256,0,stream>>>(spans,out);
+    return int(cudaGetLastError());
+}
+
+
+// One complete profile lookup per systolic lane. Four-float segments
+// and the translated two-float tail each start at a naturally aligned address.
+int parallax_cuda_profile_packets(
+    int64_t base, int rows, const int8_t* query, const float* centroid,
+    const float *exponential, float* table, cudaStream_t stream, int lanes
+) {
+    if(rows<=0)return 0;
+    if(lanes!=4 && lanes!=6)return int(cudaErrorInvalidValue);
+    const int grid=1+(rows-1)/lanes;
+    if(lanes==4)profile_packets_kernel<4><<<grid,256,0,stream>>>(base,rows,query,centroid,exponential,table);
+    else if(lanes==6)profile_packets_kernel<6><<<grid,256,0,stream>>>(base,rows,query,centroid,exponential,table);
+    else return int(cudaErrorInvalidValue);
+    return int(cudaGetLastError());
+}
+
 int parallax_cuda_precompute_tok_v2_wave(
-    const int64_t* active_qps, int32_t wave_res,
+    int64_t base_qp, int32_t wave_res,
     const int8_t* q_3di_prof_flat,
     const float* d_c256_f32, const float* d_exp_prof_lut,
     float* out_p3_lut256, cudaStream_t stream
 ) {
     if (wave_res <= 0) return 0;
     tok_v2_precompute_wave_luts_kernel<<<wave_res, 256, 0, stream>>>(
-        active_qps, wave_res, q_3di_prof_flat, d_c256_f32, d_exp_prof_lut, out_p3_lut256
+        base_qp, wave_res, q_3di_prof_flat, d_c256_f32, d_exp_prof_lut, out_p3_lut256
     );
     return (int)cudaGetLastError();
+}
+
+int parallax_cuda_score_witness(
+    int32_t P, const int32_t* pq, const int32_t* pt, const int32_t* po, const int32_t* pl,
+    const int64_t* qo, const uint8_t* qa, const uint8_t* q3, const float* qal, const float* qbi,
+    const int64_t* to, const uint8_t* ta, const uint8_t* t3, const uint16_t* trvq, const uint8_t* tbi,
+    void* bnd_buf, int32_t max_lq, int32_t n_blocks, int32_t* cursor, int32_t use_cta,
+    float go, float ge, float fs, float stop_pen,
+    float go_j, float ge_j, float fs_j,
+    int32_t reverse_target, int32_t compute_jnt, int32_t q_stride,
+    const int8_t* qprof, float* oe, float* oj, cudaStream_t stream,
+    const _CudaTokV2Ctx* tok_ctx_host, int32_t* witness
+) {
+    if (P <= 0) return 0;
+    if (tok_ctx_host && tok_ctx_host->enabled == 2) return int(cudaErrorInvalidValue);
+    const auto err = cudaMemsetAsync(cursor, 0, sizeof(int32_t), stream);
+    if (err != cudaSuccess) return (int)err;
+    if (use_cta) return (int)cudaErrorInvalidValue;
+    const _CudaTokV2Ctx tok_ctx = _copy_tok_ctx(tok_ctx_host);
+    if(!compute_jnt || reverse_target || q_stride!=1 || !qprof || !witness ||
+       tok_ctx.enabled!=4 || go_j<ge_j || ge_j<0.f || go<ge || ge<0.f || stop_pen>0.f)
+        return int(cudaErrorInvalidValue);
+    fsw3_walk_kernel<true,true,true,true><<<n_blocks*4,64,0,stream>>>(
+        P,pq,pt,po,pl,qo,qa,q3,qal,qbi,to,ta,t3,trvq,tbi,
+        (Walk*)bnd_buf,max_lq,cursor,go_j,ge_j,fs_j,stop_pen,qprof,witness,tok_ctx,
+        oe,oj,go,ge);
+    return int(cudaGetLastError());
 }
 
 int parallax_cuda_fsw3_transposed(
@@ -2563,6 +2909,7 @@ int parallax_cuda_fsw3_transposed(
     const _CudaTokV2Ctx* tok_ctx_host
 ) {
     if (P <= 0) return 0;
+    if (tok_ctx_host && tok_ctx_host->enabled == 2) return int(cudaErrorInvalidValue);
     const auto err = cudaMemsetAsync(cursor, 0, sizeof(int32_t), stream);
     if (err != cudaSuccess) return (int)err;
     if (use_cta) return (int)cudaErrorInvalidValue;
@@ -2572,7 +2919,7 @@ int parallax_cuda_fsw3_transposed(
     {
         #define LD(CJ, QS, HP, TV) fsw3_systolic_kernel<CJ, QS, HP, TV><<<n_blocks * 4,64,0,stream>>>( \
             P, pq, pt, po, pl, qo, qa, q3, qal, qbi, to, ta, t3, trvq, tbi, \
-            (float2*)bnd_buf, max_lq, cursor, go, ge, fs, stop_pen, go_j, ge_j, fs_j, reverse_target, qprof, oe, oj, tok_ctx)
+            (float2*)bnd_buf, max_lq, cursor, go, ge, fs, stop_pen, go_j, ge_j, fs_j, reverse_target, qprof, oe, oj, tok_ctx, DirectionTape{})
         if (tok_on) {
             if (q_stride == 1) { LD(true,1,true,true); }
             else { LD(true,3,true,true); }
@@ -2606,19 +2953,14 @@ int parallax_cuda_fsw3_dual(
     const _CudaTokV2Ctx tok_ctx = _copy_tok_ctx(tok_ctx_host);
     int key = ((compute_jnt != 0) ? 4 : 0) | ((q_stride == 1) ? 2 : 0) | ((qprof != nullptr) ? 1 : 0);
     if (!use_cta) {
-        #define LD(CJ, QS, HP, TV) fsw3_dual_warp_f32_kernel<CJ, QS, HP, TV><<<n_blocks * 2, 128, 0, stream>>>( \
+        #define LD(CJ, QS, HP) fsw3_dual_warp_f32_kernel<CJ, QS, HP><<<n_blocks * 2, 128, 0, stream>>>( \
             P, pq, pt, po, pl, qo, qa, q3, qal, qbi, to, ta, t3, trvq, tbi, \
             (float2*)bnd_buf, max_lq, cursor, go, ge, fs, stop_pen, go_j, ge_j, fs_j, reverse_target, qprof, oe, oj, tok_ctx)
-        const bool tok_on = (tok_ctx.enabled != 0) && (compute_jnt != 0) && (qprof != nullptr);
-        if (tok_on) {
-            if (q_stride == 1) { LD(true,1,true,true); } else { LD(true,3,true,true); }
-        } else {
-            switch (key) {
-                case 0: LD(false,3,false,false); break; case 1: LD(false,3,true,false); break;
-                case 2: LD(false,1,false,false); break; case 3: LD(false,1,true,false); break;
-                case 4: LD(true,3,false,false);  break; case 5: LD(true,3,true,false);  break;
-                case 6: LD(true,1,false,false);  break; default: LD(true,1,true,false); break;
-            }
+        switch (key) {
+            case 0: LD(false,3,false); break; case 1: LD(false,3,true); break;
+            case 2: LD(false,1,false); break; case 3: LD(false,1,true); break;
+            case 4: LD(true,3,false);  break; case 5: LD(true,3,true);  break;
+            case 6: LD(true,1,false);  break; default: LD(true,1,true); break;
         }
         #undef LD
     } else {
@@ -2635,6 +2977,9 @@ int parallax_cuda_fsw3_dual(
     }
     return (int)cudaGetLastError();
 }
+
+// A zero checkpoint width with interval slots requests the direction tape.
+int parallax_cuda_has_direction_tape() { return 1; }
 
 int parallax_cuda_fsw3_traceback_intervals(
     int32_t P, const int32_t* pq, const int32_t* pt, const int32_t* po, const int32_t* pl,
@@ -2657,21 +3002,25 @@ int parallax_cuda_fsw3_traceback_intervals(
     if (err != cudaSuccess) return int(err);
     const _CudaTokV2Ctx tok_ctx = _copy_tok_ctx(tok_ctx_host);
     int key = ((use_jnt != 0) ? 4 : 0) | ((q_stride == 1) ? 2 : 0) | ((qprof != nullptr) ? 1 : 0);
+    if(!use_cta && starts && s_chk_strips==0){
+        if(q_stride!=3 || !use_jnt || !qprof || (tok_ctx.enabled!=1 && tok_ctx.enabled!=6) ||
+                go<ge || ge<0.f || fs<0.f || stop_pen>0.f)return int(cudaErrorInvalidValue);
+        const DirectionTape tape{arena,starts,n_slots,arena_bytes,out_tb};
+        fsw3_systolic_kernel<true,3,true,true,true><<<n_blocks*4,64,0,stream>>>(
+            P,pq,pt,po,pl,qo,qa,q3,qal,qbi,to,ta,t3,trvq,tbi,
+            nullptr,0,cursor,go,ge,fs,stop_pen,go,ge,fs,0,qprof,nullptr,nullptr,tok_ctx,tape);
+        return int(cudaGetLastError());
+    }
     if (!use_cta) {
-        #define LTW(UJ, QS, HP, TV) fsw3_traceback_warp_ckpt_kernel<UJ, QS, HP, TV><<<n_blocks * 2, 128, 0, stream>>>( \
+        #define LTW(UJ, QS, HP) fsw3_traceback_warp_ckpt_kernel<UJ, QS, HP><<<n_blocks * 2, 128, 0, stream>>>( \
             P, pq, pt, po, pl, qo, qa, q3, qal, qbi, to, ta, t3, trvq, tbi, \
             (float2*)bnd_buf, (float2*)ckpt_buf, bt_buf, max_lq, s_chk_strips, max_ckpts, cursor, \
             go, ge, fs, stop_pen, qprof, out_tb, arena, starts, n_slots, arena_bytes, tok_ctx)
-        const bool tok_on = (tok_ctx.enabled != 0) && (use_jnt != 0) && (qprof != nullptr);
-        if (tok_on) {
-            if (q_stride == 1) { LTW(true,1,true,true); } else { LTW(true,3,true,true); }
-        } else {
-            switch (key) {
-                case 0: LTW(false,3,false,false); break; case 1: LTW(false,3,true,false); break;
-                case 2: LTW(false,1,false,false); break; case 3: LTW(false,1,true,false); break;
-                case 4: LTW(true,3,false,false);  break; case 5: LTW(true,3,true,false);  break;
-                case 6: LTW(true,1,false,false);  break; default: LTW(true,1,true,false); break;
-            }
+        switch (key) {
+            case 0: LTW(false,3,false); break; case 1: LTW(false,3,true); break;
+            case 2: LTW(false,1,false); break; case 3: LTW(false,1,true); break;
+            case 4: LTW(true,3,false);  break; case 5: LTW(true,3,true);  break;
+            case 6: LTW(true,1,false);  break; default: LTW(true,1,true); break;
         }
         #undef LTW
     } else {
@@ -2700,13 +3049,13 @@ int parallax_cuda_fsw3_walk(
     const _CudaTokV2Ctx* tok_ctx_host
 ) {
     if(P<=0)return 0;
-    if(use_cta||q_stride!=1||go<ge||ge<0.f||stop_pen>0.f)return int(cudaErrorInvalidValue);
+    if(use_cta||q_stride!=1||go<ge||ge<0.f||stop_pen>0.f||(tok_ctx_host&&tok_ctx_host->enabled==2))return int(cudaErrorInvalidValue);
     auto err=cudaMemsetAsync(cursor,0,sizeof(int32_t),stream);if(err!=cudaSuccess)return int(err);
     const _CudaTokV2Ctx tok_ctx = _copy_tok_ctx(tok_ctx_host);
     const bool tok_on = (use_jnt != 0 && qprof != nullptr && tok_ctx.enabled != 0);
     const auto key=((use_jnt!=0)?2:0)+(qprof?1:0);
 #define WALK(J,PR,TV) fsw3_walk_kernel<J,PR,TV><<<n_blocks*4,64,0,stream>>>( \
-        P,pq,pt,po,pl,qo,qa,q3,qal,qbi,to,ta,t3,trvq,tbi,(Walk*)bnd_buf,max_lq,cursor,go,ge,fs,stop_pen,qprof,out_tb,tok_ctx)
+        P,pq,pt,po,pl,qo,qa,q3,qal,qbi,to,ta,t3,trvq,tbi,(Walk*)bnd_buf,max_lq,cursor,go,ge,fs,stop_pen,qprof,out_tb,tok_ctx,nullptr,nullptr,0.f,0.f)
     if (tok_on) { WALK(true,true,true); }
     else { switch(key){case 0:WALK(false,false,false);break;case 1:WALK(false,true,false);break;case 2:WALK(true,false,false);break;default:WALK(true,true,false);break;} }
 #undef WALK
@@ -2751,6 +3100,8 @@ int parallax_cuda_prefilter_cache(
     if (W <= 0 || n_targets <= 0 || top_k_out <= 0) return 0;
     const int32_t q_step = (q_stride == 1) ? 1 : 3;
     TblPtrs tp; tp.pages = pages; tp.page_bits = page_bits;
+    tp.ranked = pages && (has_tbias & 4);
+    has_tbias &= 3;
     tp.ind[0]=m6_i;  tp.pt[0]=m6_t;  tp.pp[0]=m6_p;
     tp.ind[1]=m6s_i; tp.pt[1]=m6s_t; tp.pp[1]=m6s_p;
     tp.ind[2]=m6a_i; tp.pt[2]=m6a_t; tp.pp[2]=m6a_p;
@@ -2859,7 +3210,7 @@ int parallax_cuda_prefilter_unified(
         g_hist, g_nfin, g_fin_tid, g_fin_sc, d_overflow, s_b1, s_b2, cand_t, cand_s, nullptr, 0, 0);
 }
 
-int32_t parallax_native_abi_version() { return 19; }
+int32_t parallax_native_abi_version() { return 20; }
 
 } // extern "C"
 
@@ -3854,7 +4205,7 @@ extern "C" int parallax_cuda_rms1024_ascending(int rows, const void* px, const v
 //     Oversized boxes (Lq*(Lt+1) > bt_cap or Lt+1 > max_stride) set out_col_counts[k] = -1
 //     for transparent CPU fallback via fsw3_trace_box_columns_batch_cpp.
 // =============================================================================
-template <int QS_STEP, bool HAS_PROF, bool TOK_V2 = false>
+template <int QS_STEP, bool HAS_PROF>
 __global__ void __launch_bounds__(128) fsw3_trace_box_columns_cuda_kernel(
     int32_t P,
     const int32_t* __restrict__ pair_q_idx, const int32_t* __restrict__ pair_t_idx,
@@ -3878,15 +4229,10 @@ __global__ void __launch_bounds__(128) fsw3_trace_box_columns_cuda_kernel(
     _CudaTokV2Ctx tok_ctx
 ) {
     __shared__ float sh_rvq[20 * 65], sh_b62[20 * 20], sh_m3di[20 * 20];
-    __shared__ int4 sh_cb[TOK_V2 ? 1024 : 1];
     for (int idx = threadIdx.x; idx < 20 * 64; idx += blockDim.x) sh_rvq[idx + idx / 64] = c_rvq_T[idx];
     for (int idx = threadIdx.x; idx < 400; idx += blockDim.x) {
         sh_b62[idx] = c_b62_T[idx];
-        if constexpr (!HAS_PROF) sh_m3di[idx] = c_m3di[idx];
-    }
-    if constexpr (TOK_V2) {
-        const int4* __restrict__ src_cb = reinterpret_cast<const int4*>(tok_ctx.d_cb_i8);
-        for (int idx = threadIdx.x; idx < 1024; idx += blockDim.x) sh_cb[idx] = __ldg(src_cb + idx);
+        sh_m3di[idx] = c_m3di[idx];
     }
     __syncthreads();
 
@@ -3941,27 +4287,10 @@ __global__ void __launch_bounds__(128) fsw3_trace_box_columns_cuda_kernel(
         for (int row = 0; row < Lq; row += 32) {
             const int rows = min(32, Lq - row);
             const int i = row + lane;
-            const int off_i = (lane < rows ? i : 0);
-            const int64_t qp = qs + off_i;
+            const int64_t qp = qs + (lane < rows ? i : 0);
             const int aa = q_aa_flat[qp];
             const float alpha = q_alpha_flat[qp], bias = q_bias_flat[qp];
             const int q3 = q_3di_flat[qp] & 31;
-            [[maybe_unused]] int32_t q_lut_col = 0;
-            [[maybe_unused]] float q_wphi = 0.0f;
-            [[maybe_unused]] int q_tb = 0;
-            [[maybe_unused]] int4 qz0, qz1, qz2, qz3;
-            if constexpr (TOK_V2) {
-                if (aa < 20 && alpha > 0.0f) {
-                    const int32_t lut_base = tok_ctx.pair_lut_off[k];
-                    q_lut_col = lut_base + off_i;
-                    q_wphi = tok_ctx.w_tok * ((float)__ldg(&tok_ctx.q_phi_u8[qp]) * (1.0f / 255.0f));
-                    q_tb = (int)__ldg(&tok_ctx.q_tok_bias_u8[qp]);
-                    if (q_wphi > 0.0f) {
-                        const int4* __restrict__ qr = reinterpret_cast<const int4*>(tok_ctx.q_z_i8 + (qp * 64));
-                        qz0 = __ldg(qr + 0); qz1 = __ldg(qr + 1); qz2 = __ldg(qr + 2); qz3 = __ldg(qr + 3);
-                    }
-                }
-            }
             float h = 0.f, e = neg, ins = neg;
             float prev[D], gaps[S];
             #pragma unroll
@@ -3997,28 +4326,16 @@ __global__ void __launch_bounds__(128) fsw3_trace_box_columns_cuda_kernel(
                     sub = sh_b62[aa*20+ta] + c_rvq_conf[conf]*sum;
                     const float w = fminf(1.f, alpha*c_tconf_sqrt[conf]);
                     if (w > 0.f) {
+                        float structural = 0.f;
+                        if constexpr (HAS_PROF) {
+                            if (sym < 20) structural = q_3di_prof_flat[20*qp+sym] * .0625f;
+                        } else if (sym < 20 && q3 < 20) structural = sh_m3di[q3*20+sym];
                         const float b = has_tb ? .5f * (bias + .02f*t_bias_flat[tp]) : bias;
-                        float s_str;
-                        if constexpr (TOK_V2) {
-                            const int tvq = (int)__ldg(&tok_ctx.t_p3_vq[tp]);
-                            s_str = __ldg(&tok_ctx.q_p3_lut256[(int64_t)tvq * (int64_t)tok_ctx.lut_stride + (int64_t)q_lut_col]) - b;
-                            const float w_eff = q_wphi * tok_ctx.phi_t_lut8[conf & 7];
-                            if (w_eff > 0.f) {
-                                const uint32_t pk = __ldg(&tok_ctx.t_tok_pq4[tp]);
-                                int32_t d_i32 = _dp4a_i4(qz0, sh_cb[(int)(pk & 255u)], 0);
-                                d_i32 = _dp4a_i4(qz1, sh_cb[256 + (int)((pk >> 8) & 255u)], d_i32);
-                                d_i32 = _dp4a_i4(qz2, sh_cb[512 + (int)((pk >> 16) & 255u)], d_i32);
-                                d_i32 = _dp4a_i4(qz3, sh_cb[768 + (int)((pk >> 24) & 255u)], d_i32);
-                                const float ell = (float)d_i32 * tok_ctx.kappa_over_denom - tok_ctx.psi_tok;
-                                const float b_tok = 0.025f * (float)(q_tb + (int)__ldg(&tok_ctx.t_tok_bias_u8[tp]));
-                                s_str = (1.f - w_eff) * s_str + w_eff * (ell - b_tok);
+                        float s_str = structural - b;
+                        if constexpr (HAS_PROF) {
+                            if (tok_ctx.enabled) {
+                                s_str = _eval_tok_v2_lut(tok_ctx, qp, tp, conf, b, q_3di_prof_flat);
                             }
-                        } else {
-                            float structural = 0.f;
-                            if constexpr (HAS_PROF) {
-                                if (sym < 20) structural = q_3di_prof_flat[20*qp+sym] * .0625f;
-                            } else if (sym < 20 && q3 < 20) structural = sh_m3di[q3*20+sym];
-                            s_str = structural - b;
                         }
                         sub = (1.f-w)*sub + w*s_str;
                     }
@@ -4124,6 +4441,8 @@ __global__ void __launch_bounds__(128) fsw3_trace_box_columns_cuda_kernel(
     }
 }
 
+extern "C" int parallax_cuda_has_column_tape(){ return 1; }
+
 extern "C" int parallax_cuda_trace_box_columns(
     int32_t P,
     const int32_t* pair_q_idx, const int32_t* pair_t_idx,
@@ -4146,24 +4465,60 @@ extern "C" int parallax_cuda_trace_box_columns(
     if (err0 != cudaSuccess) return (int)err0;
     const _CudaTokV2Ctx tok_ctx = _copy_tok_ctx(tok_ctx_host);
     const bool has_prof = (q_3di_prof_flat != nullptr);
-    const bool tok_on = has_prof && (tok_ctx.enabled != 0);
-    #define LBC(QS, HP, TV) fsw3_trace_box_columns_cuda_kernel<QS, HP, TV><<<n_blocks, 128, 0, stream>>>( \
-        P, pair_q_idx, pair_t_idx, pair_q_off, pair_q_len, pair_t_off, pair_t_len, \
-        q_offsets, q_aa_flat, q_3di_flat, q_alpha_flat, q_bias_flat, \
-        t_offsets, t_aa_flat, t_3di_flat, t_rvq_flat, t_bias_flat, \
-        go, ge, fs, stop_pen, q_3di_prof_flat, \
-        ring_pool, max_stride, bt_pool, bt_cap, cursor, \
-        out_col_offsets, out_col_counts, out_q_pos, out_t_pos, tok_ctx)
-    if (q_stride == 1) {
-        if (tok_on) { LBC(1, true, true); }
-        else if (has_prof) { LBC(1, true, false); }
-        else { LBC(1, false, false); }
-    } else {
-        if (tok_on) { LBC(3, true, true); }
-        else if (has_prof) { LBC(3, true, false); }
-        else { LBC(3, false, false); }
+    if(has_prof && tok_ctx.enabled==(q_stride==1?4:6)){
+        if(bt_cap<=0 || bt_cap%alignof(float2) || !bt_pool || go<ge || ge<=0 || fs<0 || stop_pen>0)
+            return int(cudaErrorInvalidValue);
+        const DirectionTape tape{bt_pool,nullptr,0,0,out_col_counts,bt_cap,
+                                pair_t_off,pair_t_len,out_col_offsets,out_q_pos,out_t_pos};
+        #define COLUMNS(S) fsw3_systolic_kernel<true,S,true,true,true,true><<<n_blocks*2,64,0,stream>>>( \
+            P,pair_q_idx,pair_t_idx,pair_q_off,pair_q_len,q_offsets,q_aa_flat,q_3di_flat, \
+            q_alpha_flat,q_bias_flat,t_offsets,t_aa_flat,t_3di_flat,t_rvq_flat,t_bias_flat, \
+            nullptr,0,cursor,go,ge,fs,stop_pen,go,ge,fs,0,q_3di_prof_flat,nullptr,nullptr,tok_ctx,tape)
+        if(q_stride==1){ COLUMNS(1); }else{ COLUMNS(3); }
+        #undef COLUMNS
+        return int(cudaGetLastError());
     }
-    #undef LBC
+    if (q_stride == 1) {
+        if (has_prof) {
+            fsw3_trace_box_columns_cuda_kernel<1, true><<<n_blocks, 128, 0, stream>>>(
+                P, pair_q_idx, pair_t_idx, pair_q_off, pair_q_len, pair_t_off, pair_t_len,
+                q_offsets, q_aa_flat, q_3di_flat, q_alpha_flat, q_bias_flat,
+                t_offsets, t_aa_flat, t_3di_flat, t_rvq_flat, t_bias_flat,
+                go, ge, fs, stop_pen, q_3di_prof_flat,
+                ring_pool, max_stride, bt_pool, bt_cap, cursor,
+                out_col_offsets, out_col_counts, out_q_pos, out_t_pos, tok_ctx
+            );
+        } else {
+            fsw3_trace_box_columns_cuda_kernel<1, false><<<n_blocks, 128, 0, stream>>>(
+                P, pair_q_idx, pair_t_idx, pair_q_off, pair_q_len, pair_t_off, pair_t_len,
+                q_offsets, q_aa_flat, q_3di_flat, q_alpha_flat, q_bias_flat,
+                t_offsets, t_aa_flat, t_3di_flat, t_rvq_flat, t_bias_flat,
+                go, ge, fs, stop_pen, q_3di_prof_flat,
+                ring_pool, max_stride, bt_pool, bt_cap, cursor,
+                out_col_offsets, out_col_counts, out_q_pos, out_t_pos, tok_ctx
+            );
+        }
+    } else {
+        if (has_prof) {
+            fsw3_trace_box_columns_cuda_kernel<3, true><<<n_blocks, 128, 0, stream>>>(
+                P, pair_q_idx, pair_t_idx, pair_q_off, pair_q_len, pair_t_off, pair_t_len,
+                q_offsets, q_aa_flat, q_3di_flat, q_alpha_flat, q_bias_flat,
+                t_offsets, t_aa_flat, t_3di_flat, t_rvq_flat, t_bias_flat,
+                go, ge, fs, stop_pen, q_3di_prof_flat,
+                ring_pool, max_stride, bt_pool, bt_cap, cursor,
+                out_col_offsets, out_col_counts, out_q_pos, out_t_pos, tok_ctx
+            );
+        } else {
+            fsw3_trace_box_columns_cuda_kernel<3, false><<<n_blocks, 128, 0, stream>>>(
+                P, pair_q_idx, pair_t_idx, pair_q_off, pair_q_len, pair_t_off, pair_t_len,
+                q_offsets, q_aa_flat, q_3di_flat, q_alpha_flat, q_bias_flat,
+                t_offsets, t_aa_flat, t_3di_flat, t_rvq_flat, t_bias_flat,
+                go, ge, fs, stop_pen, q_3di_prof_flat,
+                ring_pool, max_stride, bt_pool, bt_cap, cursor,
+                out_col_offsets, out_col_counts, out_q_pos, out_t_pos, tok_ctx
+            );
+        }
+    }
     return (int)cudaGetLastError();
 }
 
@@ -4313,6 +4668,182 @@ extern "C" int parallax_cuda_pack_profile(
     pack_profile_kernel<<<n, 128, 0, stream>>>(n, target, src, counts, dst, q, t,
         offsets, aa, state, confidence, qp, ta, ts, tc, bad);
     return (int)cudaGetLastError();
+}
+
+namespace parallax_rows {
+using Word = uint64_t;
+__device__ __constant__ Word iv[8] = {
+    0x6a09e667f3bcc908ULL, 0xbb67ae8584caa73bULL, 0x3c6ef372fe94f82bULL, 0xa54ff53a5f1d36f1ULL,
+    0x510e527fade682d1ULL, 0x9b05688c2b3e6c1fULL, 0x1f83d9abfb41bd6bULL, 0x5be0cd19137e2179ULL,
+};
+__device__ __constant__ uint8_t sigma[10][16] = {
+    { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9,10,11,12,13,14,15},
+    {14,10, 4, 8, 9,15,13, 6, 1,12, 0, 2,11, 7, 5, 3},
+    {11, 8,12, 0, 5, 2,15,13,10,14, 3, 6, 7, 1, 9, 4},
+    { 7, 9, 3, 1,13,12,11,14, 2, 6, 5,10, 4, 0,15, 8},
+    { 9, 0, 5, 7, 2, 4,10,15,14, 1,11,12, 6, 8, 3,13},
+    { 2,12, 6,10, 0,11, 8, 3, 4,13, 7, 5,15,14, 1, 9},
+    {12, 5, 1,15,14,13, 4,10, 0, 7, 6, 3, 9, 2, 8,11},
+    {13,11, 7,14,12, 1, 3, 9, 5, 0,15, 4, 8, 6, 2,10},
+    { 6,15,14, 9,11, 3, 0, 8,12, 2,13, 7, 1, 4,10, 5},
+    {10, 2, 8, 4, 7, 6, 1, 5,15,11, 9,14, 3,12,13, 0},
+};
+
+__device__ __forceinline__ Word rotr(Word x, int count) {
+    return (x >> count) | (x << (64 - count));
+}
+
+__device__ __forceinline__ void G(Word& a, Word& b, Word& c, Word& d, Word x, Word y) {
+    a += b + x; d = rotr(d ^ a, 32); c += d; b = rotr(b ^ c, 24);
+    a += b + y; d = rotr(d ^ a, 16); c += d; b = rotr(b ^ c, 63);
+}
+
+__device__ __forceinline__ Word mix(Word x) {
+    x += 0x9e3779b97f4a7c15ULL;
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+    return x ^ (x >> 31);
+}
+
+__global__ void identify(int n, const int64_t* offsets, const uint8_t* aa, Word* out) {
+    int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const Word start = offsets[i], len = offsets[i + 1] - start;
+    Word h0 = 0xcbf29ce484222325ULL ^ mix(len);
+    Word h1 = 0x84222325cbf29ce4ULL ^ mix(len * 0x9e3779b97f4a7c15ULL + 1ULL);
+    Word h[8];
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) h[j] = iv[j];
+    h[0] ^= 0x01010008u;
+    Word p = 0;
+    do {
+        Word x[16], a[16];
+        #pragma unroll 1
+        for (int j = 0; j < 16; ++j) {
+            Word lane = 0;
+            #pragma unroll
+            for (int b = 0; b < 8; ++b) {
+                if (p < len) {
+                    Word v = aa[start + p]; lane |= v << (8 * b);
+                    h0 = (h0 ^ v) * 0x100000001b3ULL;
+                    h1 = mix(h1 ^ (v + p * 0x517cc1b727220a95ULL));
+                    ++p;
+                }
+            }
+            x[j] = lane;
+        }
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) { a[j] = h[j]; a[j + 8] = iv[j]; }
+        a[12] ^= p;
+        if (p == len) a[14] = ~a[14];
+        #pragma unroll 1
+        for (int r = 0; r < 12; ++r) {
+            const uint8_t* s = sigma[r % 10];
+            #pragma unroll
+            for (int j = 0; j < 4; ++j)
+                G(a[j], a[j+4], a[j+8], a[j+12], x[s[2*j]], x[s[2*j+1]]);
+            #pragma unroll
+            for (int j = 0; j < 4; ++j)
+                G(a[j], a[4+(j+1)%4], a[8+(j+2)%4], a[12+(j+3)%4], x[s[8+2*j]], x[s[9+2*j]]);
+        }
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) h[j] ^= a[j] ^ a[j+8];
+    } while (p < len);
+    out[i] = h[0];
+    out[i + n] = mix(h0 ^ len);
+    out[i + 2LL*n] = mix(h1 ^ (len << 1));
+}
+} // namespace parallax_rows
+
+extern "C" int parallax_cuda_row_keys(int n, const int64_t* offsets,
+        const uint8_t* aa, uint64_t* keys, cudaStream_t stream) {
+    if (n < 0) return (int)cudaErrorInvalidValue;
+    if (!n) return 0;
+    parallax_rows::identify<<<(n - 1) / 128 + 1, 128, 0, stream>>>(n, offsets, aa, keys);
+    return (int)cudaGetLastError();
+}
+
+namespace posting_runs {
+
+__global__ void mark(int n, const int64_t* off, const uint8_t* aa, const uint8_t* state,
+                     const uint8_t* bias, uint8_t* flags) {
+    const int row = int((int64_t(blockIdx.x) * blockDim.x + threadIdx.x) / warpSize);
+    const int lane = threadIdx.x % warpSize;
+    if (row >= n) return;
+    if (row == 0) { if (!lane) flags[0] = flags[n] = 1; return; }
+    const int64_t p = off[row-1], q = off[row], length = off[row+1] - q;
+    bool same = length == q - p;
+    if (same) {
+        for (int64_t j = lane; j < length; j += warpSize) {
+            if (aa[p+j] != aa[q+j] || state[p+j] != state[q+j] ||
+                    (bias && bias[p+j] != bias[q+j])) {
+                same = false;
+                break;
+            }
+        }
+    }
+    const int duplicate = __all_sync(0xffffffffU, same);
+    if (!lane) flags[row] = !duplicate;
+}
+
+__global__ void copy(int runs, const int64_t* start, const int64_t* source,
+                     const uint8_t* a, const uint8_t* b, const uint8_t* c,
+                     const int64_t* dest, uint8_t* x, uint8_t* y, uint8_t* z) {
+    const int row = int((int64_t(blockIdx.x) * blockDim.x + threadIdx.x) / warpSize);
+    if (row >= runs) return;
+    const int64_t p = source[start[row]], q = dest[row];
+    for (int64_t j = threadIdx.x % warpSize; j < dest[row+1] - q; j += warpSize) {
+        x[q+j] = a[p+j]; y[q+j] = b[p+j];
+        if (c) z[q+j] = c[p+j];
+    }
+}
+
+__global__ void expand(int windows, int width, int k, const int64_t* start,
+                       const int32_t* ids, const float* scores, int32_t* target, float* value) {
+    const int row = int((int64_t(blockIdx.x) * blockDim.x + threadIdx.x) / warpSize);
+    if (row >= windows) return;
+    const int lane = threadIdx.x % warpSize;
+    const int64_t from = int64_t(row)*width, to = int64_t(row)*k;
+    int prefix = 0;
+    for (int64_t base=0; base<width && prefix<k; base+=warpSize) {
+        const int64_t i = base + lane;
+        const int id = i < width ? ids[from+i] : -1;
+        const int n = id < 0 ? 0 : int(start[id+1]-start[id]);
+        int offset = n;
+        for (int d=1; d<warpSize; d*=2) {
+            const int prev = __shfl_up_sync(0xffffffffU, offset, d);
+            if (lane >= d) offset += prev;
+        }
+        const int last = prefix + offset;
+        for (int pos=last-n; pos<min(k,last); ++pos) {
+            target[to+pos] = int(start[id]) + (pos - (last - n));
+            value[to+pos] = scores[from+i];
+        }
+        prefix = __shfl_sync(0xffffffffU, last, warpSize-1);
+    }
+}
+
+constexpr int threads = 256;
+int grid(int n) { return 1 + (n-1)/(threads/32); }
+}  // namespace posting_runs
+
+extern "C" int parallax_cuda_run_heads(int n, const int64_t* off, const uint8_t* a,
+        const uint8_t* b, const uint8_t* c, uint8_t* flags, cudaStream_t stream) {
+    if (n > 0) posting_runs::mark<<<posting_runs::grid(n),posting_runs::threads,0,stream>>>(n,off,a,b,c,flags);
+    return int(cudaGetLastError());
+}
+
+extern "C" int parallax_cuda_run_copy(int n, const int64_t* runs, const int64_t* off,
+        const uint8_t* a, const uint8_t* b, const uint8_t* c,
+        const int64_t* dest, uint8_t* x, uint8_t* y, uint8_t* z, cudaStream_t stream) {
+    if (n > 0) posting_runs::copy<<<posting_runs::grid(n),posting_runs::threads,0,stream>>>(n,runs,off,a,b,c,dest,x,y,z);
+    return int(cudaGetLastError());
+}
+
+extern "C" int parallax_cuda_run_expand(int n, int width, int k, const int64_t* runs,
+        const int32_t* ids, const float* scores, int32_t* target, float* value, cudaStream_t stream) {
+    if (n > 0) posting_runs::expand<<<posting_runs::grid(n),posting_runs::threads,0,stream>>>(n,width,k,runs,ids,scores,target,value);
+    return int(cudaGetLastError());
 }
 
 

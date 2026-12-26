@@ -18,6 +18,7 @@ import numpy as np
 from ._fallback import njit
 
 from . import _stream
+from ._host_arrays import NameColumn, target_names
 from ._defaults import DEFAULT_BLOCK_AA_LIMIT
 
 
@@ -97,10 +98,8 @@ def _row_key(blocks, starts, k):
     return tuple(parts)
 
 
-def _order(blocks, sizes, names):
-    n = len(sizes)
+def _writer_hashes(blocks, starts, n):
     hashes = np.empty(n, dtype=">u8")
-    starts = [b.global_t_offset for b in blocks]
     for blk, first in zip(blocks, starts):
         aa = memoryview(blk.t_aa)
         offsets = blk.t_offsets
@@ -112,13 +111,45 @@ def _order(blocks, sizes, names):
                 dtype="V8", count=hi - lo,
             )
             _drop(blk.t_aa)
-    order = (np.arange(n) if np.all(hashes[:-1] <= hashes[1:])
-             else np.argsort(hashes, kind="stable"))
+    return hashes
+
+
+def _strictly_ordered_names(blocks, sizes, hashes):
+    same = hashes[1:] == hashes[:-1]
+    if (same & (sizes[:-1] > sizes[1:])).any():
+        return False
+    tied = same & (sizes[1:] == sizes[:-1])
+    last = None
+    for b in blocks:
+        if not b.n_targets:
+            continue
+        lo, hi = b.global_t_offset, b.global_t_offset + b.n_targets
+        labels = target_names(b)
+        if lo and tied[lo - 1] and last >= labels[0]:
+            return False
+        adjacent = tied[lo:hi - 1]
+        if adjacent.any() and (not isinstance(labels, NameColumn) or not labels.increasing(adjacent)):
+            return False
+        last = labels[-1]
+    return True
+
+
+def _order(blocks, sizes, names, hashes=None):
+    n = len(sizes)
+    starts = [b.global_t_offset for b in blocks]
+    if hashes is None:
+        hashes = _writer_hashes(blocks, starts, n)
+    monotone = np.all(hashes[:-1] <= hashes[1:])
+    if names is None and monotone and _strictly_ordered_names(blocks, sizes, hashes):
+        return np.arange(n)
+    order = np.arange(n) if monotone else np.argsort(hashes, kind="stable")
     h = hashes[order]
     links = h[1:] == h[:-1]
     if links.any():
         tied = np.flatnonzero(np.r_[links, False] | np.r_[False, links])
         ids = order[tied]
+        if names is None:
+            names = [s for b in blocks for s in b.names]
         labels = np.asarray(names, dtype=object)[ids]
         same = hashes[ids[1:]] == hashes[ids[:-1]]
         l, r = sizes[ids[:-1]], sizes[ids[1:]]
@@ -147,6 +178,21 @@ def _gather(src, dst, rows, old, new, dst_rows, base=0):
         offset = new[dst_rows[k]]
         for j in range(length):
             dst[offset+j] = src[source+j]
+
+
+def _select_rows(src, dst, rows, old, new, base):
+    from ._host_arrays import _SELECT_ROWS
+    if (_SELECT_ROWS is not None and src.ndim == 1 and dst.ndim == 1
+            and src.flags.c_contiguous and dst.flags.c_contiguous
+            and src.dtype == dst.dtype and not src.dtype.hasobject
+            and old.dtype == new.dtype == rows.dtype == np.int64
+            and all(a.ndim == 1 and a.flags.c_contiguous and a.flags.aligned for a in (old, new, rows))
+            and len(dst) == new[-1]):
+        if _SELECT_ROWS(len(rows), len(old) - 1, base, len(src), src.itemsize,
+                        *[a.ctypes.data for a in (rows, old, new, src, dst)]):
+            raise ValueError('Invalid selection or record offsets')
+    else:
+        _gather(src, dst, rows, old, new, rows, base)
 
 
 def _call_with_models(fn, *args, models=None):
@@ -199,7 +245,7 @@ def selected_arrays(block, device, ids, *, models=None):
             end = np.searchsorted(old, stop, side="left")
             right = np.searchsorted(rows, end)
             selected = rows[left:right]
-            _gather(piece, out, selected, old, offsets, selected, start)
+            _select_rows(piece, out, selected, old, offsets, start)
             start, left = stop, right
         _drop(field)
         packed[key] = out
@@ -361,7 +407,16 @@ def _release_dp_if_vram_tight(block):
         block._release_dp()
 
 
-def prepare_inputs(index, use_gpu, encode):
+def _slice_name_column(blocks, s: int, e: int):
+    """Slice a single-block NameColumn without materializing Python strings."""
+    if len(blocks) == 1:
+        col = target_names(blocks[0])
+        if isinstance(col, NameColumn):
+            return col.slice_rows(s, e)
+    return None
+
+
+def prepare_inputs(index, use_gpu, encode, *, device=None, model=None, profiles=False, dense=False):
     """Overlap independent cold host ordering with the first GPU encode.
 
     Ordering a multi-unit database and encoding a full query can each need
@@ -369,23 +424,41 @@ def prepare_inputs(index, use_gpu, encode):
     The encoder stays on the calling thread. A ready single-unit index keeps
     its GPU residue copy across repeat calls unless free VRAM is tight.
     """
+    has_all_tok = bool(index.blocks) and all(getattr(b, "has_tok_store", False) for b in index.blocks)
+    unit_cap = (DEFAULT_BLOCK_AA_LIMIT * 5) // 11 if has_all_tok else DEFAULT_BLOCK_AA_LIMIT
     if (use_gpu and index.format_version == 2 and index.n_targets
-            and index.total_aa <= DEFAULT_BLOCK_AA_LIMIT
+            and index.total_aa <= unit_cap
             and not getattr(index, "_execution", None)):
         from concurrent.futures import ThreadPoolExecutor
         if len(index.blocks) == 1:
             _release_dp_if_vram_tight(index.blocks[0])
+        def ordered():
+            view = execution_index(index)
+            # These host-only columns depend on the immutable database and
+            # model, never on encoded queries. Reuse exactly the same getters
+            # and cache keys the scoring calls will use after the join.
+            if model is not None:
+                from ._iterative import get_block_digests
+                fold = getattr(model, "fold_manifold", None)
+                for block in view.blocks:
+                    if profiles:
+                        get_block_digests(block)
+                    if (dense and fold is not None and getattr(block, "has_tok_store", False)
+                            and fold.supports_block(block)):
+                        block.get_target_fold_gate(model.c_cal)
+            return view
+
         with ThreadPoolExecutor(max_workers=1) as pool:
-            pending = pool.submit(execution_index, index)
+            pending = pool.submit(ordered)
             encoded = encode()
             return pending.result(), encoded
-    view = execution_index(index)
+    view = execution_index(index, device=device if use_gpu else None)
     if use_gpu and len(view.blocks) == 1:
         _release_dp_if_vram_tight(view.blocks[0])
     return view, encode()
 
 
-def execution_index(index):
+def execution_index(index, *, device=None):
     """Keep public file boundaries intact; cache only as long as the index."""
     blocks = index.blocks
     if index.format_version == 1 or not index.n_targets:
@@ -399,24 +472,39 @@ def execution_index(index):
         ):
             raise ValueError("Invalid target residue columns or offsets")
     sizes = np.concatenate([np.diff(b.t_offsets) for b in blocks])
-    names = [s for b in blocks for s in b.names]
-    if len(names) != len(sizes) or np.any(sizes < 0):
+    names = None
+    if any(len(target_names(b)) != b.n_targets for b in blocks):
+        names = [s for b in blocks for s in b.names]
+    if (names is not None and len(names) != len(sizes)) or np.any(sizes < 0):
         raise ValueError("Invalid target names or offsets")
-    order = _order(blocks, sizes, names)
-    identity = bool(np.all(order[1:] > order[:-1]))
     has_all_tok = all(getattr(b, "has_tok_store", False) for b in blocks)
     unit_cap = (DEFAULT_BLOCK_AA_LIMIT * 5) // 11 if has_all_tok else DEFAULT_BLOCK_AA_LIMIT
+    aux = digs = None
+    if device is not None and index.total_aa > unit_cap:
+        from ._summary import publish, summarize
+        aux = summarize(index, device, _ranges, unit_cap)
+    order = _order(blocks, sizes, names, aux[0] if aux is not None else None)
+    identity = bool(np.all(order[1:] > order[:-1]))
     offsets = np.empty(len(order)+1, np.int64)
     offsets[0] = 0
     np.cumsum(sizes[order], out=offsets[1:])
     ranges = list(_ranges(offsets, unit_cap))
     if identity and [b.n_targets for b in blocks] == [end-start for start, end in ranges] and (has_all_tok or not any(getattr(b, 'has_tok_store', False) for b in blocks)):
+        if aux is not None:
+            publish(index, aux[1], aux[2])
         index._execution = [None]
         return index
+    can_slice_nc = identity and names is None and len(blocks) == 1 and isinstance(target_names(blocks[0]), NameColumn)
+    if not can_slice_nc and names is None:
+        names = [s for b in blocks for s in b.names]
     moves = None if identity else _row_moves(blocks, order, ranges)
     if not identity:
         names = [names[i] for i in order]
-    del order, sizes
+    if aux is not None:
+        digs, masks = aux[1:]
+        if not identity:
+            digs = tuple(a[order] for a in digs)
+    del order, sizes, aux
     view = copy.copy(index)
     view.blocks = []
     view._global_ban_masks = None
@@ -425,7 +513,10 @@ def execution_index(index):
         b._execution = None
         b._seq_digests_u64 = None
         b._clear_buffers()
-        b.names = names[s:e]
+        if can_slice_nc:
+            b._name_data = _slice_name_column(blocks, s, e)
+        else:
+            b.names = names[s:e]
         b.t_offsets = offsets[s:e+1] - offsets[s]
         b.n_targets, b.total_aa = e-s, int(b.t_offsets[-1])
         b.block_id, b.global_t_offset = i, s
@@ -465,6 +556,8 @@ def execution_index(index):
                 setattr(vb, key, None)
     # One invalidation severs the references to every derived block. A live
     # search still owns its view, including all its read-only mappings.
+    if digs is not None:
+        publish(view, digs, masks)
     index._execution = [view]
     view._execution = [None]
     for block in blocks:
