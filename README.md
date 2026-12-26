@@ -3,7 +3,7 @@
 [![PyPI](https://img.shields.io/pypi/v/parallax-align.svg)](https://pypi.org/project/parallax-align/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/downloads/)
-[![Release](https://img.shields.io/badge/release-v0.29.1-green.svg)](https://github.com/openevidence/parallax/releases/tag/v0.29.1)
+[![Release](https://img.shields.io/badge/release-v1.0.0-green.svg)](https://github.com/openevidence/parallax/releases/tag/v1.0.0)
 [![Paper PDF (v0.2.0 preprint)](https://img.shields.io/badge/Paper_PDF-v0.2.0_preprint-b31b1b.svg)](https://github.com/openevidence/parallax/blob/main/paper/PARALLAX.pdf)
 
 **PARALLAX** is a **zero-tuning-knob** structural–evolutionary sequence aligner for **`blastx`**, **`blastp`**, **`tblastn`**, and **`tblastx`**. It writes standard 12-column BLAST tabular (`outfmt 6`) output from one default, plus an explicit zero-neural **`--fast`** CPU mode and prebuilt database downloads (`parallax download-db`).
@@ -22,7 +22,29 @@ pip install parallax-align
 
 ---
 
-## What's New in v0.29.1
+## What's New in v1.0.0
+
+- **Dual-Scale Structural-Token Homology Manifold (`ABI 19/7/11`):** Pairs PARALLAX's 256-centroid Hellinger posterior-3Di quantizer (1 B/res) with a 4×256 product-quantized 64-D ProstT5 structural-token manifold (4 B/res) and symmetric Karlin-Altschul self-bias, fitted strictly on sequence-disjoint globular proteins (0 exact, 0 >=15-AA substring, and 0 >=30% SeqID overlaps with all 48,268 open benchmark sequences) and quantized via row-local fixed-order binary32 Triton kernels for byte-exact `--resume` repartitioning.
+- **6-for-6 Remote Homology Breakthrough Across Both Strict Disjoint <=30% & Standard Suites:** On strict family-disjoint <=30% SeqID benchmarks, v1.0.0 lifts Mean6 SF AUC1 from 0.4552 to **0.4773** (+2.21 pp) and Mean6 F1@1e-3 from 0.6476 to **0.6652** (+1.76 pp) while cutting decoy false calls 87.0% (23 → **3**). On standard open benchmarks, Mean6 SF AUC1 rises from 0.5100 to **0.5313** (+2.13 pp), Mean6 F1@1e-3 rises from 0.8524 to **0.8626** (+1.03 pp), and decoys drop 61.9% (21 → **8**).
+- **Fast Transposed-LUT SMEM+`DP4A` CUDA, 558k Swiss-Prot Discovery & Zero-False-Call Role-Swap:** Discovers +42 additional real archaeal CDS genes on *Sulfolobus* vs. 558k Swiss-Prot (1,694 → **1,736** of 2,317 at E <= 1e-3, 114.21 s in-process / 105.40 s CLI), cuts 10k × 558k in-process peak alloc VRAM 30.2% (9056.2 → **6320.4 MB**), keeps all 12 SCOPe40/CATH40 tasks <= 4,878 MB VRAM (3.53–9.25 s), and eliminates `1,000 realQ → 100,000 revT` Class-4 role-swap false calls completely (10 → **0** at E <= 1e-3, 0 at 1e-5).
+- **Honest Tradeoffs & Full Verification:** Scoring the 64-D token channel increases search runtime (10k × 558k CLI 39.10 → 128.00 s; *Sulfolobus* CLI 47.59 → 105.40 s), 558k CLI VRAM (5852 / 7356 MiB), 558k index disk size (1,022.9 → 2,191.7 MiB), and standard `cath40_150bp` F1@1e-3 by -0.00042 while gaining +1.58 pp SF AUC1. All 5/5 null classes equal or beat v0.29.1; 419 passed, 1 skipped GPU pytest + CPU wave-split PASS; live CLI token repartitioning is 100% byte-exact.
+
+### v1.0.0 Paired Remote Homology & 558k Scale Summary (H100, Official `score_parallax.py v1.1`, vs. v0.29.1)
+
+| Benchmark | v0.29.1 | v1.0.0 | Notes |
+|---|---:|---:|---|
+| Disjoint <=30% Mean6 SF AUC1 | 0.45517 | 0.47731 | +2.21 pp across 6/6 suites |
+| Disjoint <=30% Mean6 F1@1e-3 | 0.64758 | 0.66520 | +1.76 pp, decoys 23 → 3 (-87.0%) |
+| Standard Open Mean6 SF AUC1 | 0.50999 | 0.53131 | +2.13 pp across 6/6 suites |
+| Standard Open Mean6 F1@1e-3 | 0.85235 | 0.86262 | +1.03 pp, decoys 21 → 8 (-61.9%) |
+| Standard SCOPe40 `blastp` SF AUC1 | 0.64145 | 0.66370 | +2.23 pp, F1 0.9248 → 0.9378, 0 decoys, 3.61 s |
+| Standard CATH40 `blastp` SF AUC1 | 0.60932 | 0.62961 | +2.03 pp, F1 0.9252 → 0.9362, decoys 11 → 5, 3.53 s |
+| Standard CATH40 5% fs `blastx` SF AUC1 | 0.51684 | 0.53772 | +2.09 pp, F1 0.8754 → 0.8903, 0 decoys, 7.24 s |
+| *Sulfolobus* CDS × 558k genes (E <= 1e-3) | 1694 | 1736 | +42 real archaeal CDS genes (+25 at 1e-5) |
+| 10k × 558k Swiss-Prot `blastp` peak alloc VRAM | 9056.2 MB | 6320.4 MB | -30.2% VRAM, 9976 → 9982 q@1e-3 |
+| Class-4 `1k realQ → 100k revT` false calls (1e-3) | 10 | 0 | 100% eliminated (0 at 1e-5) |
+
+### Highlights from v0.29.1
 
 - **Portable Packed ProstT5 Across PyTorch 2.5–2.16:** Verifies the packed Triton encoder directly against the installed Transformers backbone and uses unsplit cuBLASLt reductions plus selectable `rms1024` accumulation order, eliminating silent fallback on PyTorch 2.5.1 / Triton 3.1 / Transformers 4.48.3 with zero cross-`--block-aa` drift across layouts.
 - **Record-Wise Fixed-Order Quantization & 5×–11× Faster Repartition `--resume` (Net -144 Production LOC):** Replaces height-dependent matrix-product PQ/RVQ assignment and interval certificates with a single fixed binary32 FMA order (`_assignment.py`) and cross-block/repartition transfer. Splitting 1 → 4 blocks (+1,000 seqs) drops from 59.363 s to **11.157 s** (**5.32×** faster) and merging 4 → 1 blocks drops from 57.454 s to **5.323 s** (**10.79×** faster, 4,326 → **2,970 MiB** VRAM, -949.0 MB host RAM), both 100% byte-exact to fresh rebuilds.
@@ -462,7 +484,7 @@ hits = parallax.search("reads.fna", idx, out_tsv="hits.tsv", genetic_code=1)
   author  = {Tarashansky, Alexander},
   title   = {PARALLAX: Zero-Tuning Structural-Evolutionary Sequence Alignment},
   year    = {2026},
-  version = {0.29.1},
+  version = {1.0.0},
   url     = {https://github.com/openevidence/parallax},
   license = {MIT}
 }

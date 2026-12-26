@@ -92,7 +92,7 @@ def recipe(models, chunk, digest, fixed, owned):
     checkpoint = getattr(models, "_checkpoint_sha256", None)
     enc_path = getattr(runner, "active_encoder_path", None)
     packed = enc_path == "triton_varlen"
-    code = ("engine", "quantize", "_index_reuse", "_assignment", "_lt", "tables", "_layers", "_host_arrays",
+    code = ("engine", "quantize", "_index_reuse", "_assignment", "_lt", "_tok_manifold", "tables", "_layers", "_host_arrays",
             "dp", "_canonical_index", "_relative", "esm3di")
     fp_state = _fp32_precision_state()
     try:
@@ -103,6 +103,10 @@ def recipe(models, chunk, digest, fixed, owned):
                   tuple(None if lib is None else digest(Path(lib._name)) for lib in binaries),
                   np.__version__, torch.__version__, str(torch.get_default_dtype()),
                   fp_state, torch.are_deterministic_algorithms_enabled())
+        tm = getattr(models, "tok_manifold", None)
+        tm_npz = getattr(tm, "npz_path", None) if (tm is not None and tm.supports_runner(runner)) else None
+        if tm_npz is not None and Path(tm_npz).is_file():
+            fields += (digest(Path(tm_npz)),)
         if checkpoint:
             config = models.model_dir / "t5_config.json"
             fields += (digest(models.model_dir / "config.json"),
@@ -151,6 +155,11 @@ def marker(folder, key, digest):
     for name in ("block_meta.json", "names.txt", "t_offsets.npy", "t_aa.npy", "t_3di.npy",
                  "t_rvq.npy", "t_bias.npy", "t_pq.npy"):
         h.update(digest(folder / name).encode())
+    for name in ("t_p3_vq.npy", "t_tok_pq4.npy", "t_tok_bias.npy", "t_tau.npy"):
+        p_tok = folder / name
+        if p_tok.is_file():
+            h.update(name.encode())
+            h.update(digest(p_tok).encode())
     return h.hexdigest() + "\n"
 
 
@@ -192,9 +201,16 @@ class PreviousBlock:
         (self.folder / ".done").unlink(missing_ok=True)
         for name in ("t_offsets.npy", "t_aa.npy", "t_3di.npy", "t_rvq.npy", "t_pq.npy"):
             (self.folder / name).rename(target / name)
+        for name in ("t_p3_vq.npy", "t_tok_pq4.npy", "t_tok_bias.npy", "t_tau.npy"):
+            p_tok = self.folder / name
+            if p_tok.is_file():
+                p_tok.rename(target / name)
         self.folder = target
 
-    def copy_into(self, result, aa, offsets, structure, residual):
+    def copy_into(self, result, aa, offsets, structure, residual, tok_arrays=None):
+        has_src_tok = all((self.folder / f"{k}.npy").is_file() for k in ("t_p3_vq", "t_tok_pq4", "t_tok_bias", "t_tau"))
+        if tok_arrays is not None and not has_src_tok:
+            return
         old = memoryview(self._load("t_aa"))
         old_offsets = self._load("t_offsets")
 
@@ -213,6 +229,7 @@ class PreviousBlock:
         prev = itertools.groupby(range(first, stop), old_key)
         cur = itertools.groupby(range(begin, end), lambda i: _key(aa[i]))
         labels, codes, pooled = (self._load(k) for k in ("t_3di", "t_rvq", "t_pq"))
+        src_tok = (self._load("t_p3_vq"), self._load("t_tok_pq4"), self._load("t_tok_bias"), self._load("t_tau")) if tok_arrays is not None else None
         if result.pooled is None:
             result.pooled = np.empty((len(aa), pooled.shape[1]), dtype=pooled.dtype)
         before = next(prev, None)
@@ -233,6 +250,11 @@ class PreviousBlock:
                     dst = slice(offsets[i], offsets[i + 1])
                     structure[dst] = labels[src]
                     residual[dst] = codes[src]
+                    if tok_arrays is not None and src_tok is not None:
+                        tok_arrays[0][dst] = src_tok[0][src]
+                        tok_arrays[1][dst] = src_tok[1][src]
+                        tok_arrays[2][dst] = src_tok[2][src]
+                        tok_arrays[3][i] = src_tok[3][j]
                     result.pooled[i] = pooled[j]
                     result.hit[i] = True
                     result.missing -= 1
@@ -242,12 +264,12 @@ class Transfer:
     def __init__(self, sources):
         self.sources = sources
 
-    def transfer(self, aa, offsets, structure, residual):
+    def transfer(self, aa, offsets, structure, residual, tok_arrays=None):
         self.pooled = None
         self.missing = len(aa)
         self.hit = np.zeros(self.missing, dtype=bool)
         for source in self.sources:
-            source.copy_into(self, aa, offsets, structure, residual)
+            source.copy_into(self, aa, offsets, structure, residual, tok_arrays=tok_arrays)
             if not self.missing:
                 break
 
@@ -297,9 +319,10 @@ class History(ExitStack):
     or overlaps. Each source is independently bound to its calibration.
     """
 
-    def __init__(self, root, key, digest):
+    def __init__(self, root, key, digest, *, require_tok: bool = False):
         super().__init__()
         self.blocks = {}
+        self.require_tok = bool(require_tok)
         if key is not None:
             for folder in root.glob("b[0-9]*"):
                 old = _verified(folder, key, digest)
@@ -331,6 +354,7 @@ def resume_block(folder, history, records, fingerprint, *, lend):
     if old is not None:
         meta = old.metadata
         if (meta["fingerprint"] == fingerprint and meta["n_targets"] == len(records)
+                and (not getattr(history, "require_tok", False) or (folder / "t_tok_pq4.npy").is_file())
                 and old.agrees(records)):
             return meta, None
     return None, history.overlap(records, old) if lend and records else None

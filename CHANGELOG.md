@@ -1,5 +1,31 @@
 # Changelog
 
+## [1.0.0] - 2026-12-26
+
+### Added & Changed
+- **Dual-Scale Structural-Token Homology Manifold (`src/parallax/_tok_manifold.py`, `src/parallax/_data/univ_tok_p3_v2.npz`, `scripts/fit_univ_tok_p3_v2.py` — `NATIVE_ABI_VERSION = 19`):**
+  - Extends PARALLAX's structural channel with a universal 256-centroid Hellinger posterior-3Di quantizer (`t_p3_vq`, 1 B/res) and a 4×256 product-quantized 64-D ProstT5 structural-token manifold (`t_tok_pq4`, 4 B/res) with symmetric 0.05-nat/step Karlin-Altschul composition bias (`t_tok_bias`, 1 B/res) and two-sided effective correlation length (`t_tau`), fitted on sequence-disjoint globular Swiss-Prot proteins (0 exact, 0 >=15-AA substring, and 0 >=30% SeqID overlaps against all 48,268 open benchmark sequences).
+  - Uses row-local fixed-order binary32 Triton projection and assignment (`_assignment.project_linear` + `_assignment.nearest`) so all 4 persisted token columns are batch-height-invariant, block-partition-invariant, and 100% byte-exact across `makedb --resume` repartition splits (4.751 s) and merges (3.497 s).
+- **Transposed-LUT 16 KB Static-SMEM + `DP4A` CUDA Kernels & Bounded VRAM (`src/parallax/csrc/fsw3_dual_cuda.cu`, `src/parallax/csrc/parallax_fast.cpp`, `src/parallax/dp.py`, `src/parallax/_execution.py`):**
+  - Packs unique active query-residue spans into compact LPTF-ordered waves with a transposed `(256, wave_res)` L2-coalesced posterior-3Di LUT (`6×` fewer L2 sectors per systolic cell), static 16 KB shared-memory PQ codebook across all systolic, walk, warp-DP, checkpoint-traceback, and box-column kernels, L1-cached `q_z_i8` loads (eliminating 255-register spills), zero-allocation reusable wave buffers, and by-value kernel context (zero mutable `__constant__` stream races, zero `nvcc` warnings).
+  - Scales zero-copy GPU DP slabs for token-enabled blocks, chunks target fold-gate scans, avoids premature mid-search `MADV_DONTNEED` page-cache thrashing between prefilter and DP, keeps legacy `.pxdb` indexes zero-overhead, and wires Pass-2 CPU `blastp`, multi-chunk `n_iters >= 3`, and frameshift repair end to end.
+
+### Benchmark Highlights & Verification (Paired vs. v0.29.1, H100, Official `score_parallax.py v1.1`, `benchmarks/v1000_paired_summary.json`)
+- **6-for-6 Strict Family-Disjoint <=30% SeqID Breakthrough (`num_iterations=2`):**
+  - Mean6 SF AUC1: 0.4552 → **0.4773** (+2.21 pp) | Mean6 F1@1e-3: 0.6476 → **0.6652** (+1.76 pp) | Total Decoys@1e-3: 23 → **3** (-87.0%).
+  - Largest gains: CATH40 300 bp `blastx` (+3.96 pp SF, +3.91 pp F1, 1 → 0 decoys), CATH40 `blastp` (+2.79 pp SF, +2.06 pp F1, 9 → 2 decoys), CATH40 full CDS (+2.60 pp SF, +2.26 pp F1, 8 → 1 decoys, 5.037 s), SCOPe40 `blastp` (+2.17 pp SF, +2.08 pp F1, 4 → 0 decoys).
+- **6-for-6 Standard Open Suite Breakthrough (`num_iterations=2`):**
+  - Mean6 SF AUC1: 0.5100 → **0.5313** (+2.13 pp) | Mean6 F1@1e-3: 0.8524 → **0.8626** (+1.03 pp) | Total Decoys@1e-3: 21 → **8** (-61.9%).
+  - SCOPe40 `blastp`: 0.6414 → **0.6637** SF, 0.9248 → **0.9378** F1 (1 → 0 decoys, 3.608 s); CATH40 `blastx` 5% fs: 0.5168 → **0.5377** SF, 0.8754 → **0.8903** F1 (1 → 0 decoys, 7.236 s); CATH40 full CDS: 9.247 s, all 12 SCOPe40/CATH40 tasks <= 4,878 MB VRAM.
+- **558,661-Target Swiss-Prot Scale & *Sulfolobus* Archaeal Discovery:**
+  - *Sulfolobus* CDS (2,317 genes vs. 558k Swiss-Prot): 1,694 → **1,736** (+42 real archaeal CDS genes at E <= 1e-3; +25 at E <= 1e-5), in-process wall 114.21 s / CLI wall 105.40 s.
+  - 10,000 × 558,661 `blastp -n 2`: 9,976 → **9,982** queries at E <= 1e-3, in-process peak alloc VRAM 9056.2 → **6320.4 MB** (-30.2%), wall 122.52 s (`n=1`: 64.90 s; CLI: 128.00 s).
+- **All 5/5 Mandatory Null Classes & Honest Tradeoffs:**
+  - Class-4 role-swap (`1,000 realQ → 100,000 revT`): 10 → **0** false calls at E <= 1e-3 (0 at 1e-5); reverse 3 → **2** (0 at 1e-5); `cathQ1000 → revT2000`: 3/1 → **1/0**.
+  - Class-1 vs. 558k (`dinuc`, `lowcomp`, `polyg20`, `rev_sprot.faa`, `rev_sprot.fna`, `hg38`): equal or lower on every dataset (`rev_sprot.fna` 2/1 → **1/0**, `hg38` 710/689 → **706/687**); Class-2 sharding/order/revcomp/`-k`/repartition: 0 symdiff; Class-3 (5 seeds): 0 flips; Class-5 (1k/5k/25k structureless): 0/0/0 at E <= 1e-3.
+  - Honest tradeoffs: evaluating the 64-D token channel increases search runtime (1k-query suites +0.60 to +2.77 s; 10k × 558k CLI 39.10 → 128.00 s; *Sulfolobus* CLI 47.59 → 105.40 s), 558k CLI peak VRAM (5852 / 7356 MiB), 558k index disk size (1,022.9 → 2,191.7 MiB), and standard `cath40_150bp` F1@1e-3 by -0.00042 while lifting SF AUC1 +1.58 pp.
+  - Full verification: 419 passed, 1 skipped outside-cwd GPU pytest + CPU wave-split PASS; live CLI token repartitioning byte-exact; strict GCC `-Wall -Wextra -Werror` & `nvcc` zero warnings (`ABI 19/7/11`).
+
 ## [0.29.1] - 2026-12-26
 
 ### Added & Changed

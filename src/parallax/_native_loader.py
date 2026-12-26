@@ -19,7 +19,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-NATIVE_ABI_VERSION = 18
+NATIVE_ABI_VERSION = 19
 _PKG_DIR = Path(__file__).parent
 _CACHED_CPU_LIB: ctypes.CDLL | None = None
 _CACHED_CPU_PATH: Path | None = None
@@ -70,6 +70,10 @@ def load_native_cpu_lib() -> ctypes.CDLL | None:
                 and hasattr(cand, "solve_joint_product_mgf_ya_cpp")
                 and hasattr(cand, "fsw3_dual_fp32_scalar_cpp")
                 and hasattr(cand, "build_block_seed_csr_cpp")
+                and hasattr(cand, "fsw3_tok_v2_dual_score_batch_cpp")
+                and hasattr(cand, "fsw3_tok_v2_traceback_batch_cpp")
+                and hasattr(cand, "fsw3_tok_v2_trace_box_columns_batch_cpp")
+                and hasattr(cand, "compute_tok_self_bias_i8_w_cpp")
             ):
                 _CACHED_CPU_LIB = cand
                 _CACHED_CPU_PATH = p
@@ -179,7 +183,7 @@ def load_native_cuda_lib() -> ctypes.CDLL | None:
             continue
         try:
             cand = ctypes.CDLL(str(p))
-            if check_native_abi(cand) and hasattr(cand, "parallax_cuda_fsw3_dual") and hasattr(cand, "parallax_cuda_rms1024_ascending"):
+            if check_native_abi(cand) and hasattr(cand, "parallax_cuda_fsw3_dual") and hasattr(cand, "parallax_cuda_rms1024_ascending") and hasattr(cand, "parallax_cuda_precompute_tok_v2_wave"):
                 _CACHED_CUDA_LIB = cand
                 _CACHED_CUDA_PATH = p
                 return cand
@@ -190,7 +194,7 @@ def load_native_cuda_lib() -> ctypes.CDLL | None:
     if jit_p is not None and jit_p.is_file():
         try:
             cand = ctypes.CDLL(str(jit_p))
-            if check_native_abi(cand) and hasattr(cand, "parallax_cuda_fsw3_dual") and hasattr(cand, "parallax_cuda_rms1024_ascending"):
+            if check_native_abi(cand) and hasattr(cand, "parallax_cuda_fsw3_dual") and hasattr(cand, "parallax_cuda_rms1024_ascending") and hasattr(cand, "parallax_cuda_precompute_tok_v2_wave"):
                 _CACHED_CUDA_LIB = cand
                 _CACHED_CUDA_PATH = jit_p
                 return cand

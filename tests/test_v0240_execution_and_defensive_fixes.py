@@ -127,20 +127,31 @@ def test_single_query_three_file_blastx_matches_one_file_at_evalue_10(tmp_path):
         t_b = np.load(b0 / "t_bias.npy") if (b0 / "t_bias.npy").exists() else None
         t_pq = np.load(b0 / "t_pq.npy") if (b0 / "t_pq.npy").exists() else None
         t_ec = np.load(b0 / "t_emb_c.npy") if (b0 / "t_emb_c.npy").exists() else None
+        t_vq = np.load(b0 / "t_p3_vq.npy") if (b0 / "t_p3_vq.npy").exists() else None
+        t_tpq = np.load(b0 / "t_tok_pq4.npy") if (b0 / "t_tok_pq4.npy").exists() else None
+        t_ttb = np.load(b0 / "t_tok_bias.npy") if (b0 / "t_tok_bias.npy").exists() else None
+        t_tau = np.load(b0 / "t_tau.npy") if (b0 / "t_tau.npy").exists() else None
         bmeta = []
         for bi, idxs in enumerate(([0, 1], [2, 3], [4, 5])):
             bd = db3_p / f"blocks/b{bi:04d}"; bd.mkdir(parents=True)
-            offs = [0]; aas, d3s, rvs, bss = [], [], [], []
+            offs = [0]; aas, d3s, rvs, bss, vqs, tpqs, ttbs = [], [], [], [], [], [], []
             for i in idxs:
                 s0, s1 = int(t_off[i]), int(t_off[i + 1])
                 aas.append(t_aa[s0:s1]); d3s.append(t_3di[s0:s1]); rvs.append(t_rvq[s0:s1])
                 if t_b is not None: bss.append(t_b[s0:s1])
+                if t_vq is not None: vqs.append(t_vq[s0:s1])
+                if t_tpq is not None: tpqs.append(t_tpq[s0:s1])
+                if t_ttb is not None: ttbs.append(t_ttb[s0:s1])
                 offs.append(offs[-1] + (s1 - s0))
             (bd / "names.txt").write_text("\n".join(names[i] for i in idxs) + "\n")
             np.save(bd / "t_offsets.npy", np.array(offs, dtype=np.int64))
             np.save(bd / "t_aa.npy", np.concatenate(aas)); np.save(bd / "t_3di.npy", np.concatenate(d3s))
             np.save(bd / "t_rvq.npy", np.concatenate(rvs))
             if t_b is not None: np.save(bd / "t_bias.npy", np.concatenate(bss))
+            if t_vq is not None: np.save(bd / "t_p3_vq.npy", np.concatenate(vqs))
+            if t_tpq is not None: np.save(bd / "t_tok_pq4.npy", np.concatenate(tpqs))
+            if t_ttb is not None: np.save(bd / "t_tok_bias.npy", np.concatenate(ttbs))
+            if t_tau is not None: np.save(bd / "t_tau.npy", t_tau[idxs])
             if t_pq is not None: np.save(bd / "t_pq.npy", t_pq[idxs])
             if t_ec is not None: np.save(bd / "t_emb_c.npy", t_ec[idxs])
             bmeta.append({"block_id": bi, "dir": f"blocks/b{bi:04d}", "n_targets": len(idxs), "total_aa": offs[-1]})

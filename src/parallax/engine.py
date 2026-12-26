@@ -53,6 +53,7 @@ from .quantize import (
     PQ_TILE, RVQ_TILE, pq_workspace,
     encode_rvq_4x16, encode_rvq_4x16_tensor, fit_pq60, encode_pq60, pq60_topk_cosine, pq60_topk_windows_cosine, pq_m_for_dim,
 )
+from ._tok_manifold import UniversalTokenManifold, load_default_token_manifold
 from ._fold_manifold import (
     UNIV_FOLD_FILENAME, UniversalFoldManifold, fit_universal_fold_calibration_end_to_end,
     harmonic_upper_bound, merge_corroborated_channel,
@@ -66,6 +67,7 @@ from .prefilter import (
     prefilter_unified_fast, prefilter_unified_cuda, _HAS_CUDA_PREF,
 )
 from .dp import (
+    _TCONF_SQRT_LUT,
     fsw3_dual_score_batch_cpu, set_rvq_conf_lut,
     _CPU_DP_IS_INT16, fsw3_dual_score_batch_cuda,
     fsw3_traceback_batch_fast, fsw3_traceback_batch_cuda, _CUDA_LIB, derive_3di_ka_equilibrium,
@@ -490,6 +492,11 @@ class ParallaxModels:
                     break
                 except (OSError, ValueError, KeyError, EOFError, zipfile.BadZipFile):
                     continue
+        self.tok_manifold: UniversalTokenManifold | None = (
+            load_default_token_manifold()
+            if (self.fold_manifold is not None and self.runner is not None and int(getattr(self.runner, "hidden_size", 0)) == 1024)
+            else None
+        )
 
     def park_runner(self) -> bool:
         """Release resident CUDA encoder weights when target-slab VRAM is tight.
@@ -566,6 +573,22 @@ class ParallaxBlock:
         emb_p = block_dir / "t_emb_c.npy"
         self.t_pq = np.load(pq_p, mmap_mode="r") if pq_p.exists() else None
         self.t_emb_c = np.load(emb_p, mmap_mode="r") if (self.t_pq is None and emb_p.exists()) else None
+        vq_p = block_dir / "t_p3_vq.npy"
+        tpq_p = block_dir / "t_tok_pq4.npy"
+        ttb_p = block_dir / "t_tok_bias.npy"
+        ttau_p = block_dir / "t_tau.npy"
+        if vq_p.exists() and tpq_p.exists() and ttb_p.exists():
+            self.t_p3_vq = np.load(vq_p, mmap_mode="r")
+            self.t_tok_pq4 = np.load(tpq_p, mmap_mode="r")
+            self.t_tok_bias = np.load(ttb_p, mmap_mode="r")
+            self.has_tok_store = (len(self.t_p3_vq) == self.total_aa and len(self.t_tok_pq4) == self.total_aa and len(self.t_tok_bias) == self.total_aa)
+        else:
+            self.t_p3_vq = None
+            self.t_tok_pq4 = None
+            self.t_tok_bias = None
+            self.has_tok_store = False
+        self.t_tau = np.load(ttau_p, mmap_mode="r") if ttau_p.exists() else None
+        self._t_fold_gate_cache: tuple[float, np.ndarray] | None = None
         if "bg3_counts" in bmeta and len(bmeta["bg3_counts"]) == 20:
             raw_cnt3 = np.asarray(bmeta["bg3_counts"], dtype=np.int64)
         else:
@@ -588,26 +611,80 @@ class ParallaxBlock:
 
     def get_host_arrays(self) -> dict:
         if self._host_contig is None:
-            self._host_contig = {
+            hc = {
                 "t_offsets": np.array(self.t_offsets, dtype=np.int64, copy=True),
                 "t_aa": np.array(self.t_aa, dtype=np.uint8, copy=True),
                 "t_3di": np.array(self.t_3di, dtype=np.uint8, copy=True),
                 "t_rvq": np.array(self.t_rvq, dtype=np.uint16, copy=True),
                 "t_bias": np.array(self.t_bias, dtype=np.uint8, copy=True) if len(self.t_bias) else np.empty(0, dtype=np.uint8),
             }
+            if self.has_tok_store:
+                hc["t_p3_vq"] = np.array(self.t_p3_vq, dtype=np.uint8, copy=True)
+                hc["t_tok_pq4"] = np.array(self.t_tok_pq4, dtype=np.uint32, copy=True)
+                hc["t_tok_bias"] = np.array(self.t_tok_bias, dtype=np.uint8, copy=True)
+            self._host_contig = hc
         return self._host_contig
 
     def _target_views(self) -> dict:
-        """Read-only mapped target views (public get_host_arrays() remains writable)."""
+        """Read-only mapped target views (zero-copy over contiguous mmap files)."""
         if self._host_contig is not None:
             return self._host_contig
-        return {
+        out = {
             "t_offsets": np.ascontiguousarray(self.t_offsets, dtype=np.int64),
             "t_aa": np.ascontiguousarray(self.t_aa, dtype=np.uint8),
             "t_3di": np.ascontiguousarray(self.t_3di, dtype=np.uint8),
             "t_rvq": np.ascontiguousarray(self.t_rvq, dtype=np.uint16),
             "t_bias": np.ascontiguousarray(self.t_bias, dtype=np.uint8),
         }
+        if self.has_tok_store:
+            out["t_p3_vq"] = np.ascontiguousarray(self.t_p3_vq, dtype=np.uint8)
+            out["t_tok_pq4"] = np.ascontiguousarray(self.t_tok_pq4, dtype=np.uint32)
+            out["t_tok_bias"] = np.ascontiguousarray(self.t_tok_bias, dtype=np.uint8)
+        return out
+
+    def get_target_tau(self) -> np.ndarray:
+        if self.t_tau is None:
+            ha = self._target_views()
+            self.t_tau = compute_tau_batch_cpu(ha["t_offsets"], ha["t_aa"], True)
+        return self.t_tau
+
+    def get_target_fold_gate(self, c_cal: float) -> np.ndarray:
+        cc = round(float(c_cal), 4)
+        if self._t_fold_gate_cache is not None and self._t_fold_gate_cache[0] == cc:
+            return self._t_fold_gate_cache[1]
+        tm = load_default_token_manifold()
+        c0 = tm.mu_conf_rev if tm is not None else 0.454634
+        denom = max(0.05, float(c_cal) - c0)
+        ha = self._target_views()
+        toff = ha["t_offsets"]
+        t3 = ha["t_3di"]
+        c_lut = (_TCONF_SQRT_LUT.astype(np.float64) ** 2).astype(np.float32)
+        nt = len(toff) - 1
+        gate = np.ones(nt, dtype=np.float64)
+        if nt > 0 and len(t3) > 0:
+            # Chunk over 65,536 targets at a time (< 10 MB scratch instead of 2.45 GB monolithic cumsum!)
+            chunk_t = 65536
+            last_res = len(t3) - 1
+            for s0 in range(0, nt, chunk_t):
+                s1 = min(nt, s0 + chunk_t)
+                o0 = int(toff[s0])
+                o1 = int(toff[s1])
+                if o1 <= o0:
+                    continue
+                t3_sl = t3[o0:o1]
+                c_sl = c_lut[(t3_sl >> 5) & 7]
+                csum = np.empty(len(c_sl) + 1, dtype=np.float64)
+                csum[0] = 0.0
+                np.cumsum(c_sl, dtype=np.float64, out=csum[1:])
+                rel0 = toff[s0:s1] - o0
+                rel1 = toff[s0 + 1:s1 + 1] - o0
+                tl = np.maximum(1, rel1 - rel0).astype(np.float64)
+                cmean = (csum[rel1] - csum[rel0]) / tl
+                first_idx = np.minimum(toff[s0:s1], last_res)
+                has_pack = ((t3[first_idx] >> 5) & 7) > 0
+                gate[s0:s1] = np.where(has_pack, np.clip((cmean - c0) / denom, 0.0, 1.0), 1.0)
+        self._t_fold_gate_cache = (cc, gate)
+        return gate
 
     def get_transient_csr(self, stride: int = 1, seed_params=None, ban_masks=None) -> dict:
         if self._csr_cpu is not None:
@@ -664,7 +741,7 @@ class ParallaxBlock:
         for attempt in range(2):
             try:
                 return {
-                    key: _stream.upload(a.view(np.int16) if key == "t_rvq" else a, dev, budget)
+                    key: _stream.upload(a.view(np.int16) if key == "t_rvq" else (a.view(np.int32) if key == "t_tok_pq4" else a), dev, budget)
                     for key, a in columns.items()
                 }
             except torch.cuda.OutOfMemoryError:
@@ -794,13 +871,15 @@ class ParallaxBlock:
         return (out, out_s) if return_scores else out
 
 
-    def dense_topk_windows(self, win_pooled: np.ndarray, top_k: int, device: str = "cuda", return_scores: bool = False):
+    def dense_topk_windows(self, win_pooled: np.ndarray, top_k: int, device: str = "cuda", return_scores: bool = False, fold_manifold=None):
         """Per-window dense top-K (max across 3 reading frames before top-K -> exact <=128 pairs/window!)."""
         W, _, D = win_pooled.shape
         K = min(int(top_k), self.n_targets)
         if W == 0 or K <= 0:
             e_i = np.empty((W, 0), dtype=np.int32)
             return (e_i, np.empty((W, 0), dtype=np.float32)) if return_scores else e_i
+        if self.has_tok_store and fold_manifold is not None and fold_manifold.supports_block(self):
+            return fold_manifold.dense_topk_windows_whitened(win_pooled, self, K, device=device, return_scores=return_scores)
         wn = np.linalg.norm(win_pooled, axis=2)  # (W, 3)
         w_valid = wn > 1e-6
         q_c = win_pooled - self.t_emb_mean[None, None, :]
@@ -944,7 +1023,7 @@ class ParallaxBlock:
         self._clear_buffers()
         if getattr(self, "_execution", None):
             self._execution.clear()
-        for key in ("t_aa", "t_3di", "t_rvq", "t_bias", "t_pq"):
+        for key in ("t_aa", "t_3di", "t_rvq", "t_bias", "t_pq", "t_p3_vq", "t_tok_pq4", "t_tok_bias", "t_tau"):
             field = getattr(self, key, None)
             if field is not None:
                 _drop(field)
@@ -1051,6 +1130,9 @@ class ParallaxIndex:
     @property
     def t_bias(self): return self.blocks[0].t_bias
     @property
+    def has_tok_store(self) -> bool:
+        return bool(self.blocks) and all(getattr(b, 'has_tok_store', False) for b in self.blocks)
+    @property
     def names(self):
         if len(self.blocks) == 1:
             return self.blocks[0].names
@@ -1074,9 +1156,9 @@ def _center_rows(x, mean):
         tile /= np.maximum(1e-8, np.linalg.norm(tile, axis=1, keepdims=True))
 
 
-def _residue_columns(directory, size, first, values):
+def _residue_columns(directory, size, first, values, names=("t_aa", "t_3di", "t_rvq", "t_bias")):
     """Append contiguous output ranges to their final files, not to scratch."""
-    for name, data in zip(("t_aa", "t_3di", "t_rvq", "t_bias"), values):
+    for name, data in zip(names, values):
         with (directory / (name + ".npy")).open("wb" if first else "ab") as file:
             if first:
                 header = np.lib.format.header_data_from_array_1_0(data)
@@ -1087,9 +1169,9 @@ def _residue_columns(directory, size, first, values):
 
 def _encode_target_block(
     recs: list[tuple[str, str]], models: ParallaxModels, encode_chunk: int = 8192, _already_sorted: bool = False,
-    _reuse=None, _consume=None,
+    _reuse=None, _consume=None, _tok_out: dict | None = None,
 ) -> tuple[list[str], np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray | None]:
-    """Encode a block of protein records into compact hot DP store (5 B/res) + raw float32 embeddings when not streamed."""
+    """Encode a block of protein records into compact hot DP store + optional token columns & embeddings."""
     names = [nm for nm, _ in recs]
     n_t = len(recs)
     t_offsets = np.zeros(n_t + 1, dtype=np.int64)
@@ -1105,8 +1187,15 @@ def _encode_target_block(
     t_3di = np.empty(tot, dtype=np.uint8)
     t_rvq = np.empty(tot, dtype=np.uint16)
     acquire = getattr(models, 'acquire_runner', lambda: models.runner)
-    t_emb_raw = (np.zeros((n_t, acquire().hidden_size), dtype=np.float32)
+    _runner_init = acquire()
+    t_emb_raw = (np.zeros((n_t, _runner_init.hidden_size), dtype=np.float32)
                  if _consume is None else None)
+    _tm_raw = getattr(models, 'tok_manifold', None)
+    _tm_enc = _tm_raw if (_tok_out is not None and _tm_raw is not None and _tm_raw.supports_runner(_runner_init)) else None
+    t_p3_vq = np.zeros(tot, dtype=np.uint8) if _tm_enc is not None else None
+    t_tok_pq4 = np.zeros(tot, dtype=np.uint32) if _tm_enc is not None else None
+    t_tok_bias = np.zeros(tot, dtype=np.uint8) if _tm_enc is not None else None
+    t_tau_reuse = np.zeros(n_t, dtype=np.float32) if _tm_enc is not None else None
 
     dev = torch.device(models.device if (str(models.device).startswith("cuda") and torch.cuda.is_available()) else "cpu")
     aa_bg_log_t = torch.from_numpy(np.log(models.aa_bg)).to(dev)
@@ -1117,7 +1206,7 @@ def _encode_target_block(
     if _reuse is not None:
         if not _already_sorted:
             raise ValueError("Partial transfer requires canonical record order")
-        _reuse.transfer(aa_list, t_offsets, t_3di, t_rvq)
+        _reuse.transfer(aa_list, t_offsets, t_3di, t_rvq, tok_arrays=(t_p3_vq, t_tok_pq4, t_tok_bias, t_tau_reuse) if _tm_enc is not None else None)
     if _already_sorted:
         canon_ord = np.arange(n_t, dtype=np.int64)
     else:
@@ -1134,7 +1223,12 @@ def _encode_target_block(
                 if not len(idxs):
                     continue
             sub_aa = [aa_list[int(i)] for i in idxs]
-            s3_t1, _, conf_l, pssm_l, pooled = acquire().encode_aa_list(sub_aa, need_pssm=True, need_pooled=True)
+            _tb_tok: dict = {}
+            _tb_kw = (
+                {'tok_manifold': _tm_enc, 'tok_out': _tb_tok, 'need_tok_query_z': False}
+                if _tm_enc is not None else {}
+            )
+            s3_t1, _, conf_l, pssm_l, pooled = acquire().encode_aa_list(sub_aa, need_pssm=True, need_pooled=True, **_tb_kw)
             c_aa = []; c_ps = []; spans = []
             for ii, orig_i in enumerate(idxs):
                 oi = int(orig_i)
@@ -1144,6 +1238,9 @@ def _encode_target_block(
                 ps_i = int(t_offsets[oi]); pe_i = int(t_offsets[oi + 1])
                 t3_code = (1 + np.clip(np.rint(conf_l[ii] * 6.0).astype(np.int32), 0, 6)).astype(np.uint8)
                 t_3di[ps_i:pe_i] = (s3_t1[ii] & np.uint8(0x1F)) | (t3_code << np.uint8(5))
+                if _tm_enc is not None and 'p3_vq' in _tb_tok:
+                    t_p3_vq[ps_i:pe_i] = _tb_tok['p3_vq'][ii]
+                    t_tok_pq4[ps_i:pe_i] = _tb_tok['tok_pq4'][ii]
                 c_aa.append(aa_arr); c_ps.append(pssm_l[ii]); spans.append((ps_i, pe_i))
             if c_aa:
                 # Quantize only new residues, scattering them back to the
@@ -1163,6 +1260,7 @@ def _encode_target_block(
                     rvq_sub[region] = packed.cpu().numpy()
                     del delta_m_g, packed
                 del aa_host, ps_host
+
                 cur = 0
                 for ps_i, pe_i in spans:
                     L = pe_i - ps_i
@@ -1178,6 +1276,11 @@ def _encode_target_block(
             gc.collect()
 
     t_bias = compute_target_3di_bias_u8(t_offsets, t_aa, t_3di, MAT3DI_NATS)
+    if _tm_enc is not None and _tok_out is not None:
+        _tok_out['t_p3_vq'] = t_p3_vq
+        _tok_out['t_tok_pq4'] = t_tok_pq4
+        _tok_out['t_tok_bias'] = _tm_enc.compute_target_tok_bias_u8(t_offsets, t_aa, t_tok_pq4)
+        _tok_out['t_tau'] = compute_tau_batch_cpu(t_offsets, t_aa, True)
     return names, t_offsets, t_aa, t_3di, t_rvq, t_bias, t_emb_raw
 
 
@@ -1266,6 +1369,14 @@ def index(
     key, lend = _index_reuse.recipe(
         models, encode_chunk, _sha256_file, (fixed_center is not None, fixed_book is not None), owns_model,
     )
+    _tm_idx = getattr(models, "tok_manifold", None)
+    _runner_idx = getattr(models, "runner", None)
+    if _runner_idx is None and hasattr(models, "acquire_runner"):
+        try:
+            _runner_idx = models.acquire_runner()
+        except Exception:
+            _runner_idx = None
+    _need_tok_idx = bool(_tm_idx is not None and _tm_idx.supports_runner(_runner_idx))
 
     def _flush_block(bid: int, recs_ord: list[tuple[str, str]]):
         nonlocal t_emb_mean, pq_centroids, total_targets, total_aa, encode_peak, can_resume
@@ -1330,16 +1441,31 @@ def index(
         names = []
         counts = np.zeros(20, dtype=np.int64)
         total = sum(len(seq) for _, seq in recs_ord)
+        t_tau_arr = None
+        has_tok_written = False
         for start in range(0, max(1, n), max(1, step)):
             region = slice(start, start + step)
+            _chunk_tok: dict = {}
             group, offsets, aa, labels, codes, bias, t_emb_raw = _encode_target_block(
                 recs_ord[region], models, encode_chunk, _already_sorted=True, _reuse=previous,
-                _consume=consume if stream else None,
+                _consume=consume if stream else None, _tok_out=_chunk_tok,
             )
             names.extend(group)
             t_offsets[start + 1:start + len(offsets)] = t_offsets[start] + offsets[1:]
             counts += background(labels)
-            _residue_columns(bdir, total, start == 0, (aa, labels, codes, bias))
+            if "t_p3_vq" in _chunk_tok:
+                has_tok_written = True
+                if t_tau_arr is None:
+                    t_tau_arr = np.empty(n, dtype=np.float32)
+                t_tau_arr[start : start + len(group)] = _chunk_tok["t_tau"]
+                _residue_columns(
+                    bdir, total, start == 0,
+                    (aa, labels, codes, bias, _chunk_tok["t_p3_vq"], _chunk_tok["t_tok_pq4"], _chunk_tok["t_tok_bias"]),
+                    names=("t_aa", "t_3di", "t_rvq", "t_bias", "t_p3_vq", "t_tok_pq4", "t_tok_bias"),
+                )
+            else:
+                _residue_columns(bdir, total, start == 0, (aa, labels, codes, bias))
+            _chunk_tok.clear()
             del aa, labels, codes, bias
         if t_offsets[-1] != total or len(names) != n:
             raise ValueError("Encoded record boundaries do not match the canonical input")
@@ -1364,6 +1490,8 @@ def index(
             del previous
         np.save(bdir / "t_offsets.npy", t_offsets)
         np.save(bdir / "t_pq.npy", t_pq)
+        if has_tok_written and t_tau_arr is not None:
+            np.save(bdir / "t_tau.npy", t_tau_arr)
         (bdir / "names.txt").write_text("\n".join(names) + ("\n" if names else ""))
         b_aa = int(t_offsets[-1])
         bg3_counts = counts.tolist()
@@ -1380,7 +1508,7 @@ def index(
         del t_offsets, t_emb_raw, t_pq, names
         gc.collect()
 
-    with _index_reuse.History(blocks_root, key if can_resume else None, _sha256_file) as history:
+    with _index_reuse.History(blocks_root, key if can_resume else None, _sha256_file, require_tok=_need_tok_idx) as history:
         for bid, recs_ord in _canonical_index.iter_canonical_target_blocks(
             target_fasta, block_aa_limit, iter_sequences,
         ):
@@ -1457,7 +1585,7 @@ def _active_shadow_frames_6(frames_6: list[np.ndarray], p_stop: float) -> list[b
 
 def _encode_queries(
     recs: list[tuple[str, str]], models: ParallaxModels, genetic_code: int = 1,
-    need_3di_prof: bool = True, need_pooled: bool = False,
+    need_3di_prof: bool = True, need_pooled: bool = False, want_tok: bool = True,
 ) -> dict:
     """Single-pass query encoding for arbitrary DNA/RNA lengths & NCBI genetic code."""
     Nq = len(recs)
@@ -1539,15 +1667,21 @@ def _encode_queries(
                 fr_spans.append(spans)
 
     q_3di_prof_flat = np.zeros((tot, 20), dtype=np.int8) if need_3di_prof else None
+    _runner_q = (models.acquire_runner() if hasattr(models, 'acquire_runner') else models.runner) if (fr_aa and want_neural) else None
+    _tm_q_raw = getattr(models, "tok_manifold", None) if (need_3di_prof and want_tok) else None
+    _tm_q = _tm_q_raw if (_tm_q_raw is not None and _runner_q is not None and _tm_q_raw.supports_runner(_runner_q)) else None
+    q_z_i8_flat = np.zeros((tot, 64), dtype=np.int8) if _tm_q is not None else None
     win_frame_conf = np.zeros((W, 3), dtype=np.float32) if need_pooled else np.empty((0, 3), dtype=np.float32)
     if fr_aa and want_neural:
         spans_arg = fr_spans if need_pooled else None
         nsub_arg = (W * 3) if need_pooled else 0
+        _q_tok_d: dict = {}
         if need_3di_prof:
-            s3_t1, _, cf_l, _, sub_res, prof_l = (models.acquire_runner() if hasattr(models, 'acquire_runner') else models.runner).encode_aa_list(
+            _q_tok_kw = {"tok_manifold": _tm_q, "tok_out": _q_tok_d, "need_tok_query_z": True} if _tm_q is not None else {}
+            s3_t1, _, cf_l, _, sub_res, prof_l = _runner_q.encode_aa_list(
                 fr_aa, need_pssm=False, need_pooled=False,
                 sub_spans=spans_arg, n_sub_out=nsub_arg,
-                need_3di_prof=True, need_top2_conf=True,
+                need_3di_prof=True, need_top2_conf=True, **_q_tok_kw,
             )
         else:
             s3_t1, _, cf_l, _, sub_res = (models.acquire_runner() if hasattr(models, 'acquire_runner') else models.runner).encode_aa_list(
@@ -1564,6 +1698,8 @@ def _encode_queries(
                 q_conf_flat[sl] = cf_l[k]
             if prof_l is not None and q_3di_prof_flat is not None:
                 q_3di_prof_flat[sl] = prof_l[k]
+            if q_z_i8_flat is not None and 'z_i8' in _q_tok_d:
+                q_z_i8_flat[sl] = _q_tok_d['z_i8'][k]
         if need_pooled and not need_3di_prof:
             for spans_k in fr_spans:
                 for sub_i, _, _ in spans_k:
@@ -1585,7 +1721,7 @@ def _encode_queries(
     return {
         "q_names": q_names, "q_nt_lens": q_nt_lens, "s_lens": s_lens,
         "s_offsets": s_offsets, "q_aa": q_aa_flat, "q_3di": q_3di_flat, "q_conf": q_conf_flat,
-        "q_3di_prof": q_3di_prof_flat, "q_encoded_mask": q_encoded_mask,
+        "q_3di_prof": q_3di_prof_flat, "q_encoded_mask": q_encoded_mask, "_q_z_i8": q_z_i8_flat,
         "win_q_idx": np.array(wq_i, dtype=np.int32),
         "win_q_off": np.array(wq_o, dtype=np.int32),
         "win_q_len": np.array(wq_l, dtype=np.int32),
@@ -1666,6 +1802,8 @@ def _chain_and_emit_chunk(
                         models.rvq_cb, BLOSUM62_NATS, MAT3DI_NATS,
                         tb_go, tb_ge, tb_fs, CALIBRATED_STOP_PEN, q_stride=3,
                         q_3di_prof_flat=q_prof,
+                        q_tok_p3=(qdata.get("_q_tok_p3") if (is_j and getattr(idx, "has_tok_store", False)) else None),
+                        t_tok_p3=(ha if (is_j and getattr(idx, "has_tok_store", False)) else None),
                     )
             tb_m = _compact.shared_span_trace(span_cache, is_j, (cpq, cpt, cpo, cpl), walk)
             positive = tb_m[:, 4] > 0
@@ -1902,7 +2040,7 @@ def _search_chunk_against_block(
                     # Cap dense retrieval at SPARSE_TOP_K (128) and keep stock PQ cosine retrieval for blastx
                     # (full-protein whitened W_qtr amplifies pooling noise on 150-300 bp fragments; whitened B stays for 3rd-channel corroboration).
                     k_dense = min(blk.n_targets, SPARSE_TOP_K)
-                    top_idx = blk.dense_topk_windows(qdata["win_pooled"][vw], k_dense, device=dev)
+                    top_idx = blk.dense_topk_windows(qdata["win_pooled"][vw], k_dense, device=dev, fold_manifold=fm)
                     k_eff = top_idx.shape[1]
                     if k_eff > 0:
                         d_wids = np.repeat(vw, k_eff)
@@ -1953,11 +2091,13 @@ def _search_chunk_against_block(
     # DP scoring (+ exact fp32 rescore for saturated pairs)
     t2 = time.perf_counter()
     q_prof = qdata.get("q_3di_prof")
+    _use_tok_blk = bool(use_joint_channel and getattr(idx, "has_tok_store", False) and qdata.get("_q_tok_p3") is not None and "t_p3_vq" in ha)
+    _q_tok_b = qdata.get("_q_tok_p3") if _use_tok_blk else None
+    _t_tok_b = ha if _use_tok_blk else None
     cpu_arrs = {
         "q_offsets": qdata["s_offsets"], "q_aa": qdata["q_aa"], "q_3di": qdata["q_3di"],
         "q_alpha": q_alpha_joint, "q_bias": q_bias, "q_3di_prof": q_prof,
-        "t_offsets": ha["t_offsets"], "t_aa": ha["t_aa"], "t_3di": ha["t_3di"],
-        "t_rvq": ha["t_rvq"], "t_bias": ha["t_bias"],
+        **ha,
     }
     def _score_pairs(pq, pt, po, pl, rev_t: bool, force_fp32: bool = False):
         if use_gpu_blk:
@@ -1974,7 +2114,7 @@ def _search_chunk_against_block(
             CALIBRATED_GO, CALIBRATED_GE, CALIBRATED_FS, CALIBRATED_STOP_PEN,
             rev_t, use_joint_channel, q_stride=3, q_3di_prof_flat=q_prof,
             go_j=CALIBRATED_GO_J, ge_j=CALIBRATED_GE_J, fs_j=CALIBRATED_FS_J,
-            force_fp32=force_fp32,
+            force_fp32=force_fp32, q_tok_p3=_q_tok_b, t_tok_p3=_t_tok_b,
         )
 
     sc_evo, sc_jnt = _score_pairs(pair_q, pair_t, pair_off, pair_len, False)
@@ -1986,14 +2126,22 @@ def _search_chunk_against_block(
             qdata["win_q_idx"], qdata["win_q_off"], qdata["win_q_len"], qdata["s_offsets"], qdata["q_aa"], False,
         )
     # Self-stopping adaptive extension for windows that filled k_init AND whose k_init-th candidate passed evalue!
-    cal_e, cal_j = models.cal_evo, models.cal_joint
+    cal_e, _cal_j_base = models.cal_evo, models.cal_joint
+    _tm_cal = getattr(models, "tok_manifold", None) if _use_tok_blk else None
+    cal_j = (
+        EValueCalibrator(_cal_j_base.lam0 * _tm_cal.gapped_lam_scale, _cal_j_base.K0, _cal_j_base.fs_pen, _cal_j_base.h_entropy, _cal_j_base.lam_rev, _cal_j_base.K_rev)
+        if _tm_cal is not None else _cal_j_base
+    )
     w3_cur = float(getattr(models, "w_3di_max", CALIBRATED_W_3DI_MAX))
     if fm is not None:
         lam_c_x, K_c_x, bonf = fm.corrob_cal(False)
+        if _tm_cal is not None:
+            lam_c_x = float(lam_c_x) * _tm_cal.gapped_corrob_scale
     else:
         lam_c_x, K_c_x = 0.0, 0.0
         m_eff_cur = float(getattr(models, "m_eff_blastx", 2.0)) if use_joint_channel else 1.0
         bonf = max(1.0, min(2.0, m_eff_cur))
+    _t_tau_blk = blk.get_target_tau() if getattr(idx, "has_tok_store", False) else None
     if preselected is None and k_cap > k_init and W > 0:
         ext_thr = min(evalue, 1e-3)
         def _bx_sat_mask(w_rows, b_tids):
@@ -2001,7 +2149,8 @@ def _search_chunk_against_block(
             lo = qdata["win_q_off"][w_rows].astype(np.int32)
             ll = qdata["win_q_len"][w_rows].astype(np.int32)
             l_se, l_sj = _score_pairs(lq, b_tids, lo, ll, False, force_fp32=True)
-            l_inv_sq = 1.0 / np.sqrt(np.maximum(1.0, win_tau[w_rows]))
+            l_tau_p = np.maximum(win_tau[w_rows], _t_tau_blk[b_tids]) if _t_tau_blk is not None else win_tau[w_rows]
+            l_inv_sq = 1.0 / np.sqrt(np.maximum(1.0, l_tau_p))
             l_ae = _calc_bx_areas_for_pairs(lq, b_tids, qdata, ha, blk, idx, cal_e.K0, cal_e.h_entropy)
             l_ev = clamped_exp_evalue(bonf * cal_e.K0 * l_ae, (cal_e.lam0 * l_inv_sq) * l_se)
             if use_joint_channel:
@@ -2063,7 +2212,7 @@ def _search_chunk_against_block(
 
     # Per-window Bartlett tau_LR + exact branch-and-bound nominal filter
     t3 = time.perf_counter()
-    tau_per_pair = win_tau[pair_wid]
+    tau_per_pair = np.maximum(win_tau[pair_wid], _t_tau_blk[pair_t]) if _t_tau_blk is not None else win_tau[pair_wid]
     inv_sq_tau = 1.0 / np.sqrt(np.maximum(1.0, tau_per_pair))
     p_areas_e = _calc_bx_areas_for_pairs(pair_q, pair_t, qdata, ha, blk, idx, cal_e.K0, cal_e.h_entropy)
     _LAM_E_UB = 2.41
@@ -2324,6 +2473,7 @@ def _search_chunk_against_block(
                         models.rvq_cb, BLOSUM62_NATS, MAT3DI_NATS,
                         tb_go, tb_ge, tb_fs, CALIBRATED_STOP_PEN, q_stride=3,
                         q_3di_prof_flat=q_prof,
+                        q_tok_p3=(_q_tok_b if is_j else None), t_tok_p3=(_t_tok_b if is_j else None),
                     )
 
         if _swp_rk:
@@ -2412,6 +2562,7 @@ def search(
         qdata = _encode_queries(
             recs, models, genetic_code=genetic_code,
             need_3di_prof=bool(use_joint_channel), need_pooled=want_pooled,
+            want_tok=bool(getattr(idx, "has_tok_store", False)),
         )
         n_windows_total += len(qdata["win_q_idx"])
         # Constant CALIBRATED_W_3DI_MAX across all residues (Bayesian soft-3Di profile already
@@ -2440,6 +2591,14 @@ def search(
                 _qmap = _nuc_area_override[3]
                 _qarr = np.array([int(_qmap[nm]) for nm, _ in recs], dtype=np.int32)
                 qdata["_nuc_area_override"] = ("tblastx", float(_nuc_area_override[1]), int(_nuc_area_override[2]), _qarr, _nuc_area_override[4], bool(_nuc_area_override[5]), int(_nuc_area_override[6]), *_nuc_area_override[7:])
+        _tm_s = getattr(models, "tok_manifold", None) if (use_joint_channel and getattr(idx, "has_tok_store", False)) else None
+        if _tm_s is not None and qdata.get("_q_z_i8") is not None:
+            qdata["_q_tok_p3"] = _tm_s.build_query_buffers(
+                qdata["s_offsets"], qdata["q_aa"], qdata["q_conf"], qdata.pop("_q_z_i8"),
+                _cc, q_stride=3, q_enc_mask=qdata.get("q_encoded_mask"),
+            )
+        else:
+            qdata.pop("_q_z_i8", None)
         t_accum["t_encode_s"] += time.perf_counter() - te0
         return qdata, q_alpha_joint, q_alpha_pref, q_alpha_zero, q_bias
 
@@ -2458,6 +2617,9 @@ def search(
         }
         if qdata.get("q_3di_prof") is not None:
             qg["q_3di_prof"] = torch.from_numpy(qdata["q_3di_prof"]).to(dev)
+        _tm_up = getattr(models, "tok_manifold", None)
+        if _tm_up is not None and getattr(idx, "has_tok_store", False) and qdata.get("_q_tok_p3") is not None:
+            _tm_up.attach_to_q_gpu(qg, qdata["_q_tok_p3"], dev)
         return qg
 
     from ._iterative import (
@@ -2629,10 +2791,10 @@ def search(
                 sparse.add(blk.block_id, ct_b, cs_b)
                 del ct_b, cs_b
             if len(vw) > 0 and blk.n_targets > 0 and not swapped:
-                di_b, ds_b = blk.dense_topk_windows(qd_p["win_pooled"][vw], min(blk.n_targets, k_dn_g), device=dev, return_scores=True)
+                di_b, ds_b = blk.dense_topk_windows(qd_p["win_pooled"][vw], min(blk.n_targets, k_dn_g), device=dev, return_scores=True, fold_manifold=getattr(models, "fold_manifold", None))
                 dense.add(blk.block_id, di_b, ds_b)
                 del di_b, ds_b
-            blk.release_transient()
+            blk._clear_buffers()
             del t_gpu_b, csr_g_b
         g_sp_b, g_sp_t = sparse.result()
         g_dn_b, g_dn_t = dense.result()
@@ -2670,15 +2832,19 @@ def search(
                             CALIBRATED_GO, CALIBRATED_GE, CALIBRATED_FS, CALIBRATED_STOP_PEN, False, use_joint_channel,
                             q_3di_prof_flat=qd_p["q_3di_prof"],
                             go_j=CALIBRATED_GO_J, ge_j=CALIBRATED_GE_J, fs_j=CALIBRATED_FS_J, force_fp32=True,
+                            q_tok_p3=(qd_p.get("_q_tok_p3") if getattr(idx, "has_tok_store", False) else None),
+                            t_tok_p3=(_ha_s if getattr(idx, "has_tok_store", False) else None),
                         )
-                    _inv_s = 1.0 / np.sqrt(np.maximum(1.0, _win_tau_g[_w_s]))
+                    _tau_s = np.maximum(_win_tau_g[_w_s], _blk_s.get_target_tau()[_t_s]) if getattr(idx, "has_tok_store", False) else _win_tau_g[_w_s]
+                    _inv_s = 1.0 / np.sqrt(np.maximum(1.0, _tau_s))
                     _ae_s = _calc_bx_areas_for_pairs(_q_s, _t_s, qd_p, _ha_s, _blk_s, idx, cal_e.K0, cal_e.h_entropy)
                     _ev_s = clamped_exp_evalue(_bonf_g * cal_e.K0 * _ae_s, (cal_e.lam0 * _inv_s) * _se_s)
                     if use_joint_channel:
                         _aj_s = _calc_bx_areas_for_pairs(_q_s, _t_s, qd_p, _ha_s, _blk_s, idx, cal_j.K0, cal_j.h_entropy)
-                        _ev_s = np.minimum(_ev_s, clamped_exp_evalue(_bonf_g * cal_j.K0 * _aj_s, (cal_j.lam0 * _inv_s) * _sj_s))
+                        _lj_s = cal_j.lam0 * (models.tok_manifold.gapped_lam_scale if (getattr(idx, 'has_tok_store', False) and getattr(models, 'tok_manifold', None) is not None) else 1.0)
+                        _ev_s = np.minimum(_ev_s, clamped_exp_evalue(_bonf_g * cal_j.K0 * _aj_s, (_lj_s * _inv_s) * _sj_s))
                     out_n[_sel] = _ev_s <= _ext_thr_g
-                    _blk_s.release_transient()
+                    _blk_s._clear_buffers()
                 return out_n
             g_sp_b, g_sp_t = _apply_multiblock_adaptive_extension(g_sp_b, g_sp_t, k_sp_init, _eval_sat_bx)
         t_accum["t_prefilter_s"] += time.perf_counter() - t_mp0
@@ -2796,6 +2962,16 @@ def search(
                     qp_cur[os0:os1] = qd_a["q_3di_prof"][as0:as1]
                     qb_cur[os0:os1] = qb_a[as0:as1]
                     qa_j_cur[os0:os1] = qa_j_a[as0:as1]
+            if _it < n_iters and qdata_0.get("_q_tok_p3") is not None and qd_a.get("_q_tok_p3") is not None:
+                qt0 = qdata_0["_q_tok_p3"]
+                qta = qd_a["_q_tok_p3"]
+                for ai_u, qi_u in enumerate(ref_q):
+                    for sb in (0, 1):
+                        os0, os1 = int(qdata_0["s_offsets"][(qi_u << 1) | sb]), int(qdata_0["s_offsets"][((qi_u << 1) | sb) + 1])
+                        as0, as1 = int(qd_a["s_offsets"][(ai_u << 1) | sb]), int(qd_a["s_offsets"][((ai_u << 1) | sb) + 1])
+                        qt0["q_z_i8"][os0:os1] = qta["q_z_i8"][as0:as1]
+                        qt0["q_phi_u8"][os0:os1] = qta["q_phi_u8"][as0:as1]
+                        qt0["q_tok_bias_u8"][os0:os1] = qta["q_tok_bias_u8"][as0:as1]
             if _it < n_iters and use_gpu and q_gpu_cur is not None:
                 q_gpu_cur = {
                     **q_gpu_cur,
@@ -2804,6 +2980,8 @@ def search(
                     "q_alpha": torch.from_numpy(qa_j_cur).to(dev),
                     "q_bias": torch.from_numpy(qb_cur).to(dev),
                 }
+                if getattr(models, "tok_manifold", None) is not None and getattr(idx, "has_tok_store", False) and qdata_0.get("_q_tok_p3") is not None:
+                    models.tok_manifold.attach_to_q_gpu(q_gpu_cur, qdata_0["_q_tok_p3"], dev)
 
             if 'reflections' in qdata_0:
                 reflected = qdata_0['reflections']
@@ -2945,6 +3123,10 @@ def search(
                                 save_d["win_frame_conf"] = qdata["win_frame_conf"]
                             if qdata.get("q_3di_prof") is not None:
                                 save_d["q_3di_prof"] = qdata["q_3di_prof"]
+                            if qdata.get("_q_tok_p3") is not None:
+                                save_d["q_z_i8"] = qdata["_q_tok_p3"]["q_z_i8"]
+                                save_d["q_phi_u8"] = qdata["_q_tok_p3"]["q_phi_u8"]
+                                save_d["q_tok_bias_u8"] = qdata["_q_tok_p3"]["q_tok_bias_u8"]
                             np.savez(td / f"q_{ci:06d}.npz", **save_d)
                             (td / f"n_{ci:06d}.json").write_text(json.dumps(qdata["q_names"]))
                             chunk_nqs.append(len(recs))
@@ -2971,6 +3153,21 @@ def search(
                                 qaj = zf["q_alpha_joint"]
                                 qap = zf["q_alpha_pref"] if "q_alpha_pref" in zf.files else qaj
                                 qbi = zf["q_bias"]
+                                _tm_ld = getattr(models, "tok_manifold", None)
+                                if _tm_ld is not None and "q_z_i8" in zf.files:
+                                    _cc_ld = max(0.1, float(getattr(models, "c_cal", 0.6826)))
+                                    qd["_q_tok_p3"] = {
+                                        "q_z_i8": zf["q_z_i8"],
+                                        "q_phi_u8": zf["q_phi_u8"],
+                                        "q_tok_bias_u8": zf["q_tok_bias_u8"],
+                                        "cb_i8": _tm_ld.cb_i8,
+                                        "c256_f32": _tm_ld.c256_f32,
+                                        "exp_prof_lut": _tm_ld.exp_prof_lut,
+                                        "phi_t_lut8": _tm_ld.phi_t_lut8(_cc_ld),
+                                        "w_tok": float(_tm_ld.w_tok_star),
+                                        "kappa_over_denom": float(_tm_ld.kappa_over_q_cb),
+                                        "psi_tok": float(_tm_ld.psi_star),
+                                    }
                             if _nuc_area_override is not None:
                                 if _nuc_area_override[0] == "swapped_tblastn":
                                     qd["_nuc_area_override"] = _nuc_area_override
@@ -3043,7 +3240,7 @@ def search(
                                             _sw_w, _sw_t = blk.dense_topk_windows_per_target(qdata["win_pooled"][vw], SPARSE_TOP_K, device=dev)
                                             pf_d["sw_w"] = vw[_sw_w].astype(np.int32); pf_d["sw_t"] = _sw_t.astype(np.int32)
                                         else:
-                                            di_b, ds_b = blk.dense_topk_windows(qdata["win_pooled"][vw], min(blk.n_targets, k_dn_g), device=dev, return_scores=True)
+                                            di_b, ds_b = blk.dense_topk_windows(qdata["win_pooled"][vw], min(blk.n_targets, k_dn_g), device=dev, return_scores=True, fold_manifold=getattr(models, "fold_manifold", None))
                                             pf_d["di"] = di_b; pf_d["ds"] = ds_b
                                     np.savez(td / f"pf_{prefix}_{bi:04d}_{ci:06d}.npz", **pf_d)
                                     del qdata, q_alpha_joint, q_alpha_pref, q_alpha_zero, q_bias, pf_d
@@ -3101,13 +3298,17 @@ def search(
                                                     CALIBRATED_GO, CALIBRATED_GE, CALIBRATED_FS, CALIBRATED_STOP_PEN, False, use_joint_channel,
                                                     q_3di_prof_flat=qd_mc["q_3di_prof"],
                                                     go_j=CALIBRATED_GO_J, ge_j=CALIBRATED_GE_J, fs_j=CALIBRATED_FS_J, force_fp32=True,
+                                                    q_tok_p3=(qd_mc.get("_q_tok_p3") if getattr(idx, "has_tok_store", False) else None),
+                                                    t_tok_p3=(_ha_s if getattr(idx, "has_tok_store", False) else None),
                                                 )
-                                            _inv_s = 1.0 / np.sqrt(np.maximum(1.0, _wt_mc[_w_s]))
+                                            _tau_mc_s = np.maximum(_wt_mc[_w_s], _blk_s.get_target_tau()[_t_s]) if getattr(idx, "has_tok_store", False) else _wt_mc[_w_s]
+                                            _inv_s = 1.0 / np.sqrt(np.maximum(1.0, _tau_mc_s))
                                             _ae_s = _calc_bx_areas_for_pairs(_q_s, _t_s, qd_mc, _ha_s, _blk_s, idx, cal_e.K0, cal_e.h_entropy)
                                             _ev_s = clamped_exp_evalue(_bnf_mc * cal_e.K0 * _ae_s, (cal_e.lam0 * _inv_s) * _se_s)
                                             if use_joint_channel:
                                                 _aj_s = _calc_bx_areas_for_pairs(_q_s, _t_s, qd_mc, _ha_s, _blk_s, idx, cal_j.K0, cal_j.h_entropy)
-                                                _ev_s = np.minimum(_ev_s, clamped_exp_evalue(_bnf_mc * cal_j.K0 * _aj_s, (cal_j.lam0 * _inv_s) * _sj_s))
+                                                _lj_mc = cal_j.lam0 * (models.tok_manifold.gapped_lam_scale if (getattr(idx, 'has_tok_store', False) and getattr(models, 'tok_manifold', None) is not None) else 1.0)
+                                                _ev_s = np.minimum(_ev_s, clamped_exp_evalue(_bnf_mc * cal_j.K0 * _aj_s, (_lj_mc * _inv_s) * _sj_s))
                                             out_n[_sel] = _ev_s <= _thr_mc
                                             _blk_s.release_transient()
                                         return out_n
@@ -3282,10 +3483,14 @@ def search(
                                     if qd0.get("q_3di_prof") is None:
                                         continue
                                     qcur_p = td / f"qcur_{ci:06d}.npz"
+                                    _qtok0 = qd0.get("_q_tok_p3")
                                     if qcur_p.exists():
                                         with np.load(qcur_p) as zc:
                                             q3_c = zc["q_3di"].copy(); qp_c = zc["q_3di_prof"].copy()
                                             qaj_c = zc["q_alpha_joint"].copy(); qb_c = zc["q_bias"].copy()
+                                            if _qtok0 is not None and "q_z_i8" in zc:
+                                                _qtok0 = {**_qtok0, "q_z_i8": zc["q_z_i8"].copy(), "q_phi_u8": zc["q_phi_u8"].copy(), "q_tok_bias_u8": zc["q_tok_bias_u8"].copy()}
+                                                qd0["_q_tok_p3"] = _qtok0
                                     else:
                                         q3_c = qd0["q_3di"].copy(); qp_c = qd0["q_3di_prof"].copy()
                                         qaj_c = qaj0.copy(); qb_c = qb0.copy()
@@ -3321,7 +3526,21 @@ def search(
                                                 qp_c[os0:os1] = qd_a["q_3di_prof"][as0:as1]
                                                 qb_c[os0:os1] = qb_a[as0:as1]
                                                 qaj_c[os0:os1] = qa_j_a[as0:as1]
-                                        np.savez(qcur_p, q_3di=q3_c, q_3di_prof=qp_c, q_alpha_joint=qaj_c, q_bias=qb_c)
+                                        _save_kw = dict(q_3di=q3_c, q_3di_prof=qp_c, q_alpha_joint=qaj_c, q_bias=qb_c)
+                                        _qtok_a = qd_a.get("_q_tok_p3")
+                                        if _qtok0 is not None and _qtok_a is not None:
+                                            qz_c = _qtok0["q_z_i8"].copy()
+                                            qph_c = _qtok0["q_phi_u8"].copy()
+                                            qtb_c = _qtok0["q_tok_bias_u8"].copy()
+                                            for ai_u, qi_u in enumerate(ref_q_ci):
+                                                for sb in (0, 1):
+                                                    os0, os1 = int(qd0["s_offsets"][(qi_u << 1) | sb]), int(qd0["s_offsets"][((qi_u << 1) | sb) + 1])
+                                                    as0, as1 = int(qd_a["s_offsets"][(ai_u << 1) | sb]), int(qd_a["s_offsets"][((ai_u << 1) | sb) + 1])
+                                                    qz_c[os0:os1] = _qtok_a["q_z_i8"][as0:as1]
+                                                    qph_c[os0:os1] = _qtok_a["q_phi_u8"][as0:as1]
+                                                    qtb_c[os0:os1] = _qtok_a["q_tok_bias_u8"][as0:as1]
+                                            _save_kw.update(q_z_i8=qz_c, q_phi_u8=qph_c, q_tok_bias_u8=qtb_c)
+                                        np.savez(qcur_p, **_save_kw)
                                     sd_a = {
                                         "q_nt_lens": qd_a["q_nt_lens"], "s_lens": qd_a["s_lens"],
                                         "s_offsets": qd_a["s_offsets"], "q_aa": qd_a["q_aa"],
@@ -3332,6 +3551,7 @@ def search(
                                         "win_q_off": qd_a["win_q_off"], "win_q_len": qd_a["win_q_len"],
                                         "win_pooled": qd_a["win_pooled"], "win_frame_conf": qd_a["win_frame_conf"],
                                         "q_3di_prof": qd_a["q_3di_prof"],
+                                        **({"q_z_i8": qd_a["_q_tok_p3"]["q_z_i8"], "q_phi_u8": qd_a["_q_tok_p3"]["q_phi_u8"], "q_tok_bias_u8": qd_a["_q_tok_p3"]["q_tok_bias_u8"]} if qd_a.get("_q_tok_p3") is not None else {}),
                                     }
                                     np.savez(td / f"{pfx}_{ci:06d}.npz", **sd_a)
                                     (td / f"n_{pfx}_{ci:06d}.json").write_text(json.dumps(qd_a["q_names"]))

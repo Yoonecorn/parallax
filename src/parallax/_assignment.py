@@ -50,3 +50,35 @@ def nearest(x, centers, norms):
                                               norms.contiguous(), out, n, m, k, d, sites, rows,
                                               num_warps=4, enable_fp_fusion=False)
     return out
+
+
+@triton.jit
+def _proj_f32(X, W, Out, N, D_IN: tl.constexpr, D_OUT: tl.constexpr,
+              ROWS: tl.constexpr, BK: tl.constexpr):
+    i = (tl.program_id(0) * ROWS + tl.arange(0, ROWS)).to(tl.int64)
+    j = tl.arange(0, D_OUT).to(tl.int64)
+    acc = tl.zeros((ROWS, D_OUT), dtype=tl.float32)
+    mask_i = i < N
+    for k0 in range(0, D_IN, BK):
+        ks = (k0 + tl.arange(0, BK)).to(tl.int64)
+        xb = tl.load(X + i[:, None] * D_IN + ks[None, :], mask_i[:, None], other=0.0).to(tl.float32)
+        wb = tl.load(W + ks[:, None] * D_OUT + j[None, :]).to(tl.float32)
+        acc += tl.dot(xb, wb, input_precision="ieee")
+    tl.store(Out + i[:, None] * D_OUT + j[None, :], acc, mask_i[:, None])
+
+
+def project_linear(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+    """Fixed-order binary32 row-local linear projection `(N, D_in) @ (D_in, D_out)`."""
+    n, d_in = x.shape
+    d_in_w, d_out = w.shape
+    if d_in != d_in_w or (d_in % 32) != 0 or (d_out & (d_out - 1)) != 0 or d_out < 16:
+        return x @ w
+    out = torch.empty((n, d_out), device=x.device, dtype=torch.float32)
+    if n:
+        rows = 16
+        with torch.cuda.device(x.device):
+            _proj_f32[(triton.cdiv(n, rows),)](
+                x.contiguous(), w.contiguous(), out, n, d_in, d_out, rows, 32,
+                num_warps=4, enable_fp_fusion=False,
+            )
+    return out

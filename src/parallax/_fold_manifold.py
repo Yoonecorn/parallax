@@ -764,6 +764,42 @@ class UniversalFoldManifold:
                 raise RuntimeError(f'CUDA fold evidence failed with error {rc}')
             return b.cpu().numpy()
 
+    def dense_topk_windows_whitened(
+        self,
+        win_pooled_3f: np.ndarray,
+        blk,
+        top_k: int,
+        device: str | torch.device = "cuda",
+        return_scores: bool = False,
+    ):
+        """Per-window Fisher-Rao whitened top-K with max-over-frames deduplication BEFORE top-K."""
+        W, _, D = win_pooled_3f.shape
+        K = min(int(top_k), int(blk.n_targets))
+        if W == 0 or K <= 0:
+            ei = np.empty((W, 0), dtype=np.int32)
+            return (ei, np.empty((W, 0), dtype=np.float32)) if return_scores else ei
+        di3, ds3 = self.dense_topk_blastp(
+            win_pooled_3f.reshape(W * 3, D), blk, K, device=device, return_scores=True,
+        )
+        di3 = di3.reshape(W, 3 * K)
+        ds3 = ds3.reshape(W, 3 * K)
+        out_i = np.full((W, K), -1, dtype=np.int32)
+        out_s = np.full((W, K), -1e9, dtype=np.float32) if return_scores else None
+        inv = di3 < 0
+        ord_t = np.lexsort((-ds3, di3, inv), axis=1)
+        t_grp = np.take_along_axis(di3, ord_t, axis=1)
+        s_grp = np.take_along_axis(ds3, ord_t, axis=1)
+        is_first = np.ones_like(t_grp, dtype=bool)
+        is_first[:, 1:] = (t_grp[:, 1:] != t_grp[:, :-1])
+        bad = (t_grp < 0) | (~is_first)
+        s_ded = np.where(bad, np.float32(-1e9), s_grp)
+        t_ded = np.where(bad, np.int32(-1), t_grp)
+        ord_k = np.lexsort((t_ded, -s_ded, bad), axis=1)[:, :K]
+        out_i[:] = np.take_along_axis(t_ded, ord_k, axis=1)
+        if out_s is not None:
+            out_s[:] = np.take_along_axis(s_ded, ord_k, axis=1)
+        return (out_i, out_s) if return_scores else out_i
+
     def compute_pair_b_nats_blastp(
         self, pair_q: np.ndarray, pair_t: np.ndarray, pair_q_aa_len: np.ndarray,
         t_offsets: np.ndarray, q_pooled_raw: np.ndarray | None, blk,
@@ -797,7 +833,8 @@ class UniversalFoldManifold:
                 q_fold_conf, c_cal, sub_info,
             )
             if scores is not None:
-                return scores
+                tg = blk.get_target_fold_gate(c_cal) if getattr(blk, 'has_tok_store', False) else None
+                return (scores * tg[pair_t]) if tg is not None else scores
         cos_g = torch.empty(P, dtype=torch.float32, device=dev)
         P_CHUNK = 262144
         for ps in range(0, P, P_CHUNK):
@@ -859,7 +896,8 @@ class UniversalFoldManifold:
                 b_full[idx_long] = np.maximum(0.0, b_full[idx_long] - ln_nwin)
                 b_sw = np.maximum(0.0, b_sw - np.repeat(ln_nwin, counts))
                 np.maximum.at(b_full, rep_p, b_sw)
-        return b_full
+        tg = blk.get_target_fold_gate(c_cal) if getattr(blk, 'has_tok_store', False) else None
+        return (b_full * tg[pair_t]) if tg is not None else b_full
 
     def compute_pair_b_nats_blastx(
         self, pair_wid: np.ndarray, pair_t: np.ndarray, pair_win_nt_len: np.ndarray,
@@ -895,7 +933,8 @@ class UniversalFoldManifold:
                 win_frame_conf, c_cal,
             )
             if scores is not None:
-                return scores
+                tg = blk.get_target_fold_gate(c_cal) if getattr(blk, 'has_tok_store', False) else None
+                return (scores * tg[pair_t]) if tg is not None else scores
         cos_all = np.empty(P, dtype=np.float32)
         best_f = np.zeros(P, dtype=np.int32)
         P_CHUNK = 65536
@@ -920,7 +959,9 @@ class UniversalFoldManifold:
             phi = np.minimum(1.0, np.maximum(0.0, c_win_best) / max(0.1, float(c_cal)))
             rho = rho * phi
         z = (cos_all.astype(np.float64) - self.mu_rev_cos) / max(1e-8, self.sigma_rev)
-        return rho * student_t_neg_log_surv2(z, self.nu_mle)
+        b_bx = rho * student_t_neg_log_surv2(z, self.nu_mle)
+        tg = blk.get_target_fold_gate(c_cal) if getattr(blk, 'has_tok_store', False) else None
+        return (b_bx * tg[pair_t]) if tg is not None else b_bx
 
 
 def harmonic_upper_bound(x_j: np.ndarray, b_nats: np.ndarray | float) -> np.ndarray:

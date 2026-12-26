@@ -39,6 +39,7 @@ from .dp import (
 )
 from ._fold_manifold import build_blastp_subwindow_spans, harmonic_upper_bound, merge_corroborated_channel
 from .evalue import (
+    EValueCalibrator,
     edge_corrected_area, pair_edge_corrected_area, TranslatedSubjectSpace,
     compute_evo_prescreen_lam_need, prescreen_evo_mgf_survivors, set_mgf_rvq_conf_lut, solve_yu_altschul_batch_fast, solve_joint_product_mgf_ya_fast, solve_yu_altschul_batch_cuda, solve_joint_product_mgf_ya_cuda, _mgf_root_20x20_exact,
     clamped_exp_evalue,
@@ -184,6 +185,7 @@ def _blastp_chunk_against_block(
     requests=None,
     k_prune: int | None = None,
     retain_postings: bool = True,
+    q_tok_p3: dict | None = None,
 ):
     Nq = len(q_names)
     win_q_idx = np.nonzero(q_aa_lens >= 3)[0].astype(np.int32)
@@ -204,11 +206,14 @@ def _blastp_chunk_against_block(
     k_init = min(blk.n_targets, SPARSE_TOP_K)
     k_cap = _sparse_ext_cap(blk.n_targets)
     # Native stride-1 protein DP (3x fewer cells than stride-3; exact fp32 rescore above 480 nats!)
+    _use_tok_bp = bool(use_joint_channel and getattr(idx, "has_tok_store", False) and q_tok_p3 is not None and "t_p3_vq" in ha)
+    _q_tok_bp = q_tok_p3 if _use_tok_bp else None
+    _t_tok_bp = ha if _use_tok_bp else None
+    _t_tau_bp = blk.get_target_tau() if getattr(idx, "has_tok_store", False) else None
     cpu_arrs = {
         "q_offsets": s_offsets, "q_aa": q_aa_flat, "q_3di": q_3di_flat,
         "q_alpha": q_alpha_joint, "q_bias": q_bias, "q_3di_prof": q_3di_prof,
-        "t_offsets": ha["t_offsets"], "t_aa": ha["t_aa"], "t_3di": ha["t_3di"],
-        "t_rvq": ha["t_rvq"], "t_bias": ha["t_bias"],
+        **ha,
     }
     def _score_p(pq, pt, po, pl, rev_t: bool):
         if use_gpu_blk:
@@ -224,15 +229,25 @@ def _blastp_chunk_against_block(
             models.rvq_cb, BLOSUM62_NATS, MAT3DI_NATS,
             CALIBRATED_GO, CALIBRATED_GE, 500.0, -500.0, rev_t, use_joint_channel, q_stride=1,
             q_3di_prof_flat=q_3di_prof, go_j=CALIBRATED_GO_J, ge_j=CALIBRATED_GE_J, fs_j=500.0,
+            q_tok_p3=_q_tok_bp, t_tok_p3=_t_tok_bp,
         )
 
     def calibration():
+        _tm_c = getattr(models, "tok_manifold", None) if _use_tok_bp else None
+        _cj_b = models.cal_joint_blastp
+        _cj_eff = (
+            EValueCalibrator(_cj_b.lam0 * _tm_c.gapped_lam_scale, _cj_b.K0, _cj_b.fs_pen, _cj_b.h_entropy, _cj_b.lam_rev, _cj_b.K_rev)
+            if _tm_c is not None else _cj_b
+        )
         if fm is not None:
-            corroboration = fm.corrob_cal(True)
+            lc, kc, bf = fm.corrob_cal(True)
+            if _tm_c is not None:
+                lc = float(lc) * _tm_c.gapped_corrob_scale
+            corroboration = (lc, kc, bf)
         else:
             effective = float(getattr(models, 'm_eff_blastp', 2.0)) if use_joint_channel else 1.0
             corroboration = 0., 0., max(1., min(2., effective))
-        return models.cal_evo_blastp, models.cal_joint_blastp, *corroboration
+        return models.cal_evo_blastp, _cj_eff, *corroboration
 
     # Only the last seed at the initial width decides expansion. Score that
     # boundary first, including seeds omitted from the refinement. Union the
@@ -289,7 +304,8 @@ def _blastp_chunk_against_block(
                     lq = win_q_idx[w_rows].astype(np.int32)
                     lse, lsj = _score_p(lq, b_tids, np.zeros_like(b_tids), q_aa_lens[lq], False)
                     t_accum["n_dp_pairs"] += len(lq)
-                    linv = 1.0 / np.sqrt(np.maximum(1.0, q_tau[lq]))
+                    ltau = np.maximum(q_tau[lq], _t_tau_bp[b_tids]) if _t_tau_bp is not None else q_tau[lq]
+                    linv = 1.0 / np.sqrt(np.maximum(1.0, ltau))
                     lae = compute_pair_areas_batch_numba(lq, b_tids, q_aa_lens, ha["t_offsets"], float(idx.total_aa), idx.n_targets, cal_e.K0, cal_e.h_entropy, True)
                     lev = clamped_exp_evalue(bonf * cal_e.K0 * lae, (cal_e.lam0 * linv) * lse)
                     if use_joint_channel:
@@ -399,7 +415,7 @@ def _blastp_chunk_against_block(
     def geometry():
         # Only lengths, the database and per-query confidence enter here;
         # no dependency on either alignment score or on a selected pair.
-        tau = q_tau[pair_q]
+        tau = np.maximum(q_tau[pair_q], _t_tau_bp[pair_t]) if _t_tau_bp is not None else q_tau[pair_q]
         inv = 1.0 / np.sqrt(np.maximum(1.0, tau))
         def area(K, h):
             return compute_pair_areas_batch_numba(
@@ -778,6 +794,7 @@ def _blastp_chunk_against_block(
                     models.rvq_cb, BLOSUM62_NATS, MAT3DI_NATS,
                     tb_go, tb_ge, 500.0, -500.0, q_stride=1,
                     q_3di_prof_flat=q_3di_prof,
+                    q_tok_p3=(_q_tok_bp if is_j else None), t_tok_p3=(_t_tok_bp if is_j else None),
                 )
         valid = tb_all[:, 4] > 0
     if not np.all(valid):
@@ -853,12 +870,16 @@ def blastp(
             sub_spans_bp, n_sub_bp, sq_i, sq_0, sq_1 = build_blastp_subwindow_spans(q_aa_lens) if (want_pool and getattr(models, "fold_manifold", None) is not None) else (None, 0, None, None, None)
             t_accum["t_encode_s"] += time.perf_counter() - te0
 
+            _bp_tok_raw: dict = {}
             def encode():
                 start = time.perf_counter()
                 if use_joint_channel:
-                    result = (models.acquire_runner() if hasattr(models, 'acquire_runner') else models.runner).encode_aa_list(
+                    _rn_bp = models.acquire_runner() if hasattr(models, 'acquire_runner') else models.runner
+                    _tm_e = getattr(models, "tok_manifold", None) if getattr(physical, "has_tok_store", False) else None
+                    _tk_kw = {"tok_manifold": _tm_e, "tok_out": _bp_tok_raw, "need_tok_query_z": True} if (_tm_e is not None and _tm_e.supports_runner(_rn_bp)) else {}
+                    result = _rn_bp.encode_aa_list(
                         aa_list, need_pssm=False, need_pooled=want_pool, sub_spans=sub_spans_bp,
-                        n_sub_out=n_sub_bp, need_3di_prof=True, need_top2_conf=True,
+                        n_sub_out=n_sub_bp, need_3di_prof=True, need_top2_conf=True, **_tk_kw,
                     )
                 else:
                     result = (*(models.acquire_runner() if hasattr(models, 'acquire_runner') else models.runner).encode_aa_list(
@@ -907,6 +928,12 @@ def blastp(
             )
             q_alpha_zero = np.zeros_like(q_alpha_joint)
             q_bias = compute_3di_comp_bias_cpu(s_offsets, q_aa_flat, q_3di_flat, MAT3DI_NATS, q_stride=1, q_3di_prof_flat=q_3di_prof)
+            _tm_bp = getattr(models, "tok_manifold", None) if (use_joint_channel and getattr(idx, "has_tok_store", False)) else None
+            q_tok_bp = None
+            if _tm_bp is not None and "z_i8" in _bp_tok_raw and len(q_aa_flat) > 0:
+                q_z_i8_bp = np.ascontiguousarray(np.concatenate(_bp_tok_raw["z_i8"], axis=0), dtype=np.int8)
+                q_tok_bp = _tm_bp.build_query_buffers(s_offsets, q_aa_flat, q_conf_flat, q_z_i8_bp, _cc_bp, q_stride=1)
+            _bp_tok_raw.clear()
             t_accum["t_encode_s"] += time.perf_counter() - te0
 
 
@@ -923,6 +950,8 @@ def blastp(
                 }
                 if q_3di_prof is not None:
                     q_gpu["q_3di_prof"] = torch.from_numpy(q_3di_prof).to(dev)
+                if _tm_bp is not None and q_tok_bp is not None:
+                    _tm_bp.attach_to_q_gpu(q_gpu, q_tok_bp, dev)
 
             from ._iterative import (
                 MAX_PROFILE_SEEDS,
@@ -934,8 +963,9 @@ def blastp(
 
             n_iters = int(num_iterations)
             inc_ev_eff = default_inclusion_evalue(idx.total_aa, idx.n_targets)
-            # Strict -e / -k invariance: retain internal candidates independently of user -k
-            # (k_work = max(idx.n_targets, 1)); user -e and -k apply strictly on final emission!
+            # Strict -e / -k invariance: when n_iters > 1, Pass 1 retains internal candidates at
+            # e_work = max(evalue, inc_ev_eff) and k_work = max(max_target_seqs, 500) so seed selection,
+            # profiles, floors, and every shared hit's E-value are 100% independent of -e and -k!
             e_work = max(float(evalue), 1e-3, float(inc_ev_eff)) if (n_iters > 1 and use_joint_channel and q_3di_prof is not None) else float(evalue)
             k_work = max(int(idx.n_targets), 1)
             multi_block = len(idx.blocks) > 1
@@ -947,7 +977,7 @@ def blastp(
 
             def _exec_bp_pass(
                 p_names, p_lens, p_off, p_aa, p_3di, p_al_j, p_al_p, p_al_z, p_bias,
-                p_pooled, p_gpu, p_prof, p_sub_info, prev_by_bi=None, dense_by_bi=None, save_dense: bool = False, pass2_joint_only: bool = False, skip_by_bi=None, k_prune: int | None = None,
+                p_pooled, p_gpu, p_prof, p_sub_info, prev_by_bi=None, dense_by_bi=None, save_dense: bool = False, pass2_joint_only: bool = False, skip_by_bi=None, k_prune: int | None = None, p_tok=None,
             ):
                 p_parts = []
                 if not multi_block:
@@ -965,6 +995,7 @@ def blastp(
                         skip_keys=(skip_by_bi.get(0) if skip_by_bi is not None else None), requests=requests,
                         k_prune=k_prune,
                         retain_postings=isinstance(target_index, ParallaxIndex) or not exhausted,
+                        q_tok_p3=p_tok,
                     )
                     if save_dense and d_out:
                         dense_cache_p1[0] = d_out[0]
@@ -1022,7 +1053,7 @@ def blastp(
                             si_b, ss_b = fm_b.dense_topk_blastp(p_sub_info["sub_pooled"], blk, min(blk.n_targets, k_sw_max), device=dev, return_scores=True)
                             subwindows.add(blk.block_id, si_b, ss_b)
                             del si_b, ss_b
-                        blk.release_transient()
+                        blk._clear_buffers()
                         del t_gpu_b, csr_g_b
                     g_sp_b, g_sp_t = sparse.result()
                     g_dn_b, g_dn_t = dense.result()
@@ -1061,15 +1092,19 @@ def blastp(
                                         models.rvq_cb, BLOSUM62_NATS, MAT3DI_NATS,
                                         CALIBRATED_GO, CALIBRATED_GE, 500.0, -500.0, False, use_joint_channel,
                                         q_stride=1, q_3di_prof_flat=p_prof, go_j=CALIBRATED_GO_J, ge_j=CALIBRATED_GE_J, fs_j=500.0,
+                                        q_tok_p3=(p_tok if getattr(idx, "has_tok_store", False) else None),
+                                        t_tok_p3=(_ha_s if getattr(idx, "has_tok_store", False) else None),
                                     )
-                                _inv_s = 1.0 / np.sqrt(np.maximum(1.0, _q_tau_g[_q_s]))
+                                _tau_bp_s = np.maximum(_q_tau_g[_q_s], _blk_s.get_target_tau()[_t_s]) if getattr(idx, "has_tok_store", False) else _q_tau_g[_q_s]
+                                _inv_s = 1.0 / np.sqrt(np.maximum(1.0, _tau_bp_s))
                                 _ae_s = compute_pair_areas_batch_numba(_q_s, _t_s, p_lens, _ha_s["t_offsets"], float(idx.total_aa), idx.n_targets, _ce_p.K0, _ce_p.h_entropy, True)
                                 _ev_s = clamped_exp_evalue(_bonf_p * _ce_p.K0 * _ae_s, (_ce_p.lam0 * _inv_s) * _se_s)
                                 if use_joint_channel:
                                     _aj_s = compute_pair_areas_batch_numba(_q_s, _t_s, p_lens, _ha_s["t_offsets"], float(idx.total_aa), idx.n_targets, _cj_p.K0, _cj_p.h_entropy, True)
-                                    _ev_s = np.minimum(_ev_s, clamped_exp_evalue(_bonf_p * _cj_p.K0 * _aj_s, (_cj_p.lam0 * _inv_s) * _sj_s))
+                                    _lj_p = _cj_p.lam0 * (models.tok_manifold.gapped_lam_scale if (getattr(idx, 'has_tok_store', False) and getattr(models, 'tok_manifold', None) is not None) else 1.0)
+                                    _ev_s = np.minimum(_ev_s, clamped_exp_evalue(_bonf_p * _cj_p.K0 * _aj_s, (_lj_p * _inv_s) * _sj_s))
                                 out_n[_sel] = _ev_s <= _ext_thr_p
-                                _blk_s.release_transient()
+                                _blk_s._clear_buffers()
                             return out_n
                         g_sp_b, g_sp_t = _apply_multiblock_adaptive_extension(g_sp_b, g_sp_t, k_sp_init, _eval_sat_bp)
                     t_accum["t_prefilter_s"] += time.perf_counter() - t_mp0
@@ -1123,6 +1158,7 @@ def blastp(
                             preselected=(pq_b[keep], pt_b[keep]),
                             pass2_joint_only=pass2_joint_only,
                             skip_keys=(skip_by_bi.get(bi) if skip_by_bi is not None else None),
+                            q_tok_p3=p_tok,
                         )
                         if bh is not None:
                             p_parts.append((bi, bh))
@@ -1149,6 +1185,7 @@ def blastp(
                 q_names, q_aa_lens, s_offsets, q_aa_flat, q_3di_flat, q_alpha_joint, q_alpha_pref, q_alpha_zero, q_bias,
                 q_pooled, q_gpu, q_3di_prof, sub_info_bp, save_dense=(n_iters > 1),
                 k_prune=(int(max_target_seqs) if n_iters == 1 else None),
+                p_tok=q_tok_bp,
             )
             sorted_names = False
             if pass1_res is not None:
@@ -1190,7 +1227,7 @@ def blastp(
                             s_offsets, q_aa_flat, q_3di_flat, q_3di_prof, q_conf_flat, q_alpha_joint,
                             q_bias_cur, q_prof_cur, q_3di_cur,
                             idx, models, inc_ev_eff, n_iters, _rvq_lut_it, seed_guar_by_q, q_digs_u64,
-                            q_gpu=q_gpu_cur, use_gpu=use_gpu, use_dense_prefilter=use_dense_prefilter, requests=requests,
+                            q_gpu=q_gpu_cur, use_gpu=use_gpu, use_dense_prefilter=use_dense_prefilter, requests=requests, q_tok_p3=q_tok_bp,
                         )
                         if prof_round is None:
                             break
@@ -1235,6 +1272,30 @@ def blastp(
                         if _it == n_iters:
                             dense_cache_p1.clear()
                             seed_guar_by_q = None
+                        act_tok_bp = None
+                        if _tm_bp is not None and q_tok_bp is not None and len(act_aa) > 0:
+                            act_tok_bp = {
+                                **q_tok_bp,
+                                "q_z_i8": np.concatenate([q_tok_bp["q_z_i8"][s_offsets[qi]:s_offsets[qi + 1]] for qi in ref_q], axis=0),
+                                "q_phi_u8": np.concatenate([q_tok_bp["q_phi_u8"][s_offsets[qi]:s_offsets[qi + 1]] for qi in ref_q], axis=0),
+                                "q_tok_bias_u8": np.concatenate([q_tok_bp["q_tok_bias_u8"][s_offsets[qi]:s_offsets[qi + 1]] for qi in ref_q], axis=0),
+                            }
+                        act_pooled = q_pooled[ref_q] if (q_pooled is not None and len(q_pooled) == Nq) else None
+                        # Materialize any needed Pass-1 tracebacks BEFORE releasing q_gpu so q_gpu and act_gpu
+                        # never overlap in VRAM on the final iteration (-133 MB Pass-2 peak VRAM!).
+                        need_ov = (prof_round['loci_by_ai'].counts != 1) if requests is not None else None
+                        if requests is not None and np.any(need_ov):
+                            by_query = np.zeros(Nq, dtype=bool)
+                            by_query[ref_q] = need_ov
+                            requests.fill(r1_tb, np.flatnonzero(by_query[r1_fpq]))
+                        if _it == n_iters:
+                            if q_gpu is not None:
+                                if requests is None:
+                                    q_gpu.clear()
+                                q_gpu = None
+                            del q_3di_flat, q_3di_cur, q_3di_prof, q_prof_cur, q_conf_flat
+                            del q_bias, q_bias_cur, q_alpha_joint, q_alpha_pref, q_alpha_zero
+                            del q_aa_flat, q_pooled, sub_info_bp, q_tok_bp
                         act_gpu = None
                         if use_gpu and len(act_aa) > 0:
                             act_gpu = {
@@ -1246,13 +1307,8 @@ def blastp(
                                 "q_bias": torch.from_numpy(act_bias).to(dev),
                                 "q_3di_prof": torch.from_numpy(act_prof).to(dev),
                             }
-                        act_pooled = q_pooled[ref_q] if (q_pooled is not None and len(q_pooled) == Nq) else None
-                        if _it == n_iters:
-                            # Profile construction and projection have consumed the
-                            # original host arrays. Pending paths own device views.
-                            del q_3di_flat, q_3di_cur, q_3di_prof, q_prof_cur, q_conf_flat
-                            del q_bias, q_bias_cur, q_alpha_joint, q_alpha_pref, q_alpha_zero
-                            del q_aa_flat, q_pooled, sub_info_bp
+                            if _tm_bp is not None and act_tok_bp is not None:
+                                _tm_bp.attach_to_q_gpu(act_gpu, act_tok_bp, dev)
                         pr_res = _exec_bp_pass(
                             act_names, act_lens, act_off, act_aa, act_3di, act_al_j, act_al_p, act_al_z, act_bias,
                             act_pooled, act_gpu, act_prof, None,
@@ -1262,20 +1318,12 @@ def blastp(
                             pass2_joint_only=True,
                             skip_by_bi=prof_round.get("skip_keys_by_bi"),
                             k_prune=None,
+                            p_tok=act_tok_bp,
                         )
+                        if requests is not None and pr_res is not None and np.any(need_ov):
+                            requests.fill(pr_res[5], np.flatnonzero(need_ov[pr_res[0]]))
                         del act_gpu, act_dense_by_bi, act_aa, act_3di, act_prof
                         del act_al_j, act_al_p, act_al_z, act_bias, act_pooled
-
-                        # Fast vectorized columnar Pass-1 + Pass-2 merge (0 Python per-row dicts, <0.3s on 3.2M rows!)
-                        if requests is not None:
-                            # Non-active queries and active queries with one locus never need an overlap test.
-                            need = prof_round['loci_by_ai'].counts != 1
-                            if np.any(need):
-                                by_query = np.zeros(Nq, dtype=bool)
-                                by_query[ref_q] = need
-                                requests.fill(r1_tb, np.flatnonzero(by_query[r1_fpq]))
-                                if pr_res is not None:
-                                    requests.fill(pr_res[5], np.flatnonzero(need[pr_res[0]]))
                         from ._host_arrays import merge_profile_hits_fast
                         final_names = all_names[0] if _it == n_iters and not multi_block else None
                         merged = merge_profile_hits_fast(

@@ -400,7 +400,7 @@ class FastESM3DiRunner:
                 return "relative_bf16"
         return "hf_backbone"
 
-    def _head_tiles(self, h_b, mask, max_win, need_pssm, pool, need_top2_conf, exp_m3di_t):
+    def _head_tiles(self, h_b, mask, max_win, need_pssm, pool, need_top2_conf, exp_m3di_t, tok_manifold=None, aa_batch_g=None, need_tok_q=False):
         """Fix numerical geometry through the final rounded profile.
 
         Different row counts can select different convolution algorithms,
@@ -414,6 +414,7 @@ class FastESM3DiRunner:
         width = max(length, min(max_win, PACKED_TOKENS))
         rows = max(1, min(PACKED_ROWS, PACKED_TOKENS // width))
         top, confidences, profiles, scores, sums = [], [], [], [], []
+        tok_vqs, tok_pqs, tok_zs = [], [], []
         for start in range(0, batch, rows):
             sl = slice(start, start + rows)
             n = min(rows, batch - start)
@@ -423,7 +424,7 @@ class FastESM3DiRunner:
             pssm, pred = self.model.forward_heads_only(hidden, keep, need_pssm=need_pssm)
             with torch.amp.autocast("cuda", enabled=False):
                 logits = pred.float()
-                if need_top2_conf or exp_m3di_t is not None:
+                if need_top2_conf or exp_m3di_t is not None or tok_manifold is not None:
                     prob = F.softmax(logits, dim=-1)
                 if need_top2_conf:
                     entropy = -(prob * torch.log(prob.clamp_min(1e-9))).sum(dim=-1)
@@ -440,11 +441,25 @@ class FastESM3DiRunner:
                 if pool is not None:
                     pm = F.pad(pool[sl], pad)
                     sums.append(hidden.to(dtype=torch.float32, copy=True).mul_(pm.unsqueeze(-1)).sum(dim=1)[:n])
-        return tuple(torch.cat(parts) if parts else None
-                     for parts in (top, confidences, profiles, scores, sums))
+                if tok_manifold is not None and aa_batch_g is not None:
+                    aa_pad = F.pad(aa_batch_g[sl], pad, value=21)
+                    p_out = tok_manifold.project_batch_on_device(
+                        hidden.to(dtype=torch.float32, copy=True), prob, aa_pad,
+                        need_query_z_i8=need_tok_q,
+                    )
+                    vq_t, pq_t, z_t = p_out[0], p_out[1], p_out[2]
+                    tok_vqs.append(vq_t[:n, :length])
+                    tok_pqs.append(pq_t[:n, :length])
+                    if need_tok_q:
+                        tok_zs.append(z_t[:n, :length])
+        base_out = tuple(torch.cat(parts) if parts else None for parts in (top, confidences, profiles, scores, sums))
+        if tok_manifold is not None:
+            tok_tup = tuple(torch.cat(parts) if parts else None for parts in (tok_vqs, tok_pqs, tok_zs))
+            return base_out + (tok_tup,)
+        return base_out
 
     @torch.no_grad()
-    def _run_window_batches_varlen_turbo(self, batches, need_pssm: bool, need_pooled: bool, max_win: int, win_overlap: int, sub_spans=None, exp_m3di_t=None, need_top2_conf: bool = True):
+    def _run_window_batches_varlen_turbo(self, batches, need_pssm: bool, need_pooled: bool, max_win: int, win_overlap: int, sub_spans=None, exp_m3di_t=None, need_top2_conf: bool = True, tok_manifold=None, need_tok_q: bool = False):
         """Unpadded varlen ProstT5 batch execution via Triton T5-relative FlashAttention-2 + pinned-DMA async pipeline."""
         results = []
         batches = list(batches)
@@ -488,7 +503,7 @@ class FastESM3DiRunner:
 
         pending = None
         def _drain_pending(pend):
-            b_p, ev_p, top2_c, cf_c, prof_c, ps_c, p_sum_c, p_cnt_c, sub_recs_p, sub_vals_c = pend
+            b_p, ev_p, top2_c, cf_c, prof_c, ps_c, p_sum_c, p_cnt_c, sub_recs_p, sub_vals_c, tok_c = pend
             if ev_p is not None:
                 ev_p.synchronize()
             if need_top2_conf:
@@ -511,8 +526,18 @@ class FastESM3DiRunner:
                     if sub_out[row] is None:
                         sub_out[row] = []
                     sub_out[row].append((slot, cnt, vec.copy()))
+            tvq_np = tok_c[0].numpy() if (tok_c is not None and tok_c[0] is not None) else None
+            tpq_np = tok_c[1].numpy().view(np.uint32) if (tok_c is not None and tok_c[1] is not None) else None
+            tz_np = tok_c[2].numpy() if (tok_c is not None and tok_c[2] is not None) else None
+            tc_np = tok_c[3].numpy() if (tok_c is not None and len(tok_c) > 3 and tok_c[3] is not None) else None
             for bi, (seq_i, st, en, sub, L_full) in enumerate(b_p):
                 L = en - st
+                tok_item = (
+                    (tvq_np[bi, :L].copy(), tpq_np[bi, :L].copy(),
+                     tz_np[bi, :L].copy() if tz_np is not None else None,
+                     tc_np[bi, :L].copy() if tc_np is not None else None)
+                    if tvq_np is not None else None
+                )
                 results.append((
                     seq_i, st, en, L_full,
                     t1_np[bi, :L].copy(), (t2_np[bi, :L].copy() if t2_np is not None else None), (cf_np[bi, :L].copy() if cf_np is not None else None),
@@ -521,6 +546,7 @@ class FastESM3DiRunner:
                     float(p_cnt_np[bi]) if need_pooled else 0.0,
                     sub_out[bi],
                     prof_np[bi, :L].copy() if prof_np is not None else None,
+                    tok_item,
                 ))
 
         def _to_cpu_async(t):
@@ -567,10 +593,21 @@ class FastESM3DiRunner:
                 h_b = h_pk[idx].masked_fill_(~res_mask_b[..., None], 0)
                 del h_pk
                 pm_d = (torch.from_numpy(pool_np).to(self.device, non_blocking=True) if need_pooled else None)
-                top2_g, cf_g, prof_g, ps_g, p_sum_g = self._head_tiles(
+                aa_bg_t = None
+                if tok_manifold is not None:
+                    aa_np_b = np.full((B, max_wl), 21, dtype=np.uint8)
+                    for _bi_a, (_, _, _, _sub_a, _) in enumerate(b):
+                        aa_np_b[_bi_a, :len(_sub_a)] = np.minimum(_sub_a, 21)
+                    aa_bg_t = torch.from_numpy(aa_np_b).to(self.device, non_blocking=True)
+                ht_res = self._head_tiles(
                     h_b, res_mask_b.to(torch.long), max_win, need_pssm, pm_d,
-                    need_top2_conf, exp_m3di_t,
+                    need_top2_conf, exp_m3di_t, tok_manifold=tok_manifold, aa_batch_g=aa_bg_t, need_tok_q=need_tok_q,
                 )
+                if tok_manifold is not None:
+                    top2_g, cf_g, prof_g, ps_g, p_sum_g, tok_g = ht_res
+                else:
+                    top2_g, cf_g, prof_g, ps_g, p_sum_g = ht_res
+                    tok_g = None
             p_cnt_g = pm_d.sum(dim=1) if need_pooled else None
             sub_recs = None; sub_vals_c = None
             if sub_spans is not None:
@@ -601,11 +638,12 @@ class FastESM3DiRunner:
             ps_c = _to_cpu_async(ps_g)
             p_sum_c = _to_cpu_async(p_sum_g)
             p_cnt_c = _to_cpu_async(p_cnt_g)
+            tok_c = tuple(_to_cpu_async(x) for x in tok_g) if tok_g is not None else None
             ev_cur = torch.cuda.Event()
             ev_cur.record()
             if pending is not None:
                 _drain_pending(pending)
-            pending = (b, ev_cur, top2_c, cf_c, prof_c, ps_c, p_sum_c, p_cnt_c, sub_recs, sub_vals_c)
+            pending = (b, ev_cur, top2_c, cf_c, prof_c, ps_c, p_sum_c, p_cnt_c, sub_recs, sub_vals_c, tok_c)
             w_offset += B
             tok_offset += n_btok
         if pending is not None:
@@ -613,14 +651,14 @@ class FastESM3DiRunner:
         return results
 
     @torch.no_grad()
-    def _run_window_batches(self, batches, need_pssm: bool, need_pooled: bool, max_win: int, win_overlap: int, sub_spans=None, exp_m3di_t=None, need_top2_conf: bool = True):
+    def _run_window_batches(self, batches, need_pssm: bool, need_pooled: bool, max_win: int, win_overlap: int, sub_spans=None, exp_m3di_t=None, need_top2_conf: bool = True, tok_manifold=None, need_tok_q: bool = False):
         """Run a list of length-bucketed batches; pools hidden states ON-DEVICE to avoid copying L*d tensors."""
         if self._is_cuda and self.arch == "prostt5_enc" and getattr(self.model.backbone, "_turbo_ready", False):
             with torch.cuda.device(self.device):
                 try:
                     return self._run_window_batches_varlen_turbo(
                         batches, need_pssm, need_pooled, max_win, win_overlap,
-                        sub_spans=sub_spans, exp_m3di_t=exp_m3di_t, need_top2_conf=need_top2_conf,
+                        sub_spans=sub_spans, exp_m3di_t=exp_m3di_t, need_top2_conf=need_top2_conf, tok_manifold=tok_manifold, need_tok_q=need_tok_q,
                     )
                 finally:
                     self.model.backbone.release_turbo_scratch()
@@ -645,7 +683,7 @@ class FastESM3DiRunner:
                 work = self.model.backbone._work(shapes)
         pending = None
         def _drain_pending(pend):
-            b_p, ev_p, top2_c, cf_c, prof_c, ps_c, p_sum_c, p_cnt_c, sub_recs_p, sub_vals_c = pend
+            b_p, ev_p, top2_c, cf_c, prof_c, ps_c, p_sum_c, p_cnt_c, sub_recs_p, sub_vals_c, tok_c = pend
             if ev_p is not None:
                 ev_p.synchronize()
             if need_top2_conf:
@@ -666,8 +704,18 @@ class FastESM3DiRunner:
                     vals_np = sub_vals_c.numpy()
                     for (bi_s, slot, cnt), vec in zip(sub_recs_p, vals_np):
                         sub_out[bi_s].append((slot, cnt, vec))
+            tvq_np = tok_c[0].numpy() if (tok_c is not None and tok_c[0] is not None) else None
+            tpq_np = tok_c[1].numpy().view(np.uint32) if (tok_c is not None and tok_c[1] is not None) else None
+            tz_np = tok_c[2].numpy() if (tok_c is not None and tok_c[2] is not None) else None
+            tc_np = tok_c[3].numpy() if (tok_c is not None and len(tok_c) > 3 and tok_c[3] is not None) else None
             for bi, (seq_i, st, en, sub, L_full) in enumerate(b_p):
                 L = en - st
+                tok_item = (
+                    (tvq_np[bi, :L].copy(), tpq_np[bi, :L].copy(),
+                     tz_np[bi, :L].copy() if tz_np is not None else None,
+                     tc_np[bi, :L].copy() if tc_np is not None else None)
+                    if tvq_np is not None else None
+                )
                 results.append((
                     seq_i, st, en, L_full,
                     t1_np[bi, :L].copy(), (t2_np[bi, :L].copy() if t2_np is not None else None), (cf_np[bi, :L].copy() if cf_np is not None else None),
@@ -676,6 +724,7 @@ class FastESM3DiRunner:
                     float(p_cnt_np[bi]) if need_pooled else 0.0,
                     sub_out[bi] if sub_out is not None else None,
                     prof_np[bi, :L].copy() if prof_np is not None else None,
+                    tok_item,
                 ))
 
         for i, b in enumerate(batches):
@@ -711,7 +760,7 @@ class FastESM3DiRunner:
                 cf_g = (1.0 - ent / LN20).clamp(0.0, 1.0)
                 top2_g = torch.topk(l3_f, k=2, dim=-1).indices.to(torch.uint8)
             else:
-                p3 = F.softmax(l3_f, dim=-1) if exp_m3di_t is not None else None
+                p3 = F.softmax(l3_f, dim=-1) if (exp_m3di_t is not None or tok_manifold is not None) else None
                 cf_g = None
                 top2_g = l3_f.argmax(dim=-1).to(torch.uint8)
             prof_g = (
@@ -764,6 +813,14 @@ class FastESM3DiRunner:
             ps_c = _to_cpu_async(ps_g)
             p_sum_c = _to_cpu_async(p_sum_g)
             p_cnt_c = _to_cpu_async(p_cnt_g)
+            tok_c = None
+            if tok_manifold is not None:
+                aa_np_b = np.full((B, Lpad), 21, dtype=np.uint8)
+                for _bi_a, (_, _, _, _sub_a, _) in enumerate(b):
+                    aa_np_b[_bi_a, :len(_sub_a)] = np.minimum(_sub_a, 21)
+                aa_bg_t = torch.from_numpy(aa_np_b).to(self.device, non_blocking=self._is_cuda)
+                tok_g_p = tok_manifold.project_batch_on_device(h_b[:, :Lpad].float(), p3[:, :Lpad], aa_bg_t, need_query_z_i8=need_tok_q)
+                tok_c = tuple(_to_cpu_async(x) for x in tok_g_p)
             ev_cur = None
             if self._is_cuda:
                 ev_cur = torch.cuda.Event()
@@ -771,7 +828,7 @@ class FastESM3DiRunner:
             # Drain PREVIOUS batch on CPU while GPU runs CURRENT batch!
             if pending is not None:
                 _drain_pending(pending)
-            pending = (b, ev_cur, top2_c, cf_c, prof_c, ps_c, p_sum_c, p_cnt_c, sub_recs, sub_vals_c)
+            pending = (b, ev_cur, top2_c, cf_c, prof_c, ps_c, p_sum_c, p_cnt_c, sub_recs, sub_vals_c, tok_c)
         if pending is not None:
             _drain_pending(pending)
         if work is not None:
@@ -791,6 +848,9 @@ class FastESM3DiRunner:
         need_3di_prof: bool = False,
         need_top2_conf: bool = True,
         single_seq_batches: bool = False,
+        tok_manifold=None,
+        tok_out: dict | None = None,
+        need_tok_query_z: bool = True,
     ):
         N = len(aa_arrays)
         s3di_top1 = [np.zeros(len(a), dtype=np.uint8) for a in aa_arrays]
@@ -799,6 +859,15 @@ class FastESM3DiRunner:
         pssm_list = [np.zeros((len(a), 20), dtype=np.float32) for a in aa_arrays] if need_pssm else None
         want_prof = bool(need_3di_prof)
         prof_list = [np.zeros((len(a), 20), dtype=np.int8) for a in aa_arrays] if want_prof else None
+        _use_tok = (tok_manifold is not None and tok_out is not None and tok_manifold.supports_runner(self))
+        tok_vq_l = [np.zeros(len(a), dtype=np.uint8) for a in aa_arrays] if _use_tok else []
+        tok_pq_l = [np.zeros(len(a), dtype=np.uint32) for a in aa_arrays] if _use_tok else []
+        tok_z_l = [np.zeros((len(a), 64), dtype=np.int8) for a in aa_arrays] if (_use_tok and need_tok_query_z) else []
+        if _use_tok:
+            tok_out["p3_vq"] = tok_vq_l
+            tok_out["tok_pq4"] = tok_pq_l
+            if need_tok_query_z:
+                tok_out["z_i8"] = tok_z_l
         exp_m3di_t = torch.from_numpy(EXP_MAT3DI_NATS).to(self.device) if want_prof else None
         pooled_sum = np.zeros((N, self.hidden_size), dtype=np.float32) if need_pooled else None
         pooled_cnt = np.zeros(N, dtype=np.float32) if need_pooled else None
@@ -866,20 +935,20 @@ class FastESM3DiRunner:
                 with ThreadPoolExecutor(max_workers=n_workers) as ex:
                     all_res = [
                         item
-                        for sub_r in ex.map(lambda sh: self._run_window_batches(sh, need_pssm, need_pooled, max_win, win_overlap, sub_spans, exp_m3di_t, need_top2_conf=need_top2_conf), shards)
+                        for sub_r in ex.map(lambda sh: self._run_window_batches(sh, need_pssm, need_pooled, max_win, win_overlap, sub_spans, exp_m3di_t, need_top2_conf=need_top2_conf, tok_manifold=(tok_manifold if _use_tok else None), need_tok_q=need_tok_query_z), shards)
                         for item in sub_r
                     ]
             finally:
                 torch.set_num_threads(prev_threads)
         else:
-            all_res = self._run_window_batches(batches, need_pssm, need_pooled, max_win, win_overlap, sub_spans, exp_m3di_t, need_top2_conf=need_top2_conf)
+            all_res = self._run_window_batches(batches, need_pssm, need_pooled, max_win, win_overlap, sub_spans, exp_m3di_t, need_top2_conf=need_top2_conf, tok_manifold=(tok_manifold if _use_tok else None), need_tok_q=need_tok_query_z)
 
         if (need_pooled or sub_spans is not None) and len(all_res) > 1:
             all_res.sort(key=lambda x: (x[0], x[1]))
 
         sub_sum = np.zeros((n_sub_out, self.hidden_size), dtype=np.float32) if (sub_spans is not None and n_sub_out > 0) else None
         sub_cnt = np.zeros(n_sub_out, dtype=np.float32) if (sub_spans is not None and n_sub_out > 0) else None
-        for seq_i, st, en, L_full, t1, t2, cf, ps, p_sum, p_cnt, s_out, prf in all_res:
+        for seq_i, st, en, L_full, t1, t2, cf, ps, p_sum, p_cnt, s_out, prf, tok_it in all_res:
             L = en - st
             if L_full <= max_win:
                 s3di_top1[seq_i][:] = t1
@@ -887,6 +956,10 @@ class FastESM3DiRunner:
                     s3di_top2[seq_i][:] = t2; conf[seq_i][:] = cf
                 if need_pssm: pssm_list[seq_i][:] = ps
                 if want_prof and prf is not None: prof_list[seq_i][:] = prf
+                if _use_tok and tok_it is not None:
+                    tok_vq_l[seq_i][:] = tok_it[0]; tok_pq_l[seq_i][:] = tok_it[1]
+                    if need_tok_query_z and tok_it[2] is not None:
+                        tok_z_l[seq_i][:] = tok_it[2]
             else:
                 l_cut = 0 if st == 0 else (win_overlap // 2)
                 r_cut = L if en == L_full else (L - win_overlap // 2)
@@ -896,6 +969,11 @@ class FastESM3DiRunner:
                     conf[seq_i][st + l_cut : st + r_cut] = cf[l_cut:r_cut]
                 if need_pssm: pssm_list[seq_i][st + l_cut : st + r_cut] = ps[l_cut:r_cut]
                 if want_prof and prf is not None: prof_list[seq_i][st + l_cut : st + r_cut] = prf[l_cut:r_cut]
+                if _use_tok and tok_it is not None:
+                    tok_vq_l[seq_i][st + l_cut : st + r_cut] = tok_it[0][l_cut:r_cut]
+                    tok_pq_l[seq_i][st + l_cut : st + r_cut] = tok_it[1][l_cut:r_cut]
+                    if need_tok_query_z and tok_it[2] is not None:
+                        tok_z_l[seq_i][st + l_cut : st + r_cut] = tok_it[2][l_cut:r_cut]
             if need_pooled and p_sum is not None:
                 pooled_sum[seq_i] += p_sum; pooled_cnt[seq_i] += p_cnt
             if s_out is not None and sub_sum is not None:

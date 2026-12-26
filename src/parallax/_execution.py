@@ -22,6 +22,8 @@ from ._defaults import DEFAULT_BLOCK_AA_LIMIT
 
 
 _RESIDUES = ("t_aa", "t_3di", "t_rvq", "t_bias")
+_OPT_RESIDUES = ("t_p3_vq", "t_tok_pq4", "t_tok_bias")
+_ALL_RESIDUES = _RESIDUES + _OPT_RESIDUES
 
 
 def _ranges(offsets, capacity):
@@ -86,6 +88,8 @@ def _row_key(blocks, starts, k):
     i = k - starts[b]
     residues = slice(*block.t_offsets[i:i + 2])
     parts = [getattr(block, key)[residues].tobytes() for key in _RESIDUES]
+    if getattr(block, 'has_tok_store', False):
+        parts.extend(getattr(block, key)[residues].tobytes() for key in _OPT_RESIDUES)
     for key in ("t_pq", "t_emb_c"):
         field = getattr(block, key)
         if field is not None:
@@ -179,7 +183,8 @@ def selected_arrays(block, device, ids, *, models=None):
     offsets[rows + 1] = old[rows + 1] - old[rows]
     np.cumsum(offsets, out=offsets)
     packed = {"t_offsets": offsets}
-    for key in _RESIDUES:
+    active_res = _ALL_RESIDUES if getattr(block, 'has_tok_store', False) else _RESIDUES
+    for key in active_res:
         field = getattr(block, key)
         if not len(field):
             packed[key] = field
@@ -282,7 +287,7 @@ def _row_moves(blocks, order, ranges):
 
 def _column(blocks, key, offsets, moves, ranges):
     """Pack a canonical column, without keeping the full input or output hot."""
-    per_residue = key in _RESIDUES
+    per_residue = key in _ALL_RESIDUES
     exemplar = next(getattr(b, key) for b in blocks if b.n_targets)
     n = int(offsets[-1]) if per_residue else len(offsets) - 1
     if exemplar is None:
@@ -350,7 +355,7 @@ def _release_dp_if_vram_tight(block):
     dev_idx = getattr(block, "_gpu_dp_dev", None)
     if dev_idx is None:
         dev_idx = torch.cuda.current_device()
-    need_bytes = sum(t.numel() * t.element_size() for t in dp.values()) if isinstance(dp, dict) else 0
+    need_bytes = sum(t.numel() * t.element_size() for t in dp.values() if hasattr(t, 'numel')) if isinstance(dp, dict) else 0
     free_bytes, _ = torch.cuda.mem_get_info(dev_idx)
     if free_bytes < need_bytes + 2 * (1024 ** 3):
         block._release_dp()
@@ -399,11 +404,13 @@ def execution_index(index):
         raise ValueError("Invalid target names or offsets")
     order = _order(blocks, sizes, names)
     identity = bool(np.all(order[1:] > order[:-1]))
+    has_all_tok = all(getattr(b, "has_tok_store", False) for b in blocks)
+    unit_cap = (DEFAULT_BLOCK_AA_LIMIT * 5) // 11 if has_all_tok else DEFAULT_BLOCK_AA_LIMIT
     offsets = np.empty(len(order)+1, np.int64)
     offsets[0] = 0
     np.cumsum(sizes[order], out=offsets[1:])
-    ranges = list(_ranges(offsets, DEFAULT_BLOCK_AA_LIMIT))
-    if identity and [b.n_targets for b in blocks] == [end-start for start, end in ranges]:
+    ranges = list(_ranges(offsets, unit_cap))
+    if identity and [b.n_targets for b in blocks] == [end-start for start, end in ranges] and (has_all_tok or not any(getattr(b, 'has_tok_store', False) for b in blocks)):
         index._execution = [None]
         return index
     moves = None if identity else _row_moves(blocks, order, ranges)
@@ -422,12 +429,15 @@ def execution_index(index):
         b.t_offsets = offsets[s:e+1] - offsets[s]
         b.n_targets, b.total_aa = e-s, int(b.t_offsets[-1])
         b.block_id, b.global_t_offset = i, s
+        b.has_tok_store = has_all_tok
+        if not has_all_tok:
+            b.t_p3_vq = b.t_tok_pq4 = b.t_tok_bias = None
         view.blocks.append(b)
     ends = np.cumsum([b.n_targets for b in blocks])
     def attach(key):
         if all(getattr(b, key) is None for b in blocks):
             return
-        if identity and len(ranges) > 1 and key in _RESIDUES:
+        if identity and len(ranges) > 1 and key in _ALL_RESIDUES:
             for b, (s, e) in zip(view.blocks, ranges):
                 setattr(b, key, _span(blocks, ends, key, s, e))
             return
@@ -436,20 +446,23 @@ def execution_index(index):
         else:
             column = _column(blocks, key, offsets, moves, ranges)
         for b, (s, e) in zip(view.blocks, ranges):
-            sl = slice(offsets[s], offsets[e]) if key in _RESIDUES else slice(s, e)
+            sl = slice(offsets[s], offsets[e]) if key in _ALL_RESIDUES else slice(s, e)
             setattr(b, key, column[sl])
 
+    res_keys = _ALL_RESIDUES if has_all_tok else _RESIDUES
     if identity and len(ranges) > 1:
-        for key in _RESIDUES:
+        for key in res_keys:
             attach(key)
     else:
-        # Each column has its own input mappings, staging and scratch file.
-        # Join and propagate exceptions before publishing the view.
         from concurrent.futures import ThreadPoolExecutor
-        with ThreadPoolExecutor(max_workers=len(_RESIDUES)) as pool:
-            list(pool.map(attach, _RESIDUES))
-    for key in ("t_pq", "t_emb_c"):
-        attach(key)
+        with ThreadPoolExecutor(max_workers=len(res_keys)) as pool:
+            list(pool.map(attach, res_keys))
+    for key in ("t_pq", "t_emb_c", "t_tau"):
+        if all(getattr(b, key, None) is not None for b in blocks):
+            attach(key)
+        else:
+            for vb in view.blocks:
+                setattr(vb, key, None)
     # One invalidation severs the references to every derived block. A live
     # search still owns its view, including all its read-only mappings.
     index._execution = [view]

@@ -62,7 +62,7 @@ static constexpr float TCONF_SQRT_LUT[8] = {
 
 extern "C" {
 
-int32_t parallax_native_abi_version() { return 18; }
+int32_t parallax_native_abi_version() { return 19; }
 static float g_cpu_rvq_conf[8] = {1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
 static int32_t g_cpu_rvq_conf_q8[8] = {256, 256, 256, 256, 256, 256, 256, 256};
 
@@ -1261,6 +1261,63 @@ void prefilter_unified_cpp(
 //    O(Lq * Lt) table across all lengths, while bounding memory on 36,000-AA Titin
 //    (108,000 nt x 36,000 AA = 3.89B cells) from 3.89 GB down to ~140 MB.
 // =============================================================================
+struct _TokV2TbCtx {
+    const int8_t* q_z_i8;          // (L_q, 64) int8
+    const uint8_t* q_phi_u8;       // (L_q,) uint8
+    const uint8_t* q_tok_bias_u8;  // (L_q,) uint8 (0.05 nat/step)
+    const uint8_t* t_p3_vq;        // (L_t,) uint8
+    const uint32_t* t_tok_pq4;     // (L_t,) uint32
+    const uint8_t* t_tok_bias_u8;  // (L_t,) uint8 (0.05 nat/step)
+    const int8_t* cb_i8;           // (4, 256, 16) int8
+    const float* c256_f32;         // (256, 20) float32 (float16-rounded)
+    const float* exp_prof_lut;     // (256,) float32: exp(int8 * 0.0625f)
+    const float* phi_t_lut8;       // (8,) float32
+    float w_tok;
+    float kappa_over_denom;
+    float psi_tok;
+    int64_t ts;
+};
+
+static inline void _tok_v2_prepare_row(
+    const _TokV2TbCtx* tc,
+    int64_t qp,
+    const int8_t* pr,
+    float row_p3[256],
+    int32_t row_dot[1024],
+    float& qphi_out,
+    int& qtb_out
+) {
+    if (pr != nullptr) {
+        float qe[20];
+        for (int a = 0; a < 20; ++a) qe[a] = tc->exp_prof_lut[(uint8_t)pr[a]];
+        for (int v = 0; v < 256; ++v) {
+            const float* cr = tc->c256_f32 + v * 20;
+            float acc = 0.0f;
+            for (int a = 0; a < 20; ++a) acc += qe[a] * cr[a];
+            row_p3[v] = std::log(std::max(1e-6f, acc));
+        }
+    } else {
+        for (int v = 0; v < 256; ++v) row_p3[v] = 0.0f;
+    }
+    const uint8_t p_u8 = tc->q_phi_u8[qp];
+    qphi_out = (float)p_u8 * (1.0f / 255.0f);
+    qtb_out = (int)tc->q_tok_bias_u8[qp];
+    if (p_u8 > 0) {
+        const int8_t* qz = tc->q_z_i8 + qp * 64;
+        for (int m = 0; m < 4; ++m) {
+            const int8_t* qm = qz + m * 16;
+            const int8_t* cbm = tc->cb_i8 + m * 256 * 16;
+            int32_t* dst = row_dot + m * 256;
+            for (int c = 0; c < 256; ++c) {
+                const int8_t* cc = cbm + c * 16;
+                int32_t acc = 0;
+                for (int d = 0; d < 16; ++d) acc += (int32_t)qm[d] * (int32_t)cc[d];
+                dst[c] = acc;
+            }
+        }
+    }
+}
+
 static inline void _fsw3_tb_forward_range(
     int32_t i_begin, int32_t i_end, int32_t Lt, size_t stride, int32_t qs_step,
     int64_t qs,
@@ -1274,7 +1331,8 @@ static inline void _fsw3_tb_forward_range(
     uint8_t* bt_out,          // nullptr or [(i_end - i_begin) * stride]
     int32_t ckpt_stride,      // 0 if not saving checkpoints, else multiple of 8
     float* ckpt_buf,          // nullptr or checkpoint destination (saves ring_state BEFORE row i when (i - i_begin) % ckpt_stride == 0)
-    float* best_io, int32_t* bi_io, int32_t* bj_io
+    float* best_io, int32_t* bi_io, int32_t* bj_io,
+    const _TokV2TbCtx* tok_ctx = nullptr
 ) {
     float* H_ring = ring_state;
     float* I_ring = ring_state + 8 * stride;
@@ -1351,6 +1409,13 @@ static inline void _fsw3_tb_forward_range(
                 if (best_io != nullptr && h_val > best) { best = h_val; bi = i; bj = j; }
             }
         } else {
+            float row_p3[256];
+            int32_t row_dot[1024];
+            float qphi_f = 0.0f;
+            int qtb_i = 0;
+            if (tok_ctx != nullptr && aa < 20 && al > 0.0f) {
+                _tok_v2_prepare_row(tok_ctx, qs + i, pr, row_p3, row_dot, qphi_f, qtb_i);
+            }
             for (int32_t j = 1; j <= Lt; ++j) {
                 int32_t jm1 = j - 1;
                 float s_ij;
@@ -1363,11 +1428,28 @@ static inline void _fsw3_tb_forward_range(
                     float rg = g_cpu_rvq_conf[(t3_raw >> 5) & 7];
                     float s_evo = br[ta] + rg * (rr[rc & 15] + rr[16 + ((rc >> 4) & 15)]
                                 + rr[32 + ((rc >> 8) & 15)] + rr[48 + ((rc >> 12) & 15)]);
-                    int t3d = (int)(t3_raw & 0x1F);
-                    float al_eff = std::min(1.0f, al * TCONF_SQRT_LUT[(t3_raw >> 5) & 7]);
-                    float s3_v = (t3d < 20) ? ((pr != nullptr) ? ((float)pr[t3d] * 0.0625f) : ((mr != nullptr) ? mr[t3d] : 0.0f)) : 0.0f;
+                    const uint8_t c_code = (t3_raw >> 5) & 7;
+                    float al_eff = std::min(1.0f, al * TCONF_SQRT_LUT[c_code]);
                     float b_val = has_tb ? (0.5f * (qbi + (float)t_bi[jm1] * 0.02f)) : qbi;
-                    s_ij = (1.0f - al_eff) * s_evo + al_eff * (s3_v - b_val);
+                    if (tok_ctx != nullptr && al > 0.0f) {
+                        const int64_t tp_g = tok_ctx->ts + jm1;
+                        const float s3_net = row_p3[tok_ctx->t_p3_vq[tp_g]] - b_val;
+                        const float w_eff = tok_ctx->w_tok * qphi_f * tok_ctx->phi_t_lut8[c_code];
+                        float s_str = s3_net;
+                        if (w_eff > 0.0f) {
+                            const uint32_t pk = tok_ctx->t_tok_pq4[tp_g];
+                            const int32_t d_i32 = row_dot[pk & 255u] + row_dot[256 + ((pk >> 8) & 255u)]
+                                                + row_dot[512 + ((pk >> 16) & 255u)] + row_dot[768 + ((pk >> 24) & 255u)];
+                            const float ell = (float)d_i32 * tok_ctx->kappa_over_denom - tok_ctx->psi_tok;
+                            const float b_tok = 0.025f * (float)(qtb_i + (int)tok_ctx->t_tok_bias_u8[tp_g]);
+                            s_str = (1.0f - w_eff) * s3_net + w_eff * (ell - b_tok);
+                        }
+                        s_ij = (1.0f - al_eff) * s_evo + al_eff * s_str;
+                    } else {
+                        int t3d = (int)(t3_raw & 0x1F);
+                        float s3_v = (t3d < 20) ? ((pr != nullptr) ? ((float)pr[t3d] * 0.0625f) : ((mr != nullptr) ? mr[t3d] : 0.0f)) : 0.0f;
+                        s_ij = (1.0f - al_eff) * s_evo + al_eff * (s3_v - b_val);
+                    }
                 }
 
                 float prev_m = 0.0f; uint8_t m_src = 1;
@@ -2235,6 +2317,669 @@ void solve_joint_product_mgf_ya_cpp(
         out[k] = (float)ratio;
     }
     });
+}
+
+
+// =============================================================================
+// P3-TOK V2 ZERO-LUT INT8/__DP4A-MATCHED OPENMP KERNELS (ABI 19)
+// =============================================================================
+
+void compute_tok_self_bias_i8_w_cpp(
+    int64_t N_seq,
+    const int64_t* offsets,
+    const uint8_t* aa_flat,
+    const int8_t* z_q_i8,          // (tot_pos, 64) int8 (or nullptr if using pq4_u32)
+    const uint32_t* pq4_u32,       // (tot_pos,) uint32 (or nullptr if using z_q_i8)
+    const int8_t* cb_i8,           // (4, 256, 16) int8
+    float kappa_over_denom,        // kappa_star / (127.0 * cb_i8_scale) or kappa_star / (cb_i8_scale^2)
+    int32_t half_w,                // 23 (derived from MAT3DI_NATS KA equilibrium)
+    int32_t stride,                // 1 for protein, 3 for 3-frame DNA
+    uint8_t* out_bias_u8           // quantized at 0.05 nat/step (up to 12.75 nats, symmetric Q <-> T!)
+) {
+    const int step = (stride == 1) ? 1 : 3;
+    const int n_ph = (step == 1) ? 1 : 3;
+    #pragma omp parallel
+    {
+        std::vector<int8_t> z_buf;
+        #pragma omp for schedule(dynamic, 32)
+        for (int64_t si = 0; si < N_seq; ++si) {
+            const int64_t s0 = offsets[si];
+            const int64_t s1 = offsets[si + 1];
+            const int64_t L = s1 - s0;
+            for (int64_t p = s0; p < s1; ++p) out_bias_u8[p] = 0;
+            if (L < 2 * step) continue;
+            for (int ph = 0; ph < n_ph; ++ph) {
+                const int64_t nf = (step == 1) ? L : ((L - ph + 2) / 3);
+                if (nf < 2) continue;
+                const int8_t* z_src = nullptr;
+                int64_t z_step = 64;
+                if (z_q_i8 != nullptr && step == 1) {
+                    z_src = z_q_i8 + s0 * 64;
+                } else {
+                    if ((int64_t)z_buf.size() < nf * 64) z_buf.resize((size_t)(nf * 64));
+                    for (int64_t idx = 0; idx < nf; ++idx) {
+                        const int64_t p = s0 + ((step == 1) ? idx : (ph + 3 * idx));
+                        int8_t* dst = z_buf.data() + idx * 64;
+                        if (aa_flat[p] >= 20) {
+                            std::memset(dst, 0, 64);
+                        } else if (z_q_i8 != nullptr) {
+                            std::memcpy(dst, z_q_i8 + p * 64, 64);
+                        } else {
+                            const uint32_t pk = pq4_u32[p];
+                            std::memcpy(dst +  0, cb_i8 + (0 * 256 + (pk & 255u)) * 16, 16);
+                            std::memcpy(dst + 16, cb_i8 + (1 * 256 + ((pk >> 8) & 255u)) * 16, 16);
+                            std::memcpy(dst + 32, cb_i8 + (2 * 256 + ((pk >> 16) & 255u)) * 16, 16);
+                            std::memcpy(dst + 48, cb_i8 + (3 * 256 + ((pk >> 24) & 255u)) * 16, 16);
+                        }
+                    }
+                    z_src = z_buf.data();
+                }
+                for (int64_t idx = 0; idx < nf; ++idx) {
+                    const int64_t pi = s0 + ((step == 1) ? idx : (ph + 3 * idx));
+                    if (aa_flat[pi] >= 20) continue;
+                    const int64_t lo = std::max<int64_t>(0, idx - half_w);
+                    const int64_t hi = std::min<int64_t>(nf, idx + half_w + 1);
+                    const int8_t* zi = z_src + idx * z_step;
+                    int64_t sum_dot = 0;
+                    int cnt = 0;
+                    for (int64_t k = lo; k < hi; ++k) {
+                        if (k == idx) continue;
+                        const int64_t pk_pos = s0 + ((step == 1) ? k : (ph + 3 * k));
+                        if (aa_flat[pk_pos] >= 20) continue;
+                        const int8_t* zk = z_src + k * z_step;
+                        int32_t d = 0;
+                        for (int c = 0; c < 64; ++c) d += (int32_t)zi[c] * (int32_t)zk[c];
+                        sum_dot += d;
+                        ++cnt;
+                    }
+                    if (cnt > 0) {
+                        const float shrink = (float)cnt / ((float)cnt + 1.0f);
+                        const float mean_s = ((float)sum_dot / (float)cnt) * kappa_over_denom;
+                        const float b_f = (mean_s > 0.0f) ? (shrink * mean_s) : 0.0f;
+                        const int qv = (int)std::lrint(b_f * 20.0f);
+                        out_bias_u8[pi] = (uint8_t)std::max(0, std::min(255, qv));
+                    }
+                }
+            }
+        }
+    }
+}
+
+void fsw3_tok_v2_dual_score_batch_cpp(
+    int32_t P,
+    const int32_t* pair_q, const int32_t* pair_t,
+    const int32_t* pair_q_off, const int32_t* pair_q_len,
+    const int64_t* q_offsets, const uint8_t* q_aa_flat,
+    const float* q_alpha_flat, const float* q_bias_flat,
+    const int8_t* q_3di_prof_flat,
+    const int8_t* q_z_i8, const uint8_t* q_phi_u8, const uint8_t* q_tok_bias_u8,
+    const int64_t* t_offsets, const uint8_t* t_aa_flat, const uint8_t* t_3di_flat,
+    const uint16_t* t_rvq_flat, const uint8_t* t_bias_flat,
+    const uint8_t* t_p3_vq, const uint32_t* t_tok_pq4, const uint8_t* t_tok_bias_u8,
+    const float* rvq_cb_T, const float* b62_T,
+    const int8_t* cb_i8, const float* c256_f32, const float* exp_prof_lut, const float* phi_t_lut8,
+    float go_e, float ge_e, float fs_e, float stop_pen,
+    float go_j, float ge_j, float fs_j,
+    float w_tok, float kappa_over_denom, float psi_tok,
+    int32_t reverse_target, int32_t compute_jnt, int32_t q_stride,
+    float* out_e, float* out_j
+) {
+    const int32_t qs_step = (q_stride == 1) ? 1 : 3;
+    const bool has_tb = (t_bias_flat != nullptr);
+    const _TokV2TbCtx tctx_base{
+        q_z_i8, q_phi_u8, q_tok_bias_u8,
+        t_p3_vq, t_tok_pq4, t_tok_bias_u8,
+        cb_i8, c256_f32, exp_prof_lut, phi_t_lut8,
+        w_tok, kappa_over_denom, psi_tok, 0
+    };
+    #pragma omp parallel
+    {
+        std::vector<float> buf;
+        float row_p3[256];
+        int32_t row_dot[1024];
+        #pragma omp for schedule(dynamic, 16)
+        for (int32_t p = 0; p < P; ++p) {
+            const int32_t qi = pair_q[p], ti = pair_t[p];
+            const int64_t qs = q_offsets[qi] + pair_q_off[p];
+            const int32_t Lq = pair_q_len[p];
+            const int64_t ts = t_offsets[ti];
+            const int32_t Lt = (int32_t)(t_offsets[ti + 1] - ts);
+            if (Lq < qs_step || Lt <= 0) {
+                out_e[p] = 0.0f;
+                if (compute_jnt) out_j[p] = 0.0f;
+                continue;
+            }
+            const size_t st = (size_t)Lt + 1;
+            if (qs_step == 1) {
+                if (buf.size() < 4 * st) buf.resize(4 * st);
+                float* He = buf.data();
+                float* Fe = He + st;
+                float* Hj = Fe + st;
+                float* Fj = Hj + st;
+                std::fill(He, He + st, 0.0f);
+                std::fill(Fe, Fe + st, -1e9f);
+                if (compute_jnt) {
+                    std::fill(Hj, Hj + st, 0.0f);
+                    std::fill(Fj, Fj + st, -1e9f);
+                }
+                float best_e = 0.0f, best_j = 0.0f;
+                for (int32_t i = 0; i < Lq; ++i) {
+                    const int64_t qp = qs + i;
+                    const uint8_t qa = q_aa_flat[qp];
+                    const float qal = compute_jnt ? q_alpha_flat[qp] : 0.0f;
+                    const float qbi = compute_jnt ? q_bias_flat[qp] : 0.0f;
+                    const float* rr = (qa < 20) ? (rvq_cb_T + qa * 64) : nullptr;
+                    const float* br = (qa < 20) ? (b62_T + qa * 20) : nullptr;
+                    const int8_t* pr = (compute_jnt && qa < 20 && qal > 0.0f && q_3di_prof_flat != nullptr) ? (q_3di_prof_flat + qp * 20) : nullptr;
+                    float qphi_f = 0.0f; int qtb_i = 0;
+                    if (compute_jnt && qa < 20 && qal > 0.0f) {
+                        _tok_v2_prepare_row(&tctx_base, qp, pr, row_p3, row_dot, qphi_f, qtb_i);
+                    }
+                    float prev_he = 0.0f, ee = -1e9f;
+                    float prev_hj = 0.0f, ej = -1e9f;
+                    for (int32_t j = 1; j <= Lt; ++j) {
+                        const int64_t tp = reverse_target ? (ts + Lt - j) : (ts + j - 1);
+                        const uint8_t ta = t_aa_flat[tp];
+                        float se_v, sj_v;
+                        if (qa == 20 || ta == 20) { se_v = sj_v = stop_pen; }
+                        else if (qa >= 20 || ta >= 20) { se_v = sj_v = -0.25f; }
+                        else {
+                            const uint16_t rc = t_rvq_flat[tp];
+                            const uint8_t t3_raw = t_3di_flat[tp];
+                            const uint8_t c_code = (t3_raw >> 5) & 7;
+                            se_v = br[ta] + g_cpu_rvq_conf[c_code] * (rr[rc & 15] + rr[16 + ((rc >> 4) & 15)] + rr[32 + ((rc >> 8) & 15)] + rr[48 + ((rc >> 12) & 15)]);
+                            if (compute_jnt && qal > 0.0f) {
+                                const float al_eff = std::min(1.0f, qal * TCONF_SQRT_LUT[c_code]);
+                                const float b_val = has_tb ? (0.5f * (qbi + (float)t_bias_flat[tp] * 0.02f)) : qbi;
+                                const float s3_net = row_p3[t_p3_vq[tp]] - b_val;
+                                const float w_eff = w_tok * qphi_f * phi_t_lut8[c_code];
+                                float s_str = s3_net;
+                                if (w_eff > 0.0f) {
+                                    const uint32_t pk = t_tok_pq4[tp];
+                                    const int32_t d_i32 = row_dot[pk & 255u] + row_dot[256 + ((pk >> 8) & 255u)]
+                                                        + row_dot[512 + ((pk >> 16) & 255u)] + row_dot[768 + ((pk >> 24) & 255u)];
+                                    const float ell = (float)d_i32 * kappa_over_denom - psi_tok;
+                                    const float b_tok = 0.025f * (float)(qtb_i + (int)t_tok_bias_u8[tp]);
+                                    s_str = (1.0f - w_eff) * s3_net + w_eff * (ell - b_tok);
+                                }
+                                sj_v = (1.0f - al_eff) * se_v + al_eff * s_str;
+                            } else {
+                                sj_v = se_v;
+                            }
+                        }
+                        const float me = prev_he + se_v;
+                        ee = std::max(He[j - 1] - go_e, ee - ge_e);
+                        Fe[j] = std::max(He[j] - go_e, Fe[j] - ge_e);
+                        prev_he = He[j];
+                        const float cur_e = std::max(0.0f, std::max(me, std::max(ee, Fe[j])));
+                        He[j] = cur_e;
+                        if (cur_e > best_e) best_e = cur_e;
+
+                        if (compute_jnt) {
+                            const float mj = prev_hj + sj_v;
+                            ej = std::max(Hj[j - 1] - go_j, ej - ge_j);
+                            Fj[j] = std::max(Hj[j] - go_j, Fj[j] - ge_j);
+                            prev_hj = Hj[j];
+                            const float cur_j = std::max(0.0f, std::max(mj, std::max(ej, Fj[j])));
+                            Hj[j] = cur_j;
+                            if (cur_j > best_j) best_j = cur_j;
+                        }
+                    }
+                }
+                out_e[p] = best_e;
+                if (compute_jnt) out_j[p] = best_j;
+            } else {
+                if (buf.size() < 32 * st) buf.resize(32 * st);
+                float* He = buf.data();
+                float* Ie = He + 8 * st;
+                float* Hj = Ie + 8 * st;
+                float* Ij = Hj + 8 * st;
+                std::fill(He, He + 8 * st, 0.0f);
+                std::fill(Ie, Ie + 8 * st, -1e9f);
+                if (compute_jnt) {
+                    std::fill(Hj, Hj + 8 * st, 0.0f);
+                    std::fill(Ij, Ij + 8 * st, -1e9f);
+                }
+                float best_e = 0.0f, best_j = 0.0f;
+                for (int32_t i = 0; i < Lq; ++i) {
+                    const int cur = i & 7, im2 = (i - 2) & 7, im3 = (i - 3) & 7, im4 = (i - 4) & 7;
+                    const bool hm2 = (i >= 2), hm3 = (i >= 3), hm4 = (i >= 4);
+                    float* He_c = He + cur * st; float* Ie_c = Ie + cur * st;
+                    const float* He_2 = He + im2 * st; const float* He_3 = He + im3 * st; const float* He_4 = He + im4 * st;
+                    const float* Ie_3 = Ie + im3 * st;
+                    He_c[0] = 0.0f; Ie_c[0] = -1e9f;
+
+                    float* Hj_c = Hj + cur * st; float* Ij_c = Ij + cur * st;
+                    const float* Hj_2 = Hj + im2 * st; const float* Hj_3 = Hj + im3 * st; const float* Hj_4 = Hj + im4 * st;
+                    const float* Ij_3 = Ij + im3 * st;
+                    if (compute_jnt) { Hj_c[0] = 0.0f; Ij_c[0] = -1e9f; }
+
+                    const int64_t qp = qs + i;
+                    const uint8_t qa = q_aa_flat[qp];
+                    const float qal = compute_jnt ? q_alpha_flat[qp] : 0.0f;
+                    const float qbi = compute_jnt ? q_bias_flat[qp] : 0.0f;
+                    const float* rr = (qa < 20) ? (rvq_cb_T + qa * 64) : nullptr;
+                    const float* br = (qa < 20) ? (b62_T + qa * 20) : nullptr;
+                    const int8_t* pr = (compute_jnt && qa < 20 && qal > 0.0f && q_3di_prof_flat != nullptr) ? (q_3di_prof_flat + qp * 20) : nullptr;
+                    float qphi_f = 0.0f; int qtb_i = 0;
+                    if (compute_jnt && qa < 20 && qal > 0.0f) {
+                        _tok_v2_prepare_row(&tctx_base, qp, pr, row_p3, row_dot, qphi_f, qtb_i);
+                    }
+                    float Ee = -1e9f, Ej = -1e9f;
+                    for (int32_t j = 1; j <= Lt; ++j) {
+                        const int32_t jm1 = j - 1;
+                        const int64_t tp = reverse_target ? (ts + Lt - j) : (ts + jm1);
+                        const uint8_t ta = t_aa_flat[tp];
+                        float se_v, sj_v;
+                        if (qa == 20 || ta == 20) { se_v = sj_v = stop_pen; }
+                        else if (qa >= 20 || ta >= 20) { se_v = sj_v = -0.25f; }
+                        else {
+                            const uint16_t rc = t_rvq_flat[tp];
+                            const uint8_t t3_raw = t_3di_flat[tp];
+                            const uint8_t c_code = (t3_raw >> 5) & 7;
+                            se_v = br[ta] + g_cpu_rvq_conf[c_code] * (rr[rc & 15] + rr[16 + ((rc >> 4) & 15)] + rr[32 + ((rc >> 8) & 15)] + rr[48 + ((rc >> 12) & 15)]);
+                            if (compute_jnt && qal > 0.0f) {
+                                const float al_eff = std::min(1.0f, qal * TCONF_SQRT_LUT[c_code]);
+                                const float b_val = has_tb ? (0.5f * (qbi + (float)t_bias_flat[tp] * 0.02f)) : qbi;
+                                const float s3_net = row_p3[t_p3_vq[tp]] - b_val;
+                                const float w_eff = w_tok * qphi_f * phi_t_lut8[c_code];
+                                float s_str = s3_net;
+                                if (w_eff > 0.0f) {
+                                    const uint32_t pk = t_tok_pq4[tp];
+                                    const int32_t d_i32 = row_dot[pk & 255u] + row_dot[256 + ((pk >> 8) & 255u)]
+                                                        + row_dot[512 + ((pk >> 16) & 255u)] + row_dot[768 + ((pk >> 24) & 255u)];
+                                    const float ell = (float)d_i32 * kappa_over_denom - psi_tok;
+                                    const float b_tok = 0.025f * (float)(qtb_i + (int)t_tok_bias_u8[tp]);
+                                    s_str = (1.0f - w_eff) * s3_net + w_eff * (ell - b_tok);
+                                }
+                                sj_v = (1.0f - al_eff) * se_v + al_eff * s_str;
+                            } else {
+                                sj_v = se_v;
+                            }
+                        }
+                        float pme = 0.0f;
+                        if (hm3 && He_3[jm1] > pme) pme = He_3[jm1];
+                        if (hm2 && He_2[jm1] - fs_e > pme) pme = He_2[jm1] - fs_e;
+                        if (hm4 && He_4[jm1] - fs_e > pme) pme = He_4[jm1] - fs_e;
+                        Ee = std::max(He_c[jm1] - go_e, Ee - ge_e);
+                        const float ie_v = hm3 ? std::max(He_3[j] - go_e, Ie_3[j] - ge_e) : -1e9f;
+                        Ie_c[j] = ie_v;
+                        const float he_v = std::max(0.0f, std::max(pme + se_v, std::max(Ee, ie_v)));
+                        He_c[j] = he_v;
+                        if (he_v > best_e) best_e = he_v;
+
+                        if (compute_jnt) {
+                            float pmj = 0.0f;
+                            if (hm3 && Hj_3[jm1] > pmj) pmj = Hj_3[jm1];
+                            if (hm2 && Hj_2[jm1] - fs_j > pmj) pmj = Hj_2[jm1] - fs_j;
+                            if (hm4 && Hj_4[jm1] - fs_j > pmj) pmj = Hj_4[jm1] - fs_j;
+                            Ej = std::max(Hj_c[jm1] - go_j, Ej - ge_j);
+                            const float ij_v = hm3 ? std::max(Hj_3[j] - go_j, Ij_3[j] - ge_j) : -1e9f;
+                            Ij_c[j] = ij_v;
+                            const float hj_v = std::max(0.0f, std::max(pmj + sj_v, std::max(Ej, ij_v)));
+                            Hj_c[j] = hj_v;
+                            if (hj_v > best_j) best_j = hj_v;
+                        }
+                    }
+                }
+                out_e[p] = best_e;
+                if (compute_jnt) out_j[p] = best_j;
+            }
+        }
+    }
+}
+
+void fsw3_tok_v2_traceback_batch_cpp(
+    int32_t P,
+    const int32_t* pair_q_idx, const int32_t* pair_t_idx,
+    const int32_t* pair_q_off, const int32_t* pair_q_len,
+    const int64_t* q_offsets, const uint8_t* q_aa_flat, const uint8_t* q_3di_flat,
+    const float* q_alpha_flat, const float* q_bias_flat,
+    const int8_t* q_3di_prof_flat,
+    const int8_t* q_z_i8, const uint8_t* q_phi_u8, const uint8_t* q_tok_bias_u8,
+    const int64_t* t_offsets, const uint8_t* t_aa_flat, const uint8_t* t_3di_flat,
+    const uint16_t* t_rvq_flat, const uint8_t* t_bias_flat,
+    const uint8_t* t_p3_vq, const uint32_t* t_tok_pq4, const uint8_t* t_tok_bias_u8,
+    const float* rvq_cb_T, const float* b62_T, const float* m3di,
+    const int8_t* cb_i8, const float* c256_f32, const float* exp_prof_lut, const float* phi_t_lut8,
+    float go, float ge, float fs, float stop_pen,
+    float w_tok, float kappa_over_denom, float psi_tok,
+    int32_t q_stride, int32_t* out_tb
+) {
+    if (P <= 0) return;
+    const bool has_tb = (t_bias_flat != nullptr);
+    const int32_t qs_step = (q_stride == 1) ? 1 : 3;
+    constexpr int32_t TB_STRIP = 128;
+    constexpr int32_t TB_SUPER = 4096;
+    constexpr int32_t TB_SINGLE = (TB_SUPER / TB_STRIP) * 16 * (int32_t)sizeof(float);
+
+    _parallax_parallel_chunks(P, 16, [&](auto&& _next) {
+        std::vector<float> ring_state, outer_ckpt, inner_ckpt;
+        std::vector<uint8_t> bt_strip;
+
+        int32_t _b0, _b1;
+        while (_next(_b0, _b1))
+        for (int32_t k = _b0; k < _b1; ++k) {
+            int32_t* row = out_tb + (int64_t)k * 9;
+            for (int z = 0; z < 9; ++z) row[z] = 0;
+
+            int32_t qi = pair_q_idx[k], ti = pair_t_idx[k];
+            int64_t qs = q_offsets[qi] + pair_q_off[k];
+            int32_t Lq = pair_q_len[k];
+            int64_t ts = t_offsets[ti];
+            int32_t Lt = (int32_t)(t_offsets[ti + 1] - ts);
+            if (Lq < qs_step || Lt < 1) continue;
+
+            const size_t stride = (size_t)(Lt + 1);
+            const size_t ring_floats = 16 * stride;
+            if (ring_state.size() < ring_floats) ring_state.resize(ring_floats);
+            std::fill(ring_state.begin(), ring_state.begin() + 8 * stride, 0.0f);
+            std::fill(ring_state.begin() + 8 * stride, ring_state.begin() + ring_floats, -1e9f);
+
+            const uint8_t* q_aa = q_aa_flat + qs; const uint8_t* q_3d = q_3di_flat + qs;
+            const float* q_al = q_alpha_flat + qs; const float* q_bi = q_bias_flat + qs;
+            const uint8_t* t_aa = t_aa_flat + ts; const uint8_t* t_3d = t_3di_flat + ts;
+            const uint16_t* t_rvq = t_rvq_flat + ts;
+            const uint8_t* t_bi = has_tb ? (t_bias_flat + ts) : nullptr;
+            const _TokV2TbCtx tctx{
+                q_z_i8, q_phi_u8, q_tok_bias_u8,
+                t_p3_vq, t_tok_pq4, t_tok_bias_u8,
+                cb_i8, c256_f32, exp_prof_lut, phi_t_lut8,
+                w_tok, kappa_over_denom, psi_tok, ts
+            };
+
+            const bool single = (Lq <= TB_SINGLE);
+            const int32_t strip_rows = single ? Lq : TB_STRIP;
+            if (bt_strip.size() < (size_t)strip_rows * stride) bt_strip.resize((size_t)strip_rows * stride);
+
+            float best = 0.0f; int32_t bi = 0, bj = 0;
+            if (single) {
+                _fsw3_tb_forward_range(
+                    0, Lq, Lt, stride, qs_step, qs, q_aa, q_3d, q_al, q_bi, t_aa, t_3d, t_rvq, t_bi, has_tb,
+                    rvq_cb_T, b62_T, m3di, go, ge, fs, stop_pen, q_3di_prof_flat,
+                    ring_state.data(), bt_strip.data(), 0, nullptr, &best, &bi, &bj, &tctx
+                );
+            } else {
+                const size_t n_outer = (size_t)((Lq + TB_SUPER - 1) / TB_SUPER);
+                if (outer_ckpt.size() < n_outer * ring_floats) outer_ckpt.resize(n_outer * ring_floats);
+                _fsw3_tb_forward_range(
+                    0, Lq, Lt, stride, qs_step, qs, q_aa, q_3d, q_al, q_bi, t_aa, t_3d, t_rvq, t_bi, has_tb,
+                    rvq_cb_T, b62_T, m3di, go, ge, fs, stop_pen, q_3di_prof_flat,
+                    ring_state.data(), nullptr, TB_SUPER, outer_ckpt.data(), &best, &bi, &bj, &tctx
+                );
+            }
+
+            if (best <= 0.0f || bj == 0) {
+                if ((outer_ckpt.capacity() + inner_ckpt.capacity()) * sizeof(float) > (4ULL << 20)) {
+                    std::vector<float>().swap(outer_ckpt);
+                    std::vector<float>().swap(inner_ckpt);
+                    std::vector<uint8_t>().swap(bt_strip);
+                }
+                continue;
+            }
+
+            int32_t loaded_super = single ? 0 : -1;
+            int32_t loaded_strip = single ? 0 : -1;
+            int32_t strip_i0 = 0;
+
+            int32_t ci = bi, cj = bj, q_end = bi, t_end = bj - 1, q_start = bi, t_start = bj - 1;
+            int32_t alen = 0, n_id = 0, n_mm = 0, n_go = 0, n_fs = 0, state = 0;
+            while (ci >= 0 && cj >= 1) {
+                if (!single) {
+                    int32_t sup = ci / TB_SUPER;
+                    int32_t stp = (ci - sup * TB_SUPER) / TB_STRIP;
+                    if (sup != loaded_super) {
+                        int32_t sup_i0 = sup * TB_SUPER;
+                        int32_t sup_i1 = std::min(bi + 1, sup_i0 + TB_SUPER);
+                        size_t n_in = (size_t)((sup_i1 - sup_i0 + TB_STRIP - 1) / TB_STRIP);
+                        if (inner_ckpt.size() < n_in * ring_floats) inner_ckpt.resize(n_in * ring_floats);
+                        std::memcpy(ring_state.data(), outer_ckpt.data() + (size_t)sup * ring_floats, ring_floats * sizeof(float));
+                        _fsw3_tb_forward_range(
+                            sup_i0, sup_i1, cj, stride, qs_step, qs, q_aa, q_3d, q_al, q_bi, t_aa, t_3d, t_rvq, t_bi, has_tb,
+                            rvq_cb_T, b62_T, m3di, go, ge, fs, stop_pen, q_3di_prof_flat,
+                            ring_state.data(), nullptr, TB_STRIP, inner_ckpt.data(), nullptr, nullptr, nullptr, &tctx
+                        );
+                        loaded_super = sup;
+                        loaded_strip = -1;
+                    }
+                    if (stp != loaded_strip) {
+                        strip_i0 = sup * TB_SUPER + stp * TB_STRIP;
+                        int32_t strip_i1 = std::min(bi + 1, strip_i0 + TB_STRIP);
+                        std::memcpy(ring_state.data(), inner_ckpt.data() + (size_t)stp * ring_floats, ring_floats * sizeof(float));
+                        _fsw3_tb_forward_range(
+                            strip_i0, strip_i1, cj, stride, qs_step, qs, q_aa, q_3d, q_al, q_bi, t_aa, t_3d, t_rvq, t_bi, has_tb,
+                            rvq_cb_T, b62_T, m3di, go, ge, fs, stop_pen, q_3di_prof_flat,
+                            ring_state.data(), bt_strip.data(), 0, nullptr, nullptr, nullptr, nullptr, &tctx
+                        );
+                        loaded_strip = stp;
+                    }
+                }
+                uint8_t packed = bt_strip[(size_t)(ci - strip_i0) * stride + cj];
+                if (state == 0) {
+                    uint8_t code = packed & 0x07;
+                    if (code == 0) break;
+                    if (code <= 3) {
+                        q_start = ci; t_start = cj - 1; ++alen;
+                        if (q_aa[ci] == t_aa[cj - 1] && q_aa[ci] < 20) ++n_id; else ++n_mm;
+                        if (code == 2 || code == 3) { ++n_fs; ++n_go; }
+                        int32_t step_i = (code == 1) ? qs_step : ((code == 2) ? 2 : 4);
+                        if (ci < step_i || cj == 1) break;
+                        ci -= step_i; --cj;
+                    } else if (code == 4) { ++n_go; state = 4; }
+                    else { ++n_go; state = 5; }
+                } else if (state == 4) {
+                    q_start = ci; t_start = cj - 1; ++alen;
+                    bool keep_e = (packed & 0x08) != 0;
+                    if (cj <= 1) break;
+                    --cj; state = keep_e ? 4 : 0;
+                } else {
+                    q_start = ci; t_start = cj - 1; ++alen;
+                    bool keep_i = (packed & 0x10) != 0;
+                    if (ci < qs_step) break;
+                    ci -= qs_step; state = keep_i ? 5 : 0;
+                }
+            }
+            row[0] = q_start; row[1] = q_end; row[2] = t_start; row[3] = t_end;
+            row[4] = alen; row[5] = n_id; row[6] = n_mm; row[7] = n_go; row[8] = n_fs;
+
+            if ((outer_ckpt.capacity() + inner_ckpt.capacity()) * sizeof(float) > (4ULL << 20)) {
+                std::vector<float>().swap(outer_ckpt);
+                std::vector<float>().swap(inner_ckpt);
+                std::vector<uint8_t>().swap(bt_strip);
+            }
+        }
+    });
+}
+
+void fsw3_tok_v2_trace_box_columns_batch_cpp(
+    int32_t P,
+    const int32_t* pair_q_idx, const int32_t* pair_t_idx,
+    const int32_t* pair_q_off, const int32_t* pair_q_len,
+    const int32_t* pair_t_off, const int32_t* pair_t_len,
+    const int64_t* q_offsets, const uint8_t* q_aa_flat, const uint8_t* q_3di_flat,
+    const float* q_alpha_flat, const float* q_bias_flat,
+    const int8_t* q_3di_prof_flat,
+    const int8_t* q_z_i8, const uint8_t* q_phi_u8, const uint8_t* q_tok_bias_u8,
+    const int64_t* t_offsets, const uint8_t* t_aa_flat, const uint8_t* t_3di_flat,
+    const uint16_t* t_rvq_flat, const uint8_t* t_bias_flat,
+    const uint8_t* t_p3_vq, const uint32_t* t_tok_pq4, const uint8_t* t_tok_bias_u8,
+    const float* rvq_cb_T, const float* b62_T, const float* m3di,
+    const int8_t* cb_i8, const float* c256_f32, const float* exp_prof_lut, const float* phi_t_lut8,
+    float go, float ge, float fs, float stop_pen,
+    float w_tok, float kappa_over_denom, float psi_tok,
+    int32_t q_stride,
+    const int64_t* col_offsets, int32_t* out_counts, int32_t* out_qpos, int32_t* out_tpos
+) {
+    const int32_t qs_step = (q_stride == 1) ? 1 : 3;
+    const bool has_tb = (t_bias_flat != nullptr);
+    static constexpr int32_t TB_STRIP = 128;
+    static constexpr int32_t TB_SUPER = 4096;
+    static constexpr int32_t TB_SINGLE = 2048;
+
+    #pragma omp parallel
+    {
+        std::vector<float> ring_buf, l1_ckpts, l2_ckpts;
+        std::vector<uint8_t> bt_strip;
+
+        #pragma omp for schedule(dynamic, 16)
+        for (int32_t p = 0; p < P; ++p) {
+            out_counts[p] = 0;
+            const int32_t qi = pair_q_idx[p], ti = pair_t_idx[p];
+            const int64_t q_seq_s = q_offsets[qi], q_seq_e = q_offsets[qi + 1];
+            const int64_t t_seq_s = t_offsets[ti], t_seq_e = t_offsets[ti + 1];
+            const int32_t q_box_o = std::max<int32_t>(0, pair_q_off[p]);
+            const int32_t t_box_o = std::max<int32_t>(0, pair_t_off[p]);
+            const int64_t qs = q_seq_s + q_box_o;
+            const int64_t ts = t_seq_s + t_box_o;
+            if (qs >= q_seq_e || ts >= t_seq_e) continue;
+            const int32_t Lq = (int32_t)std::min<int64_t>(pair_q_len[p], q_seq_e - qs);
+            const int32_t Lt = (int32_t)std::min<int64_t>(pair_t_len[p], t_seq_e - ts);
+            const int64_t out_base = col_offsets[p];
+            const int32_t cap = (int32_t)(col_offsets[p + 1] - out_base);
+            if (Lq < qs_step || Lt <= 0 || cap <= 0) continue;
+
+            const uint8_t* q_aa = q_aa_flat + qs;
+            const uint8_t* q_3d = q_3di_flat + qs;
+            const float* q_al = q_alpha_flat + qs;
+            const float* q_bi = q_bias_flat + qs;
+            const uint8_t* t_aa = t_aa_flat + ts;
+            const uint8_t* t_3d = t_3di_flat + ts;
+            const uint16_t* t_rvq = t_rvq_flat + ts;
+            const uint8_t* t_bi = has_tb ? (t_bias_flat + ts) : nullptr;
+            const _TokV2TbCtx tctx{
+                q_z_i8, q_phi_u8, q_tok_bias_u8,
+                t_p3_vq, t_tok_pq4, t_tok_bias_u8,
+                cb_i8, c256_f32, exp_prof_lut, phi_t_lut8,
+                w_tok, kappa_over_denom, psi_tok, ts
+            };
+
+            const size_t stride = (size_t)Lt + 1;
+            const size_t ring_floats = 16 * stride;
+            if (ring_buf.size() < ring_floats) ring_buf.resize(ring_floats);
+            std::fill(ring_buf.begin(), ring_buf.begin() + 8 * stride, 0.0f);
+            std::fill(ring_buf.begin() + 8 * stride, ring_buf.begin() + ring_floats, -1e9f);
+
+            float best = 0.0f;
+            int32_t bi = 0, bj = 0;
+            int32_t n_written = 0;
+            int32_t* o_qp = out_qpos + out_base;
+            int32_t* o_tp = out_tpos + out_base;
+
+            if (Lq <= TB_SINGLE) {
+                const size_t need_bt = (size_t)Lq * stride;
+                if (bt_strip.size() < need_bt) bt_strip.resize(need_bt);
+                _fsw3_tb_forward_range(
+                    0, Lq, Lt, stride, qs_step, qs, q_aa, q_3d, q_al, q_bi,
+                    t_aa, t_3d, t_rvq, t_bi, has_tb, rvq_cb_T, b62_T, m3di,
+                    go, ge, fs, stop_pen, q_3di_prof_flat, ring_buf.data(),
+                    bt_strip.data(), 0, nullptr, &best, &bi, &bj, &tctx
+                );
+                if (best <= 0.0f || bj <= 0) continue;
+
+                int32_t ci = bi, cj = bj, state = 0;
+                while (ci >= 0 && cj > 0) {
+                    const uint8_t raw = bt_strip[(size_t)ci * stride + cj];
+                    const uint8_t h_code = raw & 0x07;
+                    if (state == 0) {
+                        if (h_code == 0) break;
+                        state = h_code;
+                    }
+                    if (state >= 1 && state <= 3) {
+                        const int step = (qs_step == 1) ? 1 : ((state == 1) ? 3 : ((state == 2) ? 2 : 4));
+                        if (n_written < cap) {
+                            o_qp[n_written] = q_box_o + ci;
+                            o_tp[n_written] = t_box_o + (cj - 1);
+                            ++n_written;
+                        }
+                        ci -= step; cj -= 1; state = 0;
+                    } else if (state == 4) {
+                        const bool ext = (raw & 0x08) != 0;
+                        cj -= 1;
+                        if (!ext) state = 0;
+                    } else {
+                        const int step = (qs_step == 1) ? 1 : 3;
+                        const bool ext = (raw & 0x10) != 0;
+                        ci -= step;
+                        if (!ext) state = 0;
+                    }
+                }
+            } else {
+                const int32_t n_l1 = (Lq + TB_SUPER - 1) / TB_SUPER;
+                if (l1_ckpts.size() < (size_t)n_l1 * ring_floats) l1_ckpts.resize((size_t)n_l1 * ring_floats);
+                _fsw3_tb_forward_range(
+                    0, Lq, Lt, stride, qs_step, qs, q_aa, q_3d, q_al, q_bi,
+                    t_aa, t_3d, t_rvq, t_bi, has_tb, rvq_cb_T, b62_T, m3di,
+                    go, ge, fs, stop_pen, q_3di_prof_flat, ring_buf.data(),
+                    nullptr, TB_SUPER, l1_ckpts.data(), &best, &bi, &bj, &tctx
+                );
+                if (best <= 0.0f || bj <= 0) continue;
+
+                constexpr int32_t MAX_L2 = TB_SUPER / TB_STRIP;
+                if (l2_ckpts.size() < (size_t)MAX_L2 * ring_floats) l2_ckpts.resize((size_t)MAX_L2 * ring_floats);
+                if (bt_strip.size() < (size_t)TB_STRIP * stride) bt_strip.resize((size_t)TB_STRIP * stride);
+
+                int32_t cur_s1 = -1, cur_s2 = -1;
+                int32_t ci = bi, cj = bj, state = 0;
+                while (ci >= 0 && cj > 0) {
+                    const int32_t s1 = ci / TB_SUPER;
+                    const int32_t s1_begin = s1 * TB_SUPER;
+                    const int32_t s1_end = std::min(Lq, s1_begin + TB_SUPER);
+                    if (s1 != cur_s1) {
+                        std::memcpy(ring_buf.data(), l1_ckpts.data() + (size_t)s1 * ring_floats, ring_floats * sizeof(float));
+                        _fsw3_tb_forward_range(
+                            s1_begin, s1_end, Lt, stride, qs_step, qs, q_aa, q_3d, q_al, q_bi,
+                            t_aa, t_3d, t_rvq, t_bi, has_tb, rvq_cb_T, b62_T, m3di,
+                            go, ge, fs, stop_pen, q_3di_prof_flat, ring_buf.data(),
+                            nullptr, TB_STRIP, l2_ckpts.data(), nullptr, nullptr, nullptr, &tctx
+                        );
+                        cur_s1 = s1; cur_s2 = -1;
+                    }
+                    const int32_t s2 = (ci - s1_begin) / TB_STRIP;
+                    const int32_t s2_begin = s1_begin + s2 * TB_STRIP;
+                    const int32_t s2_end = std::min(s1_end, s2_begin + TB_STRIP);
+                    if (s2 != cur_s2) {
+                        std::memcpy(ring_buf.data(), l2_ckpts.data() + (size_t)s2 * ring_floats, ring_floats * sizeof(float));
+                        _fsw3_tb_forward_range(
+                            s2_begin, s2_end, Lt, stride, qs_step, qs, q_aa, q_3d, q_al, q_bi,
+                            t_aa, t_3d, t_rvq, t_bi, has_tb, rvq_cb_T, b62_T, m3di,
+                            go, ge, fs, stop_pen, q_3di_prof_flat, ring_buf.data(),
+                            bt_strip.data(), 0, nullptr, nullptr, nullptr, nullptr, &tctx
+                        );
+                        cur_s2 = s2;
+                    }
+                    const uint8_t raw = bt_strip[(size_t)(ci - s2_begin) * stride + cj];
+                    const uint8_t h_code = raw & 0x07;
+                    if (state == 0) {
+                        if (h_code == 0) break;
+                        state = h_code;
+                    }
+                    if (state >= 1 && state <= 3) {
+                        const int step = (qs_step == 1) ? 1 : ((state == 1) ? 3 : ((state == 2) ? 2 : 4));
+                        if (n_written < cap) {
+                            o_qp[n_written] = q_box_o + ci;
+                            o_tp[n_written] = t_box_o + (cj - 1);
+                            ++n_written;
+                        }
+                        ci -= step; cj -= 1; state = 0;
+                    } else if (state == 4) {
+                        const bool ext = (raw & 0x08) != 0;
+                        cj -= 1;
+                        if (!ext) state = 0;
+                    } else {
+                        const int step = (qs_step == 1) ? 1 : 3;
+                        const bool ext = (raw & 0x10) != 0;
+                        ci -= step;
+                        if (!ext) state = 0;
+                    }
+                }
+            }
+            for (int32_t a = 0, b = n_written - 1; a < b; ++a, --b) {
+                std::swap(o_qp[a], o_qp[b]);
+                std::swap(o_tp[a], o_tp[b]);
+            }
+            out_counts[p] = n_written;
+        }
+    }
 }
 
 } // extern "C"

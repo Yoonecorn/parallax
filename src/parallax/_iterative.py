@@ -443,6 +443,7 @@ def _run_box_tracebacks_by_block(
     q_gpu: dict | None = None,
     use_gpu: bool = False,
     return_columns: bool = False,
+    q_tok_p3: dict | None = None,
 ) -> tuple[dict, list] | _ProfileColumns:
     """Run GPU/C++ box-column traceback per block with ONE vectorized flat gather per block (zero per-box allocs)."""
     tconf_sq_f32 = ((_TCONF_SQRT_LUT.astype(np.float64)) ** 2).astype(np.float32)
@@ -460,6 +461,8 @@ def _run_box_tracebacks_by_block(
         cpp_res = None
         if use_gpu and q_gpu is not None:
             if t_gpu_b is not None:
+                if getattr(blk, 'has_tok_store', False):
+                    t_gpu_b = {**t_gpu_b, '_host_tok': ha}
                 set_rvq_conf_lut(rvq_lut, device=dev_b)
                 cpp_res = fsw3_trace_box_columns_batch_cuda(
                     pq_b, pt_b, pqo_b, pql_b, pto_b, ptl_b,
@@ -485,6 +488,8 @@ def _run_box_tracebacks_by_block(
                 models.rvq_cb, BLOSUM62_NATS, MAT3DI_NATS,
                 go_j, ge_j, fs_j, stop_pen,
                 q_stride=q_stride, q_3di_prof_flat=q_prof_cur,
+                q_tok_p3=(q_tok_p3 if q_tok_p3 is not None else (q_gpu.get('_host_tok') if q_gpu is not None else None)),
+                t_tok_p3=(ha if getattr(blk, 'has_tok_store', False) else None),
             )
         t_off = ha["t_offsets"]
         t_aa_all = ha["t_aa"]
@@ -812,6 +817,7 @@ def build_blastp_round_profiles_columnar(
     use_gpu: bool = False,
     use_dense_prefilter: bool = True,
     requests=None,
+    q_tok_p3: dict | None = None,
 ) -> dict | None:
     """OpenMP C++ accelerated, per-locus isolated blastp Pass-2 profile builder (excluding seed targets from Pass-2 DP!)."""
     Nq = len(q_names_all)
@@ -980,7 +986,7 @@ def build_blastp_round_profiles_columnar(
             result = _run_box_tracebacks_by_block(
                 boxes, idx, models, s_offsets_orig, q_aa_orig, q_3di_cur, q_alpha_orig, q_bias_cur, q_prof_cur,
                 CALIBRATED_GO_J, CALIBRATED_GE_J, 500.0, _BLASTP_STOP_PEN, 1, rvq_lut,
-                q_gpu=q_gpu, use_gpu=use_gpu, return_columns=linear,
+                q_gpu=q_gpu, use_gpu=use_gpu, return_columns=linear, q_tok_p3=q_tok_p3,
             )
             if pending is not None:
                 pending.result()
@@ -1332,6 +1338,10 @@ def build_blastx_round_profiles(
     act_conf_flat = np.empty(tot_act_nt, dtype=np.float32)
     act_enc_mask = np.empty(tot_act_nt, dtype=np.uint8)
     act_upd_mask = np.zeros(tot_act_nt, dtype=np.uint8)
+    q_tok_0 = qdata_orig.get("_q_tok_p3")
+    _tm_bx_r = getattr(models, "tok_manifold", None) if q_tok_0 is not None else None
+    act_z_i8 = np.zeros((tot_act_nt, 64), dtype=np.int8) if q_tok_0 is not None else None
+    act_tok_enc_mask = np.empty(tot_act_nt, dtype=np.uint8) if q_tok_0 is not None else None
 
     for ai, qi, _, _, _ in query_plans:
         for sb in (0, 1):
@@ -1343,6 +1353,9 @@ def build_blastx_round_profiles(
             act_prof_flat[as0:as1] = q_prof_0[ss0:ss1]
             act_conf_flat[as0:as1] = q_conf_0[ss0:ss1]
             act_enc_mask[as0:as1] = q_enc_0[ss0:ss1]
+            if act_z_i8 is not None and act_tok_enc_mask is not None:
+                act_z_i8[as0:as1] = q_tok_0["q_z_i8"][ss0:ss1]
+                act_tok_enc_mask[as0:as1] = q_enc_0[ss0:ss1]
 
     q_3di_base = q_3di_0
     q_prof_base = q_prof_0
@@ -1351,6 +1364,7 @@ def build_blastx_round_profiles(
     q_alpha_rep = None
     q_bias_rep = None
     q_gpu_rep = None
+    q_tok_rep = None
     base_copied = False
     can_repair = (
         q_prof_0 is not None
@@ -1364,7 +1378,7 @@ def build_blastx_round_profiles(
         traced, pools = _run_box_tracebacks_by_block(
             boxes, idx, models, s_off_0, q_aa_0, q_3di_cur, q_alpha_orig, q_bias_cur, q_prof_cur,
             CALIBRATED_GO_J, CALIBRATED_GE_J, CALIBRATED_FS_J, CALIBRATED_STOP_PEN, 3, rvq_lut_bx,
-            q_gpu=q_gpu, use_gpu=use_gpu,
+            q_gpu=q_gpu, use_gpu=use_gpu, q_tok_p3=q_tok_0,
         )
         wave_rep_pos: dict[int, np.ndarray] = {}
 
@@ -1418,10 +1432,15 @@ def build_blastx_round_profiles(
                     torch.cuda.empty_cache()
                 runner = models.acquire_runner() if lazy_loaded else models.runner
                 rep_seqs = [it_r[5] for it_r in rep_candidates]
+                _rep_tok_out: dict = {}
+                _use_tm_rep = (_tm_bx_r is not None and _tm_bx_r.supports_runner(runner))
+                _rep_tok_kw = {"tok_manifold": _tm_bx_r, "tok_out": _rep_tok_out, "need_tok_query_z": True} if _use_tm_rep else {}
                 s3_r, _, cf_r, _, _, prof_r = runner.encode_aa_list(
                     rep_seqs, need_pssm=False, need_pooled=False,
                     need_3di_prof=True, need_top2_conf=True, single_seq_batches=True,
+                    **_rep_tok_kw,
                 )
+                rep_z_list = _rep_tok_out.get("z_i8") if _use_tm_rep else None
                 if lazy_loaded:
                     models.runner = None
                     del runner
@@ -1433,7 +1452,7 @@ def build_blastx_round_profiles(
                     cf_new = cf_r[k_r]
                     if float(np.mean(cf_new)) <= cf_bar:
                         continue
-                    accepted_rep.append((ai_f, qi_f, sb_f, kept_ids_f, st_qpos, s3_r[k_r], cf_new, prof_r[k_r]))
+                    accepted_rep.append((ai_f, qi_f, sb_f, kept_ids_f, st_qpos, s3_r[k_r], cf_new, prof_r[k_r], rep_z_list[k_r] if rep_z_list is not None else None))
 
                 if accepted_rep:
                     if not base_copied:
@@ -1444,6 +1463,13 @@ def build_blastx_round_profiles(
                         q_alpha_rep = q_alpha_orig.copy()
                         q_bias_rep = q_bias_cur.copy()
                         base_copied = True
+                        if q_tok_0 is not None:
+                            q_tok_rep = {
+                                **q_tok_0,
+                                "q_z_i8": q_tok_0["q_z_i8"].copy(),
+                                "q_phi_u8": q_tok_0["q_phi_u8"].copy(),
+                                "q_tok_bias_u8": q_tok_0["q_tok_bias_u8"].copy(),
+                            }
                         if use_gpu and q_gpu is not None:
                             import torch
                             q_gpu_rep = {
@@ -1453,9 +1479,14 @@ def build_blastx_round_profiles(
                                 "q_alpha": q_gpu["q_alpha"].clone(),
                                 "q_bias": q_gpu["q_bias"].clone(),
                             }
+                            if q_tok_rep is not None and "q_z_i8" in q_gpu:
+                                q_gpu_rep["q_z_i8"] = q_gpu["q_z_i8"].clone()
+                                q_gpu_rep["q_phi_u8"] = q_gpu["q_phi_u8"].clone()
+                                q_gpu_rep["q_tok_bias_u8"] = q_gpu["q_tok_bias_u8"].clone()
+                                q_gpu_rep["_host_tok"] = q_tok_rep
                     dirty_osis: set[int] = set()
                     retrace_ai_his: set[tuple[int, int]] = set()
-                    for ai_f, qi_f, sb_f, kept_ids_f, st_qpos, s3_k, cf_k, pr_k in accepted_rep:
+                    for ai_f, qi_f, sb_f, kept_ids_f, st_qpos, s3_k, cf_k, pr_k, z_k in accepted_rep:
                         osi_f = (qi_f << 1) | sb_f
                         nsi_f = (ai_f << 1) | sb_f
                         ss0_f = int(s_off_0[osi_f])
@@ -1474,6 +1505,10 @@ def build_blastx_round_profiles(
                         act_prof_flat[a_pos] = pr_k
                         act_conf_flat[a_pos] = cf_k
                         act_enc_mask[a_pos] = 1
+                        if z_k is not None and q_tok_rep is not None and act_z_i8 is not None and act_tok_enc_mask is not None:
+                            q_tok_rep["q_z_i8"][g_pos] = z_k
+                            act_z_i8[a_pos] = z_k
+                            act_tok_enc_mask[a_pos] = 1
                         dirty_osis.add(osi_f)
                         prev_rp = wave_rep_pos.get(nsi_f)
                         wave_rep_pos[nsi_f] = st_qpos if prev_rp is None else np.unique(np.concatenate([prev_rp, st_qpos]))
@@ -1488,6 +1523,13 @@ def build_blastx_round_profiles(
                             q_stride=3, q_3di_prof_flat=q_prof_base[ss0_d:ss1_d],
                         )
                         q_bias_rep[ss0_d:ss1_d] = q_enc_base[ss0_d:ss1_d].astype(np.float32) * sub_b
+                        if q_tok_rep is not None and _tm_bx_r is not None:
+                            sub_tok = _tm_bx_r.build_query_buffers(
+                                sub_off, q_aa_0[ss0_d:ss1_d], q_conf_base[ss0_d:ss1_d],
+                                q_tok_rep["q_z_i8"][ss0_d:ss1_d], _cc_r, q_stride=3, q_enc_mask=q_enc_base[ss0_d:ss1_d],
+                            )
+                            q_tok_rep["q_phi_u8"][ss0_d:ss1_d] = sub_tok["q_phi_u8"]
+                            q_tok_rep["q_tok_bias_u8"][ss0_d:ss1_d] = sub_tok["q_tok_bias_u8"]
                         if q_gpu_rep is not None:
                             import torch
                             dev_g = q_gpu_rep["q_3di"].device
@@ -1495,6 +1537,10 @@ def build_blastx_round_profiles(
                             q_gpu_rep["q_3di_prof"][ss0_d:ss1_d].copy_(torch.from_numpy(q_prof_base[ss0_d:ss1_d]).to(dev_g))
                             q_gpu_rep["q_alpha"][ss0_d:ss1_d].copy_(torch.from_numpy(q_alpha_rep[ss0_d:ss1_d]).to(dev_g))
                             q_gpu_rep["q_bias"][ss0_d:ss1_d].copy_(torch.from_numpy(q_bias_rep[ss0_d:ss1_d]).to(dev_g))
+                            if q_tok_rep is not None and "q_z_i8" in q_gpu_rep:
+                                q_gpu_rep["q_z_i8"][ss0_d:ss1_d].copy_(torch.from_numpy(q_tok_rep["q_z_i8"][ss0_d:ss1_d]).to(dev_g))
+                                q_gpu_rep["q_phi_u8"][ss0_d:ss1_d].copy_(torch.from_numpy(q_tok_rep["q_phi_u8"][ss0_d:ss1_d]).to(dev_g))
+                                q_gpu_rep["q_tok_bias_u8"][ss0_d:ss1_d].copy_(torch.from_numpy(q_tok_rep["q_tok_bias_u8"][ss0_d:ss1_d]).to(dev_g))
 
                     sub_boxes_by_bi: dict[int, list[tuple]] = {}
                     for bi_k, blist in boxes.items():
@@ -1506,7 +1552,7 @@ def build_blastx_round_profiles(
                             sub_boxes_by_bi, idx, models,
                             s_off_0, q_aa_0, q_3di_base, q_alpha_rep, q_bias_rep, q_prof_base,
                             CALIBRATED_GO_J, CALIBRATED_GE_J, CALIBRATED_FS_J, CALIBRATED_STOP_PEN, 3, rvq_lut_bx,
-                            q_gpu=q_gpu_rep, use_gpu=use_gpu,
+                            q_gpu=q_gpu_rep, use_gpu=use_gpu, q_tok_p3=(q_tok_rep if q_tok_rep is not None else q_tok_0),
                         )
                         base_p_off = len(pools)
                         pools.extend(fp_rep)
@@ -1593,6 +1639,11 @@ def build_blastx_round_profiles(
     if not act_win_si:
         return None
 
+    act_q_tok = None
+    if act_z_i8 is not None and act_tok_enc_mask is not None and _tm_bx_r is not None and tot_act_nt > 0:
+        act_q_tok = _tm_bx_r.build_query_buffers(
+            s_off_act, act_aa_flat, act_conf_flat, act_z_i8, _cc_r, q_stride=3, q_enc_mask=act_tok_enc_mask,
+        )
     qdata_act = {
         "q_names": act_q_names,
         "q_nt_lens": np.array(act_q_nt_lens, dtype=np.int32),
@@ -1609,6 +1660,8 @@ def build_blastx_round_profiles(
         "win_pooled": np.stack(act_win_pool_list, axis=0) if act_win_pool_list else np.empty((0, 3, 1), dtype=np.float32),
         "win_frame_conf": np.stack(act_win_fconf_list, axis=0) if act_win_fconf_list else np.empty((0, 3), dtype=np.float32),
     }
+    if act_q_tok is not None:
+        qdata_act["_q_tok_p3"] = act_q_tok
 
     # Per-locus whitened Fisher-Rao seed-barycenter candidate retrieval for active blastx windows
     bx_bary_seeds: list[list[tuple[int, int, float]]] = []
