@@ -274,6 +274,97 @@ class _Projection(_layers.Linear):
         return y.view(*x.shape[:-1], self.out_features)
 
 
+
+def _restore(codes, scale_bits):
+    # Each signed byte times one half-precision scale fits exactly in
+    # FP32. Promote by the scale, and round once, directly into BF16.
+    # The output is the only full projection allocated here.
+    scale = scale_bits.view(torch.float16).float().view(-1, 1)
+    shape = (len(scale), -1)
+    weight = torch.empty_like(codes, dtype=torch.bfloat16)
+    torch.mul(codes.view(shape), scale, out=weight.view(shape))
+    return weight
+
+
+class _GroupProjection(_Projection):
+    """Inference-only Linear; retain the lossless integer representation."""
+    def __init__(self, codes, scale_bits):
+        nn.Module.__init__(self)
+        self.out_features, self.in_features = codes.shape
+        self.register_buffer('codes', codes)
+        # Preserve FP16, including subnormals, across Module.to(dtype=...).
+        self.register_buffer('scale_bits', scale_bits)
+        self.bias = None
+
+    @property
+    def weight(self):
+        return _restore(self.codes, self.scale_bits)
+
+
+def _projection_t(weights):
+    if isinstance(weights, tuple):
+        return _restore(*weights).t()
+    return weights
+
+
+def group_projections(encoder, checkpoint, device, ordinary):
+    """Store complete, ordinary grouped inference matrices in four contiguous views.
+
+    Keep the Q, K and V rows adjacent so attention still uses one GEMM. No
+    approximation is made here; other formats follow the original loader.
+    """
+    if (not isinstance(encoder, RelativeEncoder) or not isinstance(checkpoint, dict)
+            or checkpoint.get('_format') != 'int8_group_v1'
+            or (torch.cuda.is_available() and torch.cuda.is_current_stream_capturing())):
+        return checkpoint
+    group = int(checkpoint.get('group_size', 0))
+    weights, scales = checkpoint['weights'], checkpoint.get('scales', {})
+    if group <= 0 or not isinstance(weights, dict) or not isinstance(scales, dict):
+        return checkpoint
+    plan = []
+    for i, blk in enumerate(encoder.encoder.block):
+        prefix = f'backbone.encoder.block.{i}.layer.'
+        for layer, parent, names, attr in (
+            ('0.SelfAttention.', blk.layer[0].SelfAttention, ('q', 'k', 'v'), '_w_qkv_t'),
+            ('0.SelfAttention.', blk.layer[0].SelfAttention, ('o',), '_o_wt'),
+            ('1.DenseReluDense.', blk.layer[1].DenseReluDense, ('wi',), '_wi_wt'),
+            ('1.DenseReluDense.', blk.layer[1].DenseReluDense, ('wo',), '_wo_wt'),
+        ):
+            for name in names:
+                sub = prefix + layer + name + '.'
+                key = sub + 'weight'
+                if (sub + 'codes' in weights or sub + 'scale_bits' in weights
+                        or sub + 'codes' in scales or sub + 'scale_bits' in scales
+                        or not ordinary(key, weights.get(key), scales.get(key), group)
+                        or weights[key].shape != getattr(parent, name).weight.shape):
+                    return checkpoint
+            plan.append((blk, parent, names, prefix + layer, attr))
+    packed = weights.copy()
+    n = sum(weights[prefix + name + '.weight'].numel()
+            for _, _, names, prefix, _ in plan for name in names)
+    data = torch.empty(n, dtype=torch.int8, device=device)
+    bits = torch.empty(n // group, dtype=torch.int16, device=device)
+    cursor = 0
+    for blk, parent, names, prefix, attr in plan:
+        start = cursor
+        for name in names:
+            sub = prefix + name + '.'
+            raw = packed.pop(sub + 'weight')
+            scale = scales[sub + 'weight']
+            end = cursor + raw.numel()
+            w = data[cursor:end].view_as(raw)
+            s = bits[cursor // group:end // group].view_as(scale)
+            w.copy_(raw, non_blocking=True)
+            s.copy_(scale.view(torch.int16), non_blocking=True)
+            setattr(parent, name, _GroupProjection(w, s))
+            packed[sub + 'codes'] = w
+            packed[sub + 'scale_bits'] = s
+            cursor = end
+        columns = w.shape[1]
+        setattr(blk, attr, (data[start:cursor].view(-1, columns), bits[start // group:cursor // group]))
+    return dict(checkpoint, weights=packed)
+
+
 def _block_size(words):
     return ((words + 127) // 128) * 128
 
@@ -551,6 +642,8 @@ class RelativeEncoder(nn.Module):
         for blk in self.encoder.block:
             att, ff = blk.layer
             p, up = att.SelfAttention, ff.DenseReluDense
+            if isinstance(p.q, _GroupProjection):
+                continue
             # Pack Q, K, V into one contiguous buffer and alias p.q/k/v.weight.data directly onto its slices:
             # 0.00 GB extra weight VRAM, 100% bitwise-identical stock forward(), and 1 fused QKV GEMM!
             z_q = int(p.q.weight.shape[0])
@@ -678,7 +771,7 @@ class RelativeEncoder(nn.Module):
         for blk in self.encoder.block:
             att, ff = blk.layer
             v = att.layer_norm(x).view(M, D)
-            torch.mm(v, blk._w_qkv_t, out=qkv)
+            torch.mm(v, _projection_t(blk._w_qkv_t), out=qkv)
             qv = qkv.view(B, L, 3, H, D_KV)
             h = F.scaled_dot_product_attention(
                 qv[:, :, 0].transpose(1, 2),
@@ -686,11 +779,11 @@ class RelativeEncoder(nn.Module):
                 qv[:, :, 2].transpose(1, 2),
                 attn_mask=bias, dropout_p=0.0, scale=1.0, is_causal=False,
             ).transpose(1, 2).contiguous().view(M, Z)
-            torch.addmm(x_2d, h, blk._o_wt, out=x_2d)
+            torch.addmm(x_2d, h, _projection_t(blk._o_wt), out=x_2d)
             v2 = ff.layer_norm(x).view(M, D)
-            torch.mm(v2, blk._wi_wt, out=h_ff)
+            torch.mm(v2, _projection_t(blk._wi_wt), out=h_ff)
             F.relu_(h_ff)
-            torch.addmm(x_2d, h_ff, blk._wo_wt, out=x_2d)
+            torch.addmm(x_2d, h_ff, _projection_t(blk._wo_wt), out=x_2d)
         return SimpleNamespace(last_hidden_state=self.encoder.final_layer_norm(x))
 
     def _toeplitz_rel_bias_1d(self, max_len: int, device: torch.device) -> torch.Tensor:
@@ -802,7 +895,7 @@ class RelativeEncoder(nn.Module):
             for blk in self.encoder.block:
                 att, ff = blk.layer
                 v = att.layer_norm(x, packed=True)
-                qkvp(v, blk._w_qkv_t, qkv)
+                qkvp(v, _projection_t(blk._w_qkv_t), qkv)
                 kern[grid](
                     qkv, bias_1d, cu_seqlens_i32, seqlens_i32, attn_out,
                     qkv.stride(0), attn_out.stride(0), bias_1d.stride(0), int(max_seqlen),
@@ -815,12 +908,12 @@ class RelativeEncoder(nn.Module):
                 # T5 rounds each projection to BF16 before adding the residual.
                 # A nonzero beta in cuBLASLt may instead add it in FP32. Use
                 # the dead normalized inputs as the two product destinations.
-                op(attn_out, blk._o_wt, v)
+                op(attn_out, _projection_t(blk._o_wt), v)
                 x.add_(v)
                 del v
                 v2 = ff.layer_norm(x, packed=True)
-                wip(v2, blk._wi_wt, h_ff)
-                wop(h_ff, blk._wo_wt, v2)
+                wip(v2, _projection_t(blk._wi_wt), h_ff)
+                wop(h_ff, _projection_t(blk._wo_wt), v2)
                 x.add_(v2)
                 del v2
         return self.encoder.final_layer_norm(x, packed=True)[:real_tokens]

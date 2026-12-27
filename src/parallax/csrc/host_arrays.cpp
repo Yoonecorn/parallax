@@ -18,7 +18,7 @@ using i8 = int8_t;
 using i32 = int32_t;
 using i64 = int64_t;
 
-extern "C" i32 parallax_arrays_abi_version() { return 8; }
+extern "C" i32 parallax_arrays_abi_version() { return 9; }
 
 extern "C" void two_strand(i64 n, const u8* dna, const u8* map, const u8* complement,
                            const u8* c2aa, int unknown, u8* fc, u8* fa, u8* rc, u8* ra) {
@@ -2368,4 +2368,344 @@ extern "C" int parallax_merge_lists(
         }
     }
     return !failed;
+}
+
+extern "C" int gather_aligned_dual_columns(
+    i64 n, i64 nt, i64 capacity, const i64* offsets, const u8* aa, const u8* state,
+    const float* confidence, const u8* vq_arr, const i32* pq4_arr,
+    const i32* target, const i64* source, const i64* dest,
+    const i32* q, const i32* t,
+    i32* qp, u8* ta, u8* ts, float* tc, u8* tvq, i32* tpq4, u8* thts
+) {
+    int failed = 0;
+    const bool has_tok = (vq_arr != nullptr && pq4_arr != nullptr);
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) reduction(|:failed)
+#endif
+    for (i64 s = 0; s < n; ++s) {
+        const i64 j = target[s], count = dest[s + 1] - dest[s];
+        if (j < 0 || j >= nt || source[s] < 0 || count < 0 || source[s] > capacity - count) {
+            failed = 1; continue;
+        }
+        const i64 base = offsets[j], size = offsets[j + 1] - base;
+        for (i64 k = 0; k < count; ++k) {
+            const i64 a = source[s] + k, b = dest[s] + k, pos = t[a];
+            if (pos < 0 || pos >= size) { failed = 1; break; }
+            const i64 gpos = base + pos;
+            const u8 v = state[gpos];
+            qp[b] = q[a];
+            ta[b] = aa[gpos];
+            ts[b] = v & 31u;
+            tc[b] = confidence[v >> 5];
+            tvq[b] = has_tok ? vq_arr[gpos] : (v & 31u);
+            tpq4[b] = has_tok ? pq4_arr[gpos] : 0;
+            thts[b] = has_tok ? 1u : 0u;
+        }
+    }
+    return failed;
+}
+
+extern "C" void henikoff_dual_profiles_batch_cpp(
+    i32 n_jobs,
+    const i64* job_q_base,
+    const i32* job_q_len,
+    const i64* job_out_base,
+    const i32* job_seed_off,
+    const i64* seed_col_off,
+    const i32* col_qp,
+    const u8*  col_ta,
+    const u8*  col_ts,
+    const float* col_cp,
+    const float* col_tc,
+    const u8*  col_vq,
+    const i32* col_pq4,
+    const u8*  col_hts,
+    const u8*  q_aa_flat,
+    const u8*  q_3di_flat,
+    const i8*  q_prof_flat,
+    const float* q_conf_flat,
+    const i8*  q_z_flat,
+    const u8*  q_tok_enc_flat,
+    const u8*  rep_mask_flat,
+    const double* exp_beta_m3di,
+    const float* c256_f32,
+    const float* pq_cb_f32,
+    double beta,
+    double prof_scale,
+    double mu_conf_rev,
+    double c_cal_val,
+    u8* out_3di_flat,
+    i8* out_prof_flat,
+    float* out_conf_flat,
+    u8* out_upd_mask,
+    i8* out_z_flat,
+    float* out_tok_conf_flat,
+    u8* out_tok_enc_flat
+) {
+    if (n_jobs <= 0) return;
+    const double inv_beta = 1.0 / beta;
+    const double inv_ps = 1.0 / prof_scale;
+    const bool do_tok = (q_z_flat != nullptr && out_z_flat != nullptr && pq_cb_f32 != nullptr);
+    const bool has_c256 = (c256_f32 != nullptr && col_vq != nullptr && col_hts != nullptr);
+    const double denom_phi = std::max(0.05, c_cal_val - mu_conf_rev);
+
+#ifdef _OPENMP
+    #pragma omp parallel
+#endif
+    {
+        std::vector<i32> col_map;
+        std::vector<i32> act_cols;
+        std::vector<i32> aa_cnt;
+        std::vector<double> inv_k_aa;
+        std::vector<double> uh_seq;
+        std::vector<double> fam_sum;
+        std::vector<double> fam_tc;
+        std::vector<double> state_w;
+        std::vector<double> fam_tok_sum;
+        std::vector<double> fam_phi_sum;
+        std::vector<double> r_vec_acc;
+
+#ifdef _OPENMP
+        #pragma omp for schedule(dynamic, 4)
+#endif
+        for (i32 ji = 0; ji < n_jobs; ++ji) {
+            const i64 qb = job_q_base[ji];
+            const i32 Lq = job_q_len[ji];
+            const i64 ob = job_out_base[ji];
+            if (Lq <= 0) continue;
+
+            std::memcpy(out_3di_flat + ob, q_3di_flat + qb, (size_t)Lq);
+            std::memcpy(out_prof_flat + ob * 20, q_prof_flat + qb * 20, (size_t)Lq * 20);
+            std::memcpy(out_conf_flat + ob, q_conf_flat + qb, (size_t)Lq * sizeof(float));
+            if (out_upd_mask != nullptr) std::memset(out_upd_mask + ob, 0, (size_t)Lq);
+            if (do_tok) {
+                if (rep_mask_flat == nullptr) {
+                    std::memcpy(out_z_flat + ob * 64, q_z_flat + qb * 64, (size_t)Lq * 64);
+                } else {
+                    for (i32 p = 0; p < Lq; ++p) {
+                        if (!rep_mask_flat[ob + p]) {
+                            std::memcpy(out_z_flat + (ob + p) * 64, q_z_flat + (qb + p) * 64, 64);
+                        }
+                    }
+                }
+                if (out_tok_conf_flat != nullptr) {
+                    std::memcpy(out_tok_conf_flat + ob, q_conf_flat + qb, (size_t)Lq * sizeof(float));
+                }
+            }
+
+            const i32 s_lo = job_seed_off[ji], s_hi = job_seed_off[ji + 1];
+            const i32 M_s = s_hi - s_lo;
+            if (M_s <= 0) continue;
+
+            if ((i32)col_map.size() < Lq) col_map.assign((size_t)Lq, -1);
+            act_cols.clear();
+
+            for (i32 si = s_lo; si < s_hi; ++si) {
+                const i64 c0 = seed_col_off[si], c1 = seed_col_off[si + 1];
+                for (i64 k = c0; k < c1; ++k) {
+                    const i32 qp = col_qp[k];
+                    if (qp >= 0 && qp < Lq && col_ta[k] < 20 && col_ts[k] < 20 && col_cp[k] > 1e-6f && q_aa_flat[qb + qp] < 20) {
+                        if (col_map[qp] == -1) {
+                            col_map[qp] = 1;
+                            act_cols.push_back(qp);
+                        }
+                    }
+                }
+            }
+            const i32 C = (i32)act_cols.size();
+            if (C == 0) continue;
+            std::sort(act_cols.begin(), act_cols.end());
+            for (i32 ci = 0; ci < C; ++ci) col_map[act_cols[ci]] = ci;
+
+            aa_cnt.assign((size_t)C * 20, 0);
+            for (i32 ci = 0; ci < C; ++ci) {
+                const int qa = (int)q_aa_flat[qb + act_cols[ci]];
+                if (qa < 20) aa_cnt[(size_t)ci * 20 + qa] += 1;
+            }
+            for (i32 si = s_lo; si < s_hi; ++si) {
+                const i64 c0 = seed_col_off[si], c1 = seed_col_off[si + 1];
+                for (i64 k = c0; k < c1; ++k) {
+                    const i32 qp = col_qp[k];
+                    if (qp >= 0 && qp < Lq && col_ta[k] < 20 && col_ts[k] < 20 && col_cp[k] > 1e-6f && q_aa_flat[qb + qp] < 20) {
+                        const i32 ci = col_map[qp];
+                        if (ci >= 0) aa_cnt[(size_t)ci * 20 + (int)col_ta[k]] += 1;
+                    }
+                }
+            }
+
+            inv_k_aa.resize((size_t)C);
+            double u0_sum = 0.0;
+            for (i32 ci = 0; ci < C; ++ci) {
+                int k_distinct = 0;
+                const i32* cnt_r = aa_cnt.data() + (size_t)ci * 20;
+                for (int a = 0; a < 20; ++a) if (cnt_r[a] > 0) ++k_distinct;
+                const double inv_k = 1.0 / (double)max(1, k_distinct);
+                inv_k_aa[ci] = inv_k;
+                const int qa = (int)q_aa_flat[qb + act_cols[ci]];
+                const int cq = (qa < 20) ? max(1, cnt_r[qa]) : 1;
+                u0_sum += inv_k / (double)cq;
+            }
+            const double u0_seq = u0_sum / (double)C;
+
+            uh_seq.assign((size_t)M_s, 0.0);
+            for (i32 mi = 0; mi < M_s; ++mi) {
+                const i64 c0 = seed_col_off[s_lo + mi], c1 = seed_col_off[s_lo + mi + 1];
+                double s_w = 0.0;
+                i32 n_c = 0;
+                for (i64 k = c0; k < c1; ++k) {
+                    const i32 qp = col_qp[k];
+                    if (qp >= 0 && qp < Lq && col_ta[k] < 20 && col_ts[k] < 20 && col_cp[k] > 1e-6f && q_aa_flat[qb + qp] < 20) {
+                        const i32 ci = col_map[qp];
+                        if (ci >= 0) {
+                            const int ch = max(1, aa_cnt[(size_t)ci * 20 + (int)col_ta[k]]);
+                            s_w += inv_k_aa[ci] / (double)ch;
+                            ++n_c;
+                        }
+                    }
+                }
+                if (n_c > 0) uh_seq[mi] = s_w / (double)n_c;
+            }
+
+            fam_sum.assign((size_t)C, 0.0);
+            fam_tc.assign((size_t)C, 0.0);
+            state_w.assign((size_t)C * 20, 0.0);
+            if (do_tok) {
+                fam_tok_sum.assign((size_t)C, 0.0);
+                fam_phi_sum.assign((size_t)C, 0.0);
+                r_vec_acc.assign((size_t)C * 64, 0.0);
+            }
+
+            for (i32 mi = 0; mi < M_s; ++mi) {
+                const double uh_m = uh_seq[mi];
+                if (uh_m <= 0.0) continue;
+                const i64 c0 = seed_col_off[s_lo + mi], c1 = seed_col_off[s_lo + mi + 1];
+                for (i64 k = c0; k < c1; ++k) {
+                    const i32 qp = col_qp[k];
+                    if (qp >= 0 && qp < Lq && col_ta[k] < 20 && col_ts[k] < 20 && col_cp[k] > 1e-6f && q_aa_flat[qb + qp] < 20) {
+                        const i32 ci = col_map[qp];
+                        if (ci >= 0) {
+                            const double we = uh_m * (double)col_cp[k];
+                            const double tc_k = (double)col_tc[k];
+                            fam_sum[ci] += we;
+                            fam_tc[ci] += we * tc_k;
+                            double* sw_r = state_w.data() + (size_t)ci * 20;
+                            if (has_c256 && col_hts[k] > 0) {
+                                const float* cr = c256_f32 + (size_t)col_vq[k] * 20;
+                                for (int a = 0; a < 20; ++a) sw_r[a] += we * (double)cr[a];
+                            } else {
+                                sw_r[(int)col_ts[k]] += we;
+                            }
+                            if (do_tok && col_hts != nullptr && col_hts[k] > 0 && col_pq4 != nullptr) {
+                                const uint32_t pk = (uint32_t)col_pq4[k];
+                                const float* p0 = pq_cb_f32 + (0 * 256 + (pk & 255u)) * 16;
+                                const float* p1 = pq_cb_f32 + (1 * 256 + ((pk >> 8) & 255u)) * 16;
+                                const float* p2 = pq_cb_f32 + (2 * 256 + ((pk >> 16) & 255u)) * 16;
+                                const float* p3 = pq_cb_f32 + (3 * 256 + ((pk >> 24) & 255u)) * 16;
+                                double z_dec[64];
+                                double n2 = 0.0;
+                                for (int d = 0; d < 16; ++d) {
+                                    z_dec[d] = p0[d]; z_dec[16 + d] = p1[d];
+                                    z_dec[32 + d] = p2[d]; z_dec[48 + d] = p3[d];
+                                }
+                                for (int d = 0; d < 64; ++d) n2 += z_dec[d] * z_dec[d];
+                                const double inv_n = 1.0 / std::max(1e-8, std::sqrt(n2));
+                                double* rv = r_vec_acc.data() + (size_t)ci * 64;
+                                for (int d = 0; d < 64; ++d) rv[d] += we * (z_dec[d] * inv_n);
+                                fam_tok_sum[ci] += we;
+                                const double phi_sd = std::max(0.0, std::min(1.0, (tc_k - mu_conf_rev) / denom_phi));
+                                fam_phi_sum[ci] += we * phi_sd;
+                            }
+                        }
+                    }
+                }
+            }
+
+            for (i32 ci = 0; ci < C; ++ci) {
+                const i32 qp = act_cols[ci];
+                const double fsum = fam_sum[ci];
+                if (fsum <= 1e-9) continue;
+                const i64 qpos = qb + qp;
+                const i64 opos = ob + qp;
+                const int q3_raw = (int)(q_3di_flat[qpos] & 0x1F);
+                const float qcf = q_conf_flat[qpos];
+                const bool q_has = (q3_raw < 20) && (qcf > 0.0f);
+                const double u0 = q_has ? u0_seq : 0.0;
+                const double w_tot = max(1e-12, u0 + fsum);
+                const double inv_wt = 1.0 / w_tot;
+                const double theta_0 = u0 * inv_wt;
+                const double* sw = state_w.data() + (size_t)ci * 20;
+
+                int best_st = 0;
+                double best_pm = -1.0;
+                for (int a = 0; a < 20; ++a) {
+                    double pm = sw[a] * inv_wt + ((q_has && a == q3_raw) ? theta_0 : 0.0);
+                    if (pm > best_pm) { best_pm = pm; best_st = a; }
+                }
+
+                const i8* qp_row = q_prof_flat + qpos * 20;
+                i8* out_row = out_prof_flat + opos * 20;
+                for (int b = 0; b < 20; ++b) {
+                    double l_q0 = q_has ? std::exp(beta * ((double)qp_row[b] * inv_ps)) : 1.0;
+                    double l_fam = 0.0;
+                    for (int a = 0; a < 20; ++a) {
+                        const double pa = sw[a];
+                        if (pa > 0.0) l_fam += (pa * inv_wt) * exp_beta_m3di[a * 20 + b];
+                    }
+                    double l_mix = max(1e-6, theta_0 * l_q0 + l_fam);
+                    double s_new = std::log(l_mix) * inv_beta;
+                    double q_val = std::nearbyint(s_new * prof_scale);
+                    if (q_val > 127.0) q_val = 127.0;
+                    else if (q_val < -127.0) q_val = -127.0;
+                    out_row[b] = (i8)q_val;
+                }
+                out_3di_flat[opos] = (u8)best_st;
+                if (!q_has) {
+                    double fc = fam_tc[ci] / max(1e-12, fsum);
+                    if (fc < 0.0) fc = 0.0; else if (fc > 1.0) fc = 1.0;
+                    out_conf_flat[opos] = (float)fc;
+                }
+                if (out_upd_mask != nullptr) out_upd_mask[opos] = 1;
+
+                if (do_tok && fam_tok_sum[ci] > 1e-9) {
+                    const bool is_rep = (rep_mask_flat != nullptr && rep_mask_flat[opos] > 0);
+                    if (!is_rep) {
+                        const i8* qz_r = q_z_flat + qpos * 64;
+                        double qz_n2 = 0.0;
+                        for (int d = 0; d < 64; ++d) qz_n2 += (double)qz_r[d] * (double)qz_r[d];
+                        const bool q_enc_ok = (q_tok_enc_flat != nullptr) ? (q_tok_enc_flat[qpos] > 0) : q_has;
+                        const bool q_has_tok = q_enc_ok && (qz_n2 > 1.0);
+                        const double u0_t = q_has_tok ? u0_seq : 0.0;
+                        const double wt_t = max(1e-12, u0_t + fam_tok_sum[ci]);
+                        const double inv_wtt = 1.0 / wt_t;
+                        const double th0_t = u0_t * inv_wtt;
+                        const double inv_qzn = q_has_tok ? (1.0 / std::max(1e-6, std::sqrt(qz_n2))) : 0.0;
+                        const double* rv = r_vec_acc.data() + (size_t)ci * 64;
+                        double R_v[64];
+                        double r2 = 0.0;
+                        for (int d = 0; d < 64; ++d) {
+                            R_v[d] = th0_t * ((double)qz_r[d] * inv_qzn) + rv[d] * inv_wtt;
+                            r2 += R_v[d] * R_v[d];
+                        }
+                        const double r_coh = std::sqrt(r2);
+                        const double inv_rc = 1.0 / std::max(1e-8, r_coh);
+                        i8* oz_r = out_z_flat + opos * 64;
+                        for (int d = 0; d < 64; ++d) {
+                            double qv = std::nearbyint((R_v[d] * inv_rc) * 127.0);
+                            if (qv > 127.0) qv = 127.0; else if (qv < -127.0) qv = -127.0;
+                            oz_r[d] = (i8)qv;
+                        }
+                        if (out_tok_conf_flat != nullptr) {
+                            const double phi_q0 = q_has_tok ? std::max(0.0, std::min(1.0, ((double)qcf - mu_conf_rev) / denom_phi)) : 0.0;
+                            const double bar_phi = th0_t * phi_q0 + fam_phi_sum[ci] * inv_wtt;
+                            const double eff_phi = std::max(0.0, std::min(1.0, bar_phi * r_coh));
+                            out_tok_conf_flat[opos] = (float)(mu_conf_rev + eff_phi * denom_phi);
+                        }
+                    }
+                    if (out_tok_enc_flat != nullptr) out_tok_enc_flat[opos] = 1;
+                }
+            }
+
+            for (i32 ci = 0; ci < C; ++ci) col_map[act_cols[ci]] = -1;
+        }
+    }
 }

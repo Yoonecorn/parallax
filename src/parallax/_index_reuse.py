@@ -92,7 +92,7 @@ def recipe(models, chunk, digest, fixed, owned):
     checkpoint = getattr(models, "_checkpoint_sha256", None)
     enc_path = getattr(runner, "active_encoder_path", None)
     packed = enc_path == "triton_varlen"
-    code = ("engine", "quantize", "_index_reuse", "_assignment", "_lt", "_tok_manifold", "tables", "_layers", "_host_arrays",
+    code = ("engine", "quantize", "_index_reuse", "_index_cards", "_assignment", "_lt", "_tok_manifold", "tables", "_layers", "_host_arrays",
             "dp", "_canonical_index", "_relative", "esm3di")
     fp_state = _fp32_precision_state()
     try:

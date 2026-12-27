@@ -1338,6 +1338,7 @@ def index(
     resume: bool = False,
     quiet: bool = False,
     emb_center_mean: np.ndarray | None = None,
+    *, _replicas=(),
 ) -> ParallaxIndex:
     """Stream-build a block-sharded mmap PARALLAX v2 index (5 B/res + 60 B/target PQ-60, zero persistent CSR).
 
@@ -1350,7 +1351,7 @@ def index(
     index without per-block checksums is read normally but rebuilt on its first
     resume. For caller-owned encoders, model_sha256 must identify the weights.
     """
-    from . import _index_reuse
+    from . import _index_cards, _index_reuse
 
     t0 = time.perf_counter()
     owns_model = models is None
@@ -1454,13 +1455,18 @@ def index(
         total = sum(len(seq) for _, seq in recs_ord)
         t_tau_arr = None
         has_tok_written = False
-        for start in range(0, max(1, n), max(1, step)):
-            region = slice(start, start + step)
-            _chunk_tok: dict = {}
-            group, offsets, aa, labels, codes, bias, t_emb_raw = _encode_target_block(
-                recs_ord[region], models, encode_chunk, _already_sorted=True, _reuse=previous,
-                _consume=consume if stream else None, _tok_out=_chunk_tok,
-            )
+        workers = replicas if stream and previous is None else ()
+        for start, future in _index_cards.chunks(recs_ord, max(1, step), workers):
+            if future is None:
+                region = slice(start, start + step)
+                _chunk_tok: dict = {}
+                group, offsets, aa, labels, codes, bias, t_emb_raw = _encode_target_block(
+                    recs_ord[region], models, encode_chunk, _already_sorted=True, _reuse=previous,
+                    _consume=consume if stream else None, _tok_out=_chunk_tok,
+                )
+            else:
+                (group, offsets, aa, labels, codes, bias, t_emb_raw), _chunk_tok = future.result()
+                consume(np.arange(len(group), dtype=np.int64), t_emb_raw)
             names.extend(group)
             t_offsets[start + 1:start + len(offsets)] = t_offsets[start] + offsets[1:]
             counts += background(labels)
@@ -1519,7 +1525,8 @@ def index(
         del t_offsets, t_emb_raw, t_pq, names
         gc.collect()
 
-    with _index_reuse.History(blocks_root, key if can_resume else None, _sha256_file, require_tok=_need_tok_idx) as history:
+    with _index_cards.replicas(_replicas, getattr(models, 'model_dir', None), encode_chunk, key, lend) as replicas, \
+            _index_reuse.History(blocks_root, key if can_resume else None, _sha256_file, require_tok=_need_tok_idx) as history:
         for bid, recs_ord in _canonical_index.iter_canonical_target_blocks(
             target_fasta, block_aa_limit, iter_sequences,
         ):
@@ -1924,19 +1931,20 @@ def _is_swapped_nuc_override(nao) -> bool:
 
 def _block_prefilter(block, models, windows, host_query, top_k, use_aa, use_3di, stride,
                      csr_gpu, q_gpu, t_gpu, *, host, targets=None, store=False,
-                     seed_params=None, ban_masks=None):
+                     seed_params=None, ban_masks=None, q_3di_prof=None, nb_only=False):
     """Run the same seed test with device or host postings, including on late OOM."""
     def settings(csr):
         return (block.n_targets, top_k, csr['max_df'], MIN_UNGAPPED_SCORE, use_aa, use_3di,
                 csr['w_m11'], csr['n_m11_keys'], csr['w_3di'], csr['n_3di_keys'], stride)
 
-    if csr_gpu and q_gpu is not None and t_gpu is not None:
+    if (csr_gpu and q_gpu is not None and t_gpu is not None
+            and (not nb_only or (("pages" in csr_gpu or "shard_bytes" in csr_gpu) and q_gpu.get("q_3di_prof") is not None))):
         query = dict(q_gpu, q_alpha=q_gpu.get('q_alpha_pref', q_gpu['q_alpha']))
         for attempt in range(2):
             try:
                 return prefilter_unified_cuda(
                     *windows, query, t_gpu, csr_gpu, models.rvq_cb, BLOSUM62_NATS, MAT3DI_NATS,
-                    *settings(csr_gpu), keep_ids_on_device=store,
+                    *settings(csr_gpu), keep_ids_on_device=store, nb_only=nb_only,
                 )
             except torch.cuda.OutOfMemoryError:
                 pass  # Drop the traceback and failed workspace before retrying.
@@ -1951,11 +1959,12 @@ def _block_prefilter(block, models, windows, host_query, top_k, use_aa, use_3di,
     csr = (block.get_transient_csr() if seed_params is None else
            block.get_transient_csr(seed_params=seed_params, ban_masks=ban_masks))
     ha = targets if targets is not None else block._target_views()
+    host_kw = {'q_3di_prof_flat': q_3di_prof, 'nb_only': nb_only} if host is prefilter_unified_fast else {}
     ids, scores = host(
         *windows, *host_query, ha['t_offsets'], ha['t_aa'], ha['t_3di'], ha['t_bias'],
         BLOSUM62_NATS, MAT3DI_NATS, AA_TO_M11,
         *(csr[f'{name}_{field}'] for name in ('m6', 'm6s', 'm6a', 'm6b', 'd5', 'd5s')
-          for field in ('ind', 't', 'p')), *settings(csr),
+          for field in ('ind', 't', 'p')), *settings(csr), **host_kw,
     )
     return torch.from_numpy(ids) if store else (ids, scores)
 
@@ -2017,6 +2026,7 @@ def _search_chunk_against_block(
                  q_alpha_pref if use_joint_channel else q_alpha_zero, q_bias),
                 top_k, not pass2_joint_only, use_joint_channel, 3,
                 csr_gpu, q_gpu, t_gpu, host=prefilter_unified_fast, targets=ha, store=store,
+                q_3di_prof=qdata.get('q_3di_prof'),
             )
 
         windows = (qdata["win_q_idx"], qdata["win_q_off"], qdata["win_q_len"])
@@ -2066,6 +2076,22 @@ def _search_chunk_against_block(
                             pair_off = np.concatenate([pair_off, qdata["win_q_off"][d_wids].astype(np.int32)])
                             pair_len = np.concatenate([pair_len, qdata["win_q_len"][d_wids].astype(np.int32)])
 
+        if use_joint_channel and not _is_swp_blk and qdata.get('q_3di_prof') is not None and len(windows[0]) > 0 and blk.n_targets > 0:
+            _nb_ix, _ = _block_prefilter(
+                blk, models, windows,
+                (qdata['s_offsets'], qdata['q_aa'], qdata['q_3di'], q_alpha_pref, q_bias),
+                min(blk.n_targets, SPARSE_TOP_K), False, True, 3,
+                csr_gpu, q_gpu, t_gpu, host=prefilter_unified_fast, targets=ha,
+                q_3di_prof=qdata.get('q_3di_prof'), nb_only=True,
+            )
+            _vm_nbx = _nb_ix >= 0; _wi_nbx, _ = np.nonzero(_vm_nbx)
+            if len(_wi_nbx) > 0:
+                _wi_i32 = _wi_nbx.astype(np.int32)
+                pair_wid = np.concatenate([pair_wid, _wi_i32])
+                pair_q = np.concatenate([pair_q, qdata['win_q_idx'][_wi_i32].astype(np.int32)])
+                pair_t = np.concatenate([pair_t, _nb_ix[_vm_nbx].astype(np.int32)])
+                pair_off = np.concatenate([pair_off, qdata['win_q_off'][_wi_i32].astype(np.int32)])
+                pair_len = np.concatenate([pair_len, qdata['win_q_len'][_wi_i32].astype(np.int32)])
         if prev_survivors is not None and len(prev_survivors[0]) > 0:
             ps_q, ps_t, ps_o, ps_l = prev_survivors
             # Map (si, off) -> window id cleanly
@@ -2654,7 +2680,7 @@ def search(
     inc_ev_eff = default_inclusion_evalue(idx.total_aa, idx.n_targets)
     # Strict -e / -k invariance: non-swapped blastx retains internal candidates independently of user -k
     # (k_work = max(idx.n_targets, 1)); user -e and -k apply strictly on final emission!
-    e_work = max(float(evalue), 1e-3, float(inc_ev_eff)) if (n_iters > 1 and use_joint_channel) else float(evalue)
+    e_work = max(float(evalue), 10.0, float(inc_ev_eff)) if (n_iters > 1 and use_joint_channel) else float(evalue)
     k_work = int(max_target_seqs) if _is_swapped_nuc_override(_nuc_area_override) else max(int(idx.n_targets), 1)
 
     def _match_bx_locus(h_item: dict, q_loci: list[dict]) -> int:
@@ -2814,6 +2840,7 @@ def search(
         vw = np.nonzero(w_has)[0] if len(w_has) else np.empty(0, dtype=np.int64)
         _sp_g = choose_block_seed_params(idx.total_aa)
         sparse, dense = BlockTopK(k_sp_g), BlockTopK(k_dn_g)
+        nb_sparse = BlockTopK(k_dn_g)
         _ban_g = _get_ban_masks(idx, dev if use_gpu else None, models)
         for blk, t_gpu_b in _stream.staged_blocks(idx, dev if use_gpu else None, models):
             ugb = use_gpu and (t_gpu_b is not None) and (qg_p is not None)
@@ -2825,10 +2852,20 @@ def search(
                      qa_p_p if use_joint_channel else qa_z_p, qb_p),
                     min(blk.n_targets, k_sp_g), not pass2_joint_only, use_joint_channel, 3,
                     csr_g_b, qg_p, t_gpu_b, host=prefilter_unified_fast,
-                    seed_params=_sp_g, ban_masks=_ban_g,
+                    seed_params=_sp_g, ban_masks=_ban_g, q_3di_prof=qd_p.get('q_3di_prof'),
                 )
                 sparse.add(blk.block_id, ct_b, cs_b)
                 del ct_b, cs_b
+                if use_joint_channel and not swapped and qd_p.get('q_3di_prof') is not None:
+                    _nbi_bx, _nbs_bx = _block_prefilter(
+                        blk, models, (qd_p['win_q_idx'], qd_p['win_q_off'], qd_p['win_q_len']),
+                        (qd_p['s_offsets'], qd_p['q_aa'], qd_p['q_3di'], qa_p_p, qb_p),
+                        min(blk.n_targets, k_dn_g), False, True, 3,
+                        csr_g_b, qg_p, t_gpu_b, host=prefilter_unified_fast,
+                        seed_params=_sp_g, ban_masks=_ban_g, q_3di_prof=qd_p.get('q_3di_prof'), nb_only=True,
+                    )
+                    nb_sparse.add(blk.block_id, _nbi_bx, _nbs_bx)
+                    del _nbi_bx, _nbs_bx
             if len(vw) > 0 and blk.n_targets > 0 and not swapped:
                 di_b, ds_b = blk.dense_topk_windows(qd_p["win_pooled"][vw], min(blk.n_targets, k_dn_g), device=dev, return_scores=True, fold_manifold=getattr(models, "fold_manifold", None))
                 dense.add(blk.block_id, di_b, ds_b)
@@ -2837,6 +2874,7 @@ def search(
             del t_gpu_b, csr_g_b
         g_sp_b, g_sp_t = sparse.result()
         g_dn_b, g_dn_t = dense.result()
+        g_nb_b, g_nb_t = nb_sparse.result()
         _win_tau_g = compute_tau_pairs_cpu(qd_p["win_q_idx"], qd_p["win_q_off"], qd_p["win_q_len"], qd_p["s_offsets"], qd_p["q_aa"], False)
         if g_sp_t.size > 0 and g_sp_t.shape[1] > k_sp_init:
             _fm_r = getattr(models, "fold_manifold", None)
@@ -2909,6 +2947,11 @@ def search(
                 if m_dn.any():
                     wi_d, _ = np.nonzero(m_dn)
                     pw_l.append(vw[wi_d].astype(np.int32)); pt_l.append(g_dn_t[m_dn].astype(np.int32))
+            if g_nb_b.size > 0:
+                m_nb = (g_nb_b == bi) & (g_nb_t >= 0)
+                if m_nb.any():
+                    wi_nb, _ = np.nonzero(m_nb)
+                    pw_l.append(wi_nb.astype(np.int32)); pt_l.append(g_nb_t[m_nb].astype(np.int32))
             if prev_by_bi is not None and prev_by_bi.get(bi):
                 pl_b = prev_by_bi[bi]
                 pw_ps = np.array([_wmap_p.get((x[0], x[2]), -1) for x in pl_b], dtype=np.int32)
@@ -2962,6 +3005,11 @@ def search(
         qb_cur = qb_0.copy()
         qa_j_cur = qa_j_0.copy()
         q_gpu_cur = q_gpu_0
+        _qt0_c = qdata_0.get("_q_tok_p3")
+        q_tok_cur_c = (
+            {**_qt0_c, "q_z_i8": _qt0_c["q_z_i8"].copy(), "q_phi_u8": _qt0_c["q_phi_u8"].copy(), "q_tok_bias_u8": _qt0_c["q_tok_bias_u8"].copy()}
+            if (_qt0_c is not None and n_iters > 2) else _qt0_c
+        )
         seed_guar_by_q_locus: list[list[tuple]] = [[] for _ in range(Nq_c)]
         prev_sigs = [b"" for _ in range(Nq_c)]
         act_cand = list(range(Nq_c))
@@ -2974,7 +3022,7 @@ def search(
                 act_cand, _seed_src, k_work, prev_sigs, qdata_0, qa_j_cur,
                 q3_cur, qp_cur, qb_cur, idx, models, inc_ev_eff, n_iters, seed_guar_by_q_locus,
                 q_gpu=q_gpu_cur, use_gpu=use_gpu, use_dense_prefilter=use_dense_prefilter,
-                allow_lazy_runner=True,
+                allow_lazy_runner=True, q_tok_cur=q_tok_cur_c,
             )
             if own_model and release_runner_after and _it == n_iters and models.runner is not None:
                 models.runner = None
@@ -2998,16 +3046,15 @@ def search(
                     qp_cur[os0:os1] = qd_a["q_3di_prof"][as0:as1]
                     qb_cur[os0:os1] = qb_a[as0:as1]
                     qa_j_cur[os0:os1] = qa_j_a[as0:as1]
-            if _it < n_iters and qdata_0.get("_q_tok_p3") is not None and qd_a.get("_q_tok_p3") is not None:
-                qt0 = qdata_0["_q_tok_p3"]
+            if _it < n_iters and q_tok_cur_c is not None and qd_a.get("_q_tok_p3") is not None:
                 qta = qd_a["_q_tok_p3"]
                 for ai_u, qi_u in enumerate(ref_q):
                     for sb in (0, 1):
                         os0, os1 = int(qdata_0["s_offsets"][(qi_u << 1) | sb]), int(qdata_0["s_offsets"][((qi_u << 1) | sb) + 1])
                         as0, as1 = int(qd_a["s_offsets"][(ai_u << 1) | sb]), int(qd_a["s_offsets"][((ai_u << 1) | sb) + 1])
-                        qt0["q_z_i8"][os0:os1] = qta["q_z_i8"][as0:as1]
-                        qt0["q_phi_u8"][os0:os1] = qta["q_phi_u8"][as0:as1]
-                        qt0["q_tok_bias_u8"][os0:os1] = qta["q_tok_bias_u8"][as0:as1]
+                        q_tok_cur_c["q_z_i8"][os0:os1] = qta["q_z_i8"][as0:as1]
+                        q_tok_cur_c["q_phi_u8"][os0:os1] = qta["q_phi_u8"][as0:as1]
+                        q_tok_cur_c["q_tok_bias_u8"][os0:os1] = qta["q_tok_bias_u8"][as0:as1]
             if _it < n_iters and use_gpu and q_gpu_cur is not None:
                 q_gpu_cur = {
                     **q_gpu_cur,
@@ -3016,8 +3063,8 @@ def search(
                     "q_alpha": torch.from_numpy(qa_j_cur).to(dev),
                     "q_bias": torch.from_numpy(qb_cur).to(dev),
                 }
-                if getattr(models, "tok_manifold", None) is not None and getattr(idx, "has_tok_store", False) and qdata_0.get("_q_tok_p3") is not None:
-                    models.tok_manifold.attach_to_q_gpu(q_gpu_cur, qdata_0["_q_tok_p3"], dev)
+                if getattr(models, "tok_manifold", None) is not None and getattr(idx, "has_tok_store", False) and q_tok_cur_c is not None:
+                    models.tok_manifold.attach_to_q_gpu(q_gpu_cur, q_tok_cur_c, dev)
 
             if 'reflections' in qdata_0:
                 reflected = qdata_0['reflections']
@@ -3267,9 +3314,18 @@ def search(
                                              q_alpha_pref if use_joint_channel else q_alpha_zero, q_bias),
                                             min(blk.n_targets, k_sp_g), not pass2_joint_only, use_joint_channel, 3,
                                             csr_g_b, q_gpu, t_gpu_b, host=prefilter_unified_fast,
-                                            seed_params=_sp_g, ban_masks=_ban_g,
+                                            seed_params=_sp_g, ban_masks=_ban_g, q_3di_prof=qdata.get('q_3di_prof'),
                                         )
                                         pf_d["ct"] = ct_b; pf_d["cs"] = cs_b
+                                        if use_joint_channel and not _is_swapped_nuc_override(_nuc_area_override) and qdata.get('q_3di_prof') is not None:
+                                            _nbi_mc, _nbs_mc = _block_prefilter(
+                                                blk, models, (qdata['win_q_idx'], qdata['win_q_off'], qdata['win_q_len']),
+                                                (qdata['s_offsets'], qdata['q_aa'], qdata['q_3di'], q_alpha_pref, q_bias),
+                                                min(blk.n_targets, k_dn_g), False, True, 3,
+                                                csr_g_b, q_gpu, t_gpu_b, host=prefilter_unified_fast,
+                                                seed_params=_sp_g, ban_masks=_ban_g, q_3di_prof=qdata.get('q_3di_prof'), nb_only=True,
+                                            )
+                                            pf_d["nbi"] = _nbi_mc; pf_d["nbs"] = _nbs_mc
                                         del q_gpu
                                     if len(vw) > 0 and blk.n_targets > 0:
                                         if _is_swapped_nuc_override(_nuc_area_override):
@@ -3285,18 +3341,21 @@ def search(
                             # Merge per-chunk global top-K + optional prev_surv!
                             for ci in chunk_ids:
                                 sparse, dense = BlockTopK(k_sp_g), BlockTopK(k_dn_g)
+                                nb_sparse_mc = BlockTopK(k_dn_g)
                                 sw_by_bi = {}
                                 for bi in range(len(idx.blocks)):
                                     pfp = td / f"pf_{prefix}_{bi:04d}_{ci:06d}.npz"
                                     with np.load(pfp) as pz:
                                         if "ct" in pz.files: sparse.add(bi, pz["ct"], pz["cs"])
                                         if "di" in pz.files: dense.add(bi, pz["di"], pz["ds"])
+                                        if "nbi" in pz.files: nb_sparse_mc.add(bi, pz["nbi"], pz["nbs"])
                                         if "sw_w" in pz.files:
                                             sw_by_bi[bi] = pfp
                                     if bi not in sw_by_bi:
                                         pfp.unlink(missing_ok=True)
                                 g_sp_b, g_sp_t = sparse.result()
                                 g_dn_b, g_dn_t = dense.result()
+                                g_nbmc_b, g_nbmc_t = nb_sparse_mc.result()
                                 qd_mc = None
                                 if g_sp_t.size > 0 and g_sp_t.shape[1] > k_sp_init and np.any(g_sp_t[:, k_sp_init - 1] >= 0):
                                     qd_mc, qaj_mc, qap_mc, qaz_mc, qbi_mc = _load_chunk_npz(prefix, ci)
@@ -3382,6 +3441,11 @@ def search(
                                         if m_dn.any():
                                             wi_d, _ = np.nonzero(m_dn)
                                             pw_l.append(vw[wi_d].astype(np.int32)); pt_l.append(g_dn_t[m_dn].astype(np.int32))
+                                    if g_nbmc_b.size > 0:
+                                        m_nbmc = (g_nbmc_b == bi) & (g_nbmc_t >= 0)
+                                        if m_nbmc.any():
+                                            wi_nbmc, _ = np.nonzero(m_nbmc)
+                                            pw_l.append(wi_nbmc.astype(np.int32)); pt_l.append(g_nbmc_t[m_nbmc].astype(np.int32))
                                     if _wmap_ci is not None:
                                         if _ps_ci_disk is not None:
                                             _m_bd = (_ps_ci_disk[0] == bi)
@@ -3517,20 +3581,20 @@ def search(
                                         continue
                                     qcur_p = td / f"qcur_{ci:06d}.npz"
                                     _qtok0 = qd0.get("_q_tok_p3")
+                                    _qtok_cur = _qtok0
                                     if qcur_p.exists():
                                         with np.load(qcur_p) as zc:
                                             q3_c = zc["q_3di"].copy(); qp_c = zc["q_3di_prof"].copy()
                                             qaj_c = zc["q_alpha_joint"].copy(); qb_c = zc["q_bias"].copy()
                                             if _qtok0 is not None and "q_z_i8" in zc:
-                                                _qtok0 = {**_qtok0, "q_z_i8": zc["q_z_i8"].copy(), "q_phi_u8": zc["q_phi_u8"].copy(), "q_tok_bias_u8": zc["q_tok_bias_u8"].copy()}
-                                                qd0["_q_tok_p3"] = _qtok0
+                                                _qtok_cur = {**_qtok0, "q_z_i8": zc["q_z_i8"].copy(), "q_phi_u8": zc["q_phi_u8"].copy(), "q_tok_bias_u8": zc["q_tok_bias_u8"].copy()}
                                     else:
                                         q3_c = qd0["q_3di"].copy(); qp_c = qd0["q_3di_prof"].copy()
                                         qaj_c = qaj0.copy(); qb_c = qb0.copy()
                                     seed_src_ci = _load_hits(_mc_seed_pfx or "h1", ci)
                                     qg_ci = None
                                     if use_gpu:
-                                        qd_cur_v = {**qd0, "q_3di": q3_c, "q_3di_prof": qp_c}
+                                        qd_cur_v = {**qd0, "q_3di": q3_c, "q_3di_prof": qp_c, **({"_q_tok_p3": _qtok_cur} if _qtok_cur is not None else {})}
                                         qg_ci = _upload_q(qd_cur_v, qaj_c, qap0, qb_c)
                                     pr_ci = build_blastx_round_profiles(
                                         act_cand_mc[ci], seed_src_ci, k_work, prev_sigs_mc[ci], qd0, qaj_c,
@@ -3538,7 +3602,7 @@ def search(
                                         idx, models, inc_ev_eff, n_iters, seed_guar_mc[ci],
                                         q_gpu=qg_ci, use_gpu=use_gpu,
                                         use_dense_prefilter=use_dense_prefilter, defer_barycenter=True,
-                                        allow_lazy_runner=True,
+                                        allow_lazy_runner=True, q_tok_cur=_qtok_cur,
                                     )
                                     del qg_ci, seed_src_ci
                                     if pr_ci is None:
@@ -3561,10 +3625,10 @@ def search(
                                                 qaj_c[os0:os1] = qa_j_a[as0:as1]
                                         _save_kw = dict(q_3di=q3_c, q_3di_prof=qp_c, q_alpha_joint=qaj_c, q_bias=qb_c)
                                         _qtok_a = qd_a.get("_q_tok_p3")
-                                        if _qtok0 is not None and _qtok_a is not None:
-                                            qz_c = _qtok0["q_z_i8"].copy()
-                                            qph_c = _qtok0["q_phi_u8"].copy()
-                                            qtb_c = _qtok0["q_tok_bias_u8"].copy()
+                                        if _qtok_cur is not None and _qtok_a is not None:
+                                            qz_c = _qtok_cur["q_z_i8"].copy()
+                                            qph_c = _qtok_cur["q_phi_u8"].copy()
+                                            qtb_c = _qtok_cur["q_tok_bias_u8"].copy()
                                             for ai_u, qi_u in enumerate(ref_q_ci):
                                                 for sb in (0, 1):
                                                     os0, os1 = int(qd0["s_offsets"][(qi_u << 1) | sb]), int(qd0["s_offsets"][((qi_u << 1) | sb) + 1])

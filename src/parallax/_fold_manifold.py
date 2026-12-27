@@ -414,7 +414,7 @@ class UniversalFoldManifold:
     def _apply_w_torch(self, x_centered_unit: torch.Tensor, dt: dict) -> torch.Tensor:
         x0 = x_centered_unit - dt["mu_c"]
         proj = torch.matmul(x0, dt["U_r"]) * dt["d_r"]
-        return self.c_iso * x0 + torch.matmul(proj, dt["U_r"].T)
+        return x0.mul_(self.c_iso).add_(torch.matmul(proj, dt["U_r"].T))
 
     def _apply_w_linear(self, x: torch.Tensor, dt: dict) -> torch.Tensor:
         proj = torch.matmul(x, dt["U_r"]) * dt["d_r"]
@@ -722,6 +722,54 @@ class UniversalFoldManifold:
                     out_sc[qs:qe] = best_s.cpu().numpy().astype(np.float32)
         return (out_all, out_sc) if return_scores else out_all
 
+    def _pair_targets(self, wq, valid, bg, dt, pair_q, pair_t, lengths, t_offsets,
+                      confidence, c_cal, sub_info=None):
+        """Reduce all pairs touching a target tile before decoding the next.
+
+        Preserve the original distinct-target order, including the row count
+        of the final matrix product. Only independent pairs are regrouped;
+        the one result per input is scattered straight back to caller order.
+        """
+        from ._host_arrays import fast_unique_int32_inverse
+        ut, inverse = fast_unique_int32_inverse(pair_t, max_val_hint=len(bg['tpq_u8']))
+        dev = wq.device
+        ids = torch.from_numpy(ut).to(dev, dtype=torch.int64)
+        tile = 32768  # match the original whitening GEMM boundaries
+
+        def decode(start):
+            rows = ids[start:start + tile]
+            codes = bg['tpq_u8'].index_select(0, rows).long()
+            x = bg['cb_flat'][(codes + bg['m_off']).reshape(-1)].reshape(len(rows), self.dim)
+            result = self._apply_w_torch(x, dt)
+            return result.div_(bg['r_T'].index_select(0, rows).unsqueeze(1))
+
+        if dev.type == 'cuda':
+            bins = inverse // tile
+            order = np.argsort(bins, kind='stable')
+            stops = np.cumsum(np.bincount(bins))
+            out = np.empty(len(order), np.float64)
+            left = 0
+            target_lengths = np.diff(t_offsets)[ut]
+            for i, right in enumerate(stops):
+                pairs = order[left:right]
+                start = i * tile
+                scores = self._score_sparse_device(
+                    wq, valid, decode(start), pair_q[pairs], inverse[pairs] - start,
+                    lengths[pairs], target_lengths[start:start + tile], confidence, c_cal, sub_info,
+                )
+                if scores is None:
+                    break
+                out[pairs] = scores
+                left = right
+            else:
+                return out, None, None
+        # The framework fallback also handles custom shapes and devices
+        # without a native scorer. Return its reference row-major table.
+        wt = torch.empty((len(ids), self.dim), dtype=torch.float32, device=dev)
+        for start in range(0, len(ids), tile):
+            wt[start:start + tile] = decode(start)
+        return None, wt, inverse
+
     def _score_sparse_device(self, wq, valid, wt, pair_q, inverse, lengths, target_lengths,
                              confidence, c_cal, sub_info=None):
         """Reduce the actual hits on GPU without copying a hidden vector per hit."""
@@ -840,27 +888,18 @@ class UniversalFoldManifold:
         if res is None:
             return np.zeros(P, dtype=np.float64)
         dev, dt, bg = res
+        _hts = bool(getattr(blk, 'has_tok_store', False))
+        if _hts:
+            q_fold_conf = _zero_center_query_fold_conf(q_fold_conf, c_cal, True)
+            if sub_info is not None and len(sub_info.get('sub_conf', ())):
+                sub_info = {**sub_info, 'sub_conf': _zero_center_query_fold_conf(sub_info['sub_conf'], c_cal, True)}
         wq, valid = self.whiten_queries(q_pooled_raw, dev)
-        from ._host_arrays import fast_unique_int32_inverse
-        ut_np, inv_np = fast_unique_int32_inverse(pair_t, max_val_hint=int(bg['tpq_u8'].shape[0]))
-        ut = torch.from_numpy(ut_np).to(dev, dtype=torch.int64)
-        Nu = len(ut_np)
-        wt_u = torch.empty((Nu, self.dim), dtype=torch.float32, device=dev)
-        for s in range(0, Nu, 32768):
-            e = min(Nu, s + 32768)
-            uts = ut[s:e]
-            codes = bg["tpq_u8"].index_select(0, uts).to(torch.int64)
-            xb = bg["cb_flat"][(codes + bg["m_off"]).reshape(-1)].reshape(e - s, self.dim)
-            wt_u[s:e] = self._apply_w_torch(xb, dt) / bg["r_T"].index_select(0, uts).unsqueeze(1)
-
-        if dev.type == "cuda":
-            scores = self._score_sparse_device(
-                wq, valid, wt_u, pair_q, inv_np, pair_q_aa_len, np.diff(t_offsets)[ut_np],
-                q_fold_conf, c_cal, sub_info,
-            )
-            if scores is not None:
-                tg = blk.get_target_fold_gate(c_cal) if getattr(blk, 'has_tok_store', False) else None
-                return (scores * tg[pair_t]) if tg is not None else scores
+        scores, wt_u, inv_np = self._pair_targets(
+            wq, valid, bg, dt, pair_q, pair_t, pair_q_aa_len, t_offsets, q_fold_conf, c_cal, sub_info,
+        )
+        if scores is not None:
+            tg = blk.get_target_fold_gate(c_cal) if getattr(blk, 'has_tok_store', False) else None
+            return (scores * tg[pair_t]) if tg is not None else scores
         cos_g = torch.empty(P, dtype=torch.float32, device=dev)
         P_CHUNK = 262144
         for ps in range(0, P, P_CHUNK):
@@ -938,29 +977,17 @@ class UniversalFoldManifold:
         if res is None:
             return np.zeros(P, dtype=np.float64)
         dev, dt, bg = res
+        if getattr(blk, 'has_tok_store', False):
+            win_frame_conf = _zero_center_query_fold_conf(win_frame_conf, c_cal, True)
         W = len(win_emb_raw)
         wq, valid = self.whiten_queries(win_emb_raw, dev, frame_weights=None)
 
-        from ._host_arrays import fast_unique_int32_inverse
-        ut_np, inv_np = fast_unique_int32_inverse(pair_t, max_val_hint=int(bg['tpq_u8'].shape[0]))
-        ut = torch.from_numpy(ut_np).to(dev, dtype=torch.int64)
-        Nu = len(ut_np)
-        wt_u = torch.empty((Nu, self.dim), dtype=torch.float32, device=dev)
-        for s in range(0, Nu, 32768):
-            e = min(Nu, s + 32768)
-            uts = ut[s:e]
-            codes = bg["tpq_u8"].index_select(0, uts).to(torch.int64)
-            xb = bg["cb_flat"][(codes + bg["m_off"]).reshape(-1)].reshape(e - s, self.dim)
-            wt_u[s:e] = self._apply_w_torch(xb, dt) / bg["r_T"].index_select(0, uts).unsqueeze(1)
-
-        if dev.type == "cuda":
-            scores = self._score_sparse_device(
-                wq, valid, wt_u, pair_wid, inv_np, pair_win_nt_len, np.diff(t_offsets)[ut_np],
-                win_frame_conf, c_cal,
-            )
-            if scores is not None:
-                tg = blk.get_target_fold_gate(c_cal) if getattr(blk, 'has_tok_store', False) else None
-                return (scores * tg[pair_t]) if tg is not None else scores
+        scores, wt_u, inv_np = self._pair_targets(
+            wq, valid, bg, dt, pair_wid, pair_t, pair_win_nt_len, t_offsets, win_frame_conf, c_cal,
+        )
+        if scores is not None:
+            tg = blk.get_target_fold_gate(c_cal) if getattr(blk, 'has_tok_store', False) else None
+            return (scores * tg[pair_t]) if tg is not None else scores
         cos_all = np.empty(P, dtype=np.float32)
         best_f = np.zeros(P, dtype=np.int32)
         P_CHUNK = 65536
@@ -988,6 +1015,22 @@ class UniversalFoldManifold:
         b_bx = rho * student_t_neg_log_surv2(z, self.nu_mle)
         tg = blk.get_target_fold_gate(c_cal) if getattr(blk, 'has_tok_store', False) else None
         return (b_bx * tg[pair_t]) if tg is not None else b_bx
+
+
+
+def _zero_center_query_fold_conf(cf_arr: np.ndarray | None, c_cal: float, has_tok_store: bool) -> np.ndarray | None:
+    """Apply the exact same zero-centered fold gate phi(c) = clip((c - mu_conf_rev)/(c_cal - mu_conf_rev), 0, 1)
+    to queries as ParallaxBlock.get_target_fold_gate applies to targets, ensuring exact Q <-> T symmetry."""
+    if cf_arr is None or not has_tok_store:
+        return cf_arr
+    from ._tok_manifold import load_default_token_manifold
+    tm = load_default_token_manifold()
+    c0 = float(tm.mu_conf_rev) if tm is not None else 0.454634
+    cc = max(0.1, float(c_cal))
+    denom = max(0.05, cc - c0)
+    arr = np.asarray(cf_arr)
+    scaled = cc * np.clip((arr.astype(np.float64) - c0) / denom, 0.0, 1.0)
+    return np.ascontiguousarray(scaled.astype(arr.dtype if np.issubdtype(arr.dtype, np.floating) else np.float64))
 
 
 def harmonic_upper_bound(x_j: np.ndarray, b_nats: np.ndarray | float) -> np.ndarray:

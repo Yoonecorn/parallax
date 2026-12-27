@@ -16,8 +16,8 @@ from parallax._tok_manifold import UniversalTokenManifold, _DEFAULT_NPZ, load_de
 from parallax.tables import BLOSUM62_NATS, MAT3DI_NATS
 
 
-def test_abi20_and_universal_token_manifold_v2_invariants():
-    assert NATIVE_ABI_VERSION == 20
+def test_abi21_and_universal_token_manifold_v2_invariants():
+    assert NATIVE_ABI_VERSION == 21
     assert _DEFAULT_NPZ.is_file(), f"Missing {_DEFAULT_NPZ}"
     raw_d = np.load(_DEFAULT_NPZ, allow_pickle=False)
     assert "mu_self_bg" not in raw_d.files

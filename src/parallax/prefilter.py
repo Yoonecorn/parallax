@@ -18,7 +18,7 @@ from ._fallback import njit, prange
 from .dp import _CUDA_LIB, _default_stream_only, _ensure_cuda_tables, _get_cuda_l2_sm
 from ._native_loader import load_native_cpu_lib as _load_cpu_lib
 
-from .tables import AA_ALPHABET
+from .tables import AA_ALPHABET, NB_DROP_KA_INT8, NB_MIN_INFO_NATS
 
 M11_GROUPS = ["LVIM", "C", "A", "G", "S", "T", "P", "FYW", "EDNQ", "KR", "H"]
 AA2M11 = np.full(22, 11, dtype=np.uint8)
@@ -377,6 +377,9 @@ if _lib is not None:
                 + [ctypes.c_void_p, ctypes.c_void_p]
             )
             _lib.prefilter_unified_cpp.restype = None
+            if hasattr(_lib, 'prefilter_unified_prof_cpp'):
+                _lib.prefilter_unified_prof_cpp.argtypes = _lib.prefilter_unified_cpp.argtypes + [ctypes.c_void_p, ctypes.c_int32, ctypes.c_float, ctypes.c_int32]
+                _lib.prefilter_unified_prof_cpp.restype = None
             _FAST_PREF_LIB = _lib
     except (OSError, AttributeError):
         _FAST_PREF_LIB = None
@@ -416,15 +419,22 @@ if _HAS_CUDA_CSR:
     if hasattr(_CUDA_LIB, 'parallax_cuda_prefilter_cache'):
         _CUDA_LIB.parallax_cuda_prefilter_cache.argtypes = _CUDA_LIB.parallax_cuda_prefilter_paged.argtypes + [ctypes.c_void_p, ctypes.c_int32]
         _CUDA_LIB.parallax_cuda_prefilter_cache.restype = ctypes.c_int
+    if hasattr(_CUDA_LIB, 'parallax_cuda_prefilter_prof'):
+        _CUDA_LIB.parallax_cuda_prefilter_prof.argtypes = _CUDA_LIB.parallax_cuda_prefilter_paged.argtypes + [ctypes.c_void_p, ctypes.c_int32, ctypes.c_void_p, ctypes.c_int32, ctypes.c_float, ctypes.c_int32]
+        _CUDA_LIB.parallax_cuda_prefilter_prof.restype = ctypes.c_int
 
 
 _MARK_QUERY = getattr(_CUDA_LIB, 'parallax_cuda_mark_query_ranks', None)
+_MARK_QUERY_PROF = getattr(_CUDA_LIB, 'parallax_cuda_mark_query_ranks_prof', None)
 _EMIT_IMAGE = getattr(_CUDA_LIB, 'parallax_cuda_build_seed_table_ranked', None)
 if _HAS_CUDA_CSR and _MARK_QUERY is not None and _EMIT_IMAGE is not None:
     _MARK_QUERY.argtypes = (
         [ctypes.c_int32] + [ctypes.c_void_p]*7 + [ctypes.c_int32]*6 + [ctypes.c_void_p]*3
     )
     _MARK_QUERY.restype = ctypes.c_int
+    if _MARK_QUERY_PROF is not None:
+        _MARK_QUERY_PROF.argtypes = _MARK_QUERY.argtypes + [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int32, ctypes.c_float, ctypes.c_int32]
+        _MARK_QUERY_PROF.restype = ctypes.c_int
     _EMIT_IMAGE.argtypes = _CUDA_LIB.parallax_cuda_build_seed_table_paged.argtypes + [ctypes.c_void_p]
     _EMIT_IMAGE.restype = ctypes.c_int
 
@@ -684,7 +694,7 @@ def build_block_seed_csr(
     return out
 
 
-def _projected_csr(windows, q_gpu, t_gpu, plan, channels, q_stride, top_k_out):
+def _projected_csr(windows, q_gpu, t_gpu, plan, channels, q_stride, top_k_out, nb_only=False):
     """Drop whole posting lists with no consumer, not individual positions.
 
     The allocation is measured after counting. Over-sized joins still run
@@ -693,6 +703,9 @@ def _projected_csr(windows, q_gpu, t_gpu, plan, channels, q_stride, top_k_out):
     """
     import torch
     if _MARK_QUERY is None or _EMIT_IMAGE is None or q_stride not in (1, 3):
+        return None
+    _qp_g = q_gpu.get('q_3di_prof') if nb_only else None
+    if nb_only and (_MARK_QUERY_PROF is None or _qp_g is None):
         return None
     wm, nm, w3, n3, _ = plan['parameters']
     dev = t_gpu['t_offsets'].device
@@ -716,12 +729,21 @@ def _projected_csr(windows, q_gpu, t_gpu, plan, channels, q_stride, top_k_out):
             span = (width + 31) // 32
             words = torch.zeros(2*span+1, dtype=torch.int32, device=dev)
             images.append(words)
-            if channels[int(table>=4)]:
+            if channels[int(table>=4)] and (not nb_only or table >= 4):
                 excluded = plan['exclusions'][table].contiguous()
                 if excluded.dtype != torch.bool or excluded.device != dev or excluded.numel() != width:
                     raise ValueError('Wrong exclusion map for query projection')
-                rc = _MARK_QUERY(nw, *handles, table, wm, nm, w3, n3, q_stride,
-                                 excluded.data_ptr(), words.data_ptr(), stream)
+                if nb_only:
+                    qbi_g = q_gpu.get('q_bias')
+                    rc = _MARK_QUERY_PROF(
+                        nw, *handles, table, wm, nm, w3, n3, q_stride,
+                        excluded.data_ptr(), words.data_ptr(), stream,
+                        int(_qp_g.data_ptr()), int(qbi_g.data_ptr()) if qbi_g is not None else 0,
+                        int(NB_DROP_KA_INT8), float(NB_MIN_INFO_NATS), 1,
+                    )
+                else:
+                    rc = _MARK_QUERY(nw, *handles, table, wm, nm, w3, n3, q_stride,
+                                     excluded.data_ptr(), words.data_ptr(), stream)
                 if rc:
                     raise RuntimeError(f'CUDA query image failed with error {rc}')
                 words[span:].cumsum_(dim=0)
@@ -801,14 +823,14 @@ def _posting_runs(target, plan, windows, top_k):
 
 
 def _projected_search(windows, query, target, plan, rvq_cb, b62, m3di, top_k, max_df,
-                      min_u_score, use_aa, use_3di, q_stride, on_device):
+                      min_u_score, use_aa, use_3di, q_stride, on_device, nb_only=False):
     import torch
     count = len(windows[0])
     with torch.cuda.device(target['t_offsets'].device):
         runs = _posting_runs(target, plan, count, top_k)
         if runs is not None:
             target, heads, plan = runs
-        csr = _projected_csr(windows, query, target, plan, (use_aa, use_3di), q_stride, top_k)
+        csr = _projected_csr(windows, query, target, plan, (use_aa, use_3di), q_stride, top_k, nb_only=nb_only)
         if csr is None:
             return None
         wm, nm, w3, n3, _ = plan['parameters']
@@ -817,7 +839,7 @@ def _projected_search(windows, query, target, plan, rvq_cb, b62, m3di, top_k, ma
         result = prefilter_unified_cuda(
             *windows, query, target, csr, rvq_cb, b62, m3di, n, width, max_df, min_u_score,
             use_aa, use_3di, wm, nm, w3, n3, q_stride, keep_ids_on_device=on_device,
-            _return_tensors=runs is not None,
+            _return_tensors=runs is not None, nb_only=nb_only,
         )
         if runs is None:
             return result
@@ -833,7 +855,7 @@ def _projected_search(windows, query, target, plan, rvq_cb, b62, m3di, top_k, ma
 
 def _prefilter_shards(
     win_q_idx, win_q_off, win_q_len, q_gpu, t_gpu, plan, rvq_cb, b62, m3di,
-    top_k_out, max_df, min_u_score, use_aa, use_3di, q_stride, on_device,
+    top_k_out, max_df, min_u_score, use_aa, use_3di, q_stride, on_device, nb_only=False,
 ):
     """Use the same total order on disjoint whole-target intervals."""
     import torch
@@ -849,7 +871,7 @@ def _prefilter_shards(
     try:
         result = _projected_search(
             (win_q_idx, win_q_off, win_q_len), q_gpu, t_gpu, plan, rvq_cb, b62, m3di,
-            top_k_out, max_df, min_u_score, use_aa, use_3di, q_stride, on_device,
+            top_k_out, max_df, min_u_score, use_aa, use_3di, q_stride, on_device, nb_only=nb_only,
         )
         if result is not None:
             return result
@@ -880,7 +902,7 @@ def _prefilter_shards(
         ids, scores = prefilter_unified_cuda(
             win_q_idx, win_q_off, win_q_len, q_gpu, chunk, csr, rvq_cb, b62, m3di,
             hi-lo, top_k_out, max_df, min_u_score, use_aa, use_3di, wm, nm, w3, n3,
-            q_stride, _return_tensors=True,
+            q_stride, _return_tensors=True, nb_only=nb_only,
         )
         del csr, chunk
         for begin in range(0, n_windows, rows):
@@ -917,6 +939,7 @@ def prefilter_unified_cuda(
     *,
     keep_ids_on_device: bool = False,
     _return_tensors: bool = False,
+    nb_only: bool = False,
 ):
     """Multi-CTA L2-resident packed-target GPU prefilter (exact parity with C++ & Numba, multi-GPU safe!)."""
     import torch
@@ -931,7 +954,7 @@ def prefilter_unified_cuda(
             raise ValueError('Posting tiles must cover the target block')
         return _prefilter_shards(
             win_q_idx, win_q_off, win_q_len, q_gpu, t_gpu, csr_gpu, rvq_cb, b62, m3di,
-            top_k_out, max_df, min_u_score, use_aa, use_3di, q_stride, keep_ids_on_device,
+            top_k_out, max_df, min_u_score, use_aa, use_3di, q_stride, keep_ids_on_device, nb_only=nb_only,
         )
     dev = q_gpu["q_aa"].device
     dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
@@ -1022,7 +1045,14 @@ def prefilter_unified_cuda(
             _default_stream_only(_CUDA_LIB.parallax_cuda_prefilter_unified, dev)
         )
         page_args = (csr_gpu["pages"].data_ptr(), csr_gpu["page_bits"], _stream_cur) if is_paged else ()
-        if replay is not None:
+        _qp_g = q_gpu.get('q_3di_prof') if use_3di else None
+        if nb_only and (not is_paged or _qp_g is None or not hasattr(_CUDA_LIB, 'parallax_cuda_prefilter_prof')):
+            raise RuntimeError("nb_only CUDA prefilter requires paged CSR and q_3di_prof")
+        if is_paged and _qp_g is not None and hasattr(_CUDA_LIB, 'parallax_cuda_prefilter_prof'):
+            run_prefilter = _CUDA_LIB.parallax_cuda_prefilter_prof
+            _md = int(NB_DROP_KA_INT8) if nb_only else 0
+            page_args += (replay.data_ptr() if replay is not None else 0, tiles if replay is not None else 0, int(_qp_g.data_ptr()), _md, float(NB_MIN_INFO_NATS), 1 if nb_only else 0)
+        elif replay is not None:
             run_prefilter = cached
             page_args += (replay.data_ptr(), tiles)
         rc = run_prefilter(
@@ -1069,6 +1099,9 @@ def prefilter_unified_fast(
     n_targets, top_k_out, max_df, min_u_score, use_aa, use_3di,
     w_m11: int = 6, n_m11_keys: int = N_M11_6, w_3di: int = 5, n_3di_keys: int = N_3DI_5,
     q_stride: int = 3,
+    *,
+    q_3di_prof_flat=None,
+    nb_only: bool = False,
 ):
     """Unified CPU prefilter: C++ parallel backend when compiled (ABI v8), Numba fallback otherwise."""
     W = len(win_q_idx)
@@ -1089,6 +1122,29 @@ def prefilter_unified_fast(
         cand_t = np.full((W, top_k_out), -1, dtype=np.int32)
         cand_s = np.zeros((W, top_k_out), dtype=np.float32)
         tb_ptr = t_bias_flat.ctypes.data if (t_bias_flat is not None and len(t_bias_flat) == len(t_3di_flat)) else 0
+        if use_3di and q_3di_prof_flat is not None and hasattr(_FAST_PREF_LIB, 'prefilter_unified_prof_cpp'):
+            qp_c = np.ascontiguousarray(q_3di_prof_flat, dtype=np.int8)
+            _FAST_PREF_LIB.prefilter_unified_prof_cpp(
+                int(W), wq.ctypes.data, wo.ctypes.data, wl.ctypes.data,
+                q_offsets.ctypes.data, q_aa_flat.ctypes.data, q_3di_flat.ctypes.data,
+                q_alpha_flat.ctypes.data, q_bias_flat.ctypes.data,
+                t_offsets.ctypes.data, t_aa_flat.ctypes.data, t_3di_flat.ctypes.data, tb_ptr,
+                b62.ctypes.data, m3di.ctypes.data, aa2m11.ctypes.data,
+                m6_ind.ctypes.data, m6_t.ctypes.data, m6_p_u32.ctypes.data,
+                m6s_ind.ctypes.data, m6s_t.ctypes.data, m6s_p_u32.ctypes.data,
+                m6a_ind.ctypes.data, m6a_t.ctypes.data, m6a_p_u32.ctypes.data,
+                m6b_ind.ctypes.data, m6b_t.ctypes.data, m6b_p_u32.ctypes.data,
+                d5_ind.ctypes.data, d5_t.ctypes.data, d5_p_u32.ctypes.data,
+                d5s_ind.ctypes.data, d5s_t.ctypes.data, d5s_p_u32.ctypes.data,
+                int(n_targets), int(top_k_out), int(max_df), float(min_u_score),
+                1 if use_aa else 0, 1 if use_3di else 0,
+                int(w_m11), int(n_m11_keys), int(w_3di), int(n_3di_keys), int(q_stride),
+                cand_t.ctypes.data, cand_s.ctypes.data,
+                qp_c.ctypes.data, int(NB_DROP_KA_INT8) if nb_only else 0, float(NB_MIN_INFO_NATS), 1 if nb_only else 0,
+            )
+            return cand_t, cand_s
+        if nb_only:
+            return cand_t, cand_s
         _FAST_PREF_LIB.prefilter_unified_cpp(
             int(W), wq.ctypes.data, wo.ctypes.data, wl.ctypes.data,
             q_offsets.ctypes.data, q_aa_flat.ctypes.data, q_3di_flat.ctypes.data,
@@ -1107,6 +1163,8 @@ def prefilter_unified_fast(
             cand_t.ctypes.data, cand_s.ctypes.data,
         )
         return cand_t, cand_s
+    if nb_only:
+        return np.full((W, top_k_out), -1, dtype=np.int32), np.zeros((W, top_k_out), dtype=np.float32)
     tb_arr = t_bias_flat if (t_bias_flat is not None and len(t_bias_flat) == len(t_3di_flat)) else np.empty(0, dtype=np.uint8)
     return prefilter_unified_numba(
         win_q_idx, win_q_off, win_q_len,

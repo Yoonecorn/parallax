@@ -25,11 +25,13 @@ import hashlib
 import math
 import numpy as np
 
-from ._host_arrays import compute_3di_comp_bias_cpu, henikoff_3di_profiles_batch_fast, target_seq_digests_u64
+from ._host_arrays import compute_3di_comp_bias_cpu, gather_aligned_dual_columns_fast, henikoff_3di_profiles_batch_fast, henikoff_dual_profiles_batch_fast, target_seq_digests_u64
 from ._topk import BlockTopK
 from .dp import _ProfileColumns, _TCONF_SQRT_LUT, fsw3_trace_box_columns_batch_cuda, fsw3_trace_box_columns_batch_fast, set_rvq_conf_lut
 from .tables import (
     BLOSUM62_NATS,
+    EXP_KA_MAT3DI_NATS,
+    LAM_3DI_KA_ROOT,
     CALIBRATED_W_3DI_MAX,
     STOP_IDX,
     CALIBRATED_FS_J,
@@ -408,6 +410,151 @@ def _henikoff_sparse_3di_profile_np(
     return upd_cols, best_t_c[ok_u], prof_new_c[ok_u], conf_new_c[ok_u]
 
 
+
+
+def _decode_pq4_unit_np(pq4_arr: np.ndarray, pq_cb: np.ndarray) -> np.ndarray:
+    u = pq4_arr.view(np.uint32)
+    c0 = (u & 0xFF).astype(np.intp)
+    c1 = ((u >> 8) & 0xFF).astype(np.intp)
+    c2 = ((u >> 16) & 0xFF).astype(np.intp)
+    c3 = ((u >> 24) & 0xFF).astype(np.intp)
+    z = np.concatenate([pq_cb[0, c0], pq_cb[1, c1], pq_cb[2, c2], pq_cb[3, c3]], axis=1)
+    nrm = np.linalg.norm(z, axis=1, keepdims=True)
+    return (z / np.maximum(1e-8, nrm)).astype(np.float64)
+
+
+def _henikoff_sparse_dual_profile_np(
+    q_aa_sl: np.ndarray,
+    q_3di_sl: np.ndarray,
+    q_prof_sl: np.ndarray,
+    q_conf_sl: np.ndarray,
+    seed_intervals_ext: list[tuple],
+    *,
+    q_z_sl: np.ndarray | None = None,
+    q_tok_enc_sl: np.ndarray | None = None,
+    c256_f32: np.ndarray | None = None,
+    pq_cb_f32: np.ndarray | None = None,
+    mu_conf_rev: float = 0.454634,
+    c_cal_val: float = 0.72,
+    beta: float = LAM_3DI_KA_ROOT,
+    prof_scale: float = PROF_3DI_SCALE,
+    exp_beta_m3di: np.ndarray = EXP_KA_MAT3DI_NATS,
+):
+    """Exact NumPy twin of `henikoff_dual_profiles_batch_cpp` for multi-locus queries."""
+    L_q = len(q_aa_sl)
+    empty_c = np.empty(0, dtype=np.int32)
+    if not seed_intervals_ext or L_q == 0:
+        return empty_c, np.empty(0, np.uint8), np.empty((0, 20), np.int8), np.empty(0, np.float32), None, None, None
+    filtered = []
+    for item in seed_intervals_ext:
+        qp, ta, ts, cp, tc, vq, pq4, hts = item
+        if len(qp) == 0:
+            continue
+        ok = (qp >= 0) & (qp < L_q) & (ta >= 0) & (ta < 20) & (ts >= 0) & (ts < 20) & (cp > 1e-6)
+        if np.any(ok):
+            qp_ok = qp[ok]
+            ok2 = q_aa_sl[qp_ok] < 20
+            if np.any(ok2):
+                filtered.append((
+                    qp_ok[ok2], ta[ok][ok2].astype(np.int32), ts[ok][ok2].astype(np.int32),
+                    cp[ok][ok2].astype(np.float64), tc[ok][ok2].astype(np.float64),
+                    vq[ok][ok2].astype(np.int32), pq4[ok][ok2], hts[ok][ok2],
+                ))
+    if not filtered:
+        return empty_c, np.empty(0, np.uint8), np.empty((0, 20), np.int8), np.empty(0, np.float32), None, None, None
+
+    act_cols = np.unique(np.concatenate([x[0] for x in filtered]))
+    C = len(act_cols); M_s = len(filtered)
+    msa_aa_c = np.full((M_s, C), -1, dtype=np.int32)
+    msa_st_c = np.full((M_s, C), -1, dtype=np.int32)
+    msa_vq_c = np.zeros((M_s, C), dtype=np.int32)
+    msa_pq4_c = np.zeros((M_s, C), dtype=np.int32)
+    msa_hts_c = np.zeros((M_s, C), dtype=bool)
+    cp_c = np.zeros((M_s, C), dtype=np.float64)
+    tc_c = np.zeros((M_s, C), dtype=np.float64)
+    vh_c = np.zeros((M_s, C), dtype=bool)
+    for m_i, (qp_m, ta_m, ts_m, cp_m, tc_m, vq_m, pq4_m, hts_m) in enumerate(filtered):
+        ci = np.searchsorted(act_cols, qp_m)
+        msa_aa_c[m_i, ci] = ta_m; msa_st_c[m_i, ci] = ts_m
+        msa_vq_c[m_i, ci] = vq_m; msa_pq4_c[m_i, ci] = pq4_m; msa_hts_c[m_i, ci] = (hts_m > 0)
+        cp_c[m_i, ci] = cp_m; tc_c[m_i, ci] = tc_m; vh_c[m_i, ci] = True
+
+    q_aa_c = np.where(q_aa_sl[act_cols] < 20, q_aa_sl[act_cols].astype(np.int32), 0)
+    q_has_3di = ((q_3di_sl[act_cols].astype(np.int32) & 0x1F) < 20) & (q_conf_sl[act_cols] > 0.0)
+    aa_grid = np.arange(20, dtype=np.int32)[:, None]
+    aa_counts = (q_aa_c[None, :] == aa_grid).astype(np.int32) + ((msa_aa_c[:, None, :] == aa_grid[None, :, :]) & vh_c[:, None, :]).sum(axis=0)
+    k_aa = np.maximum(1, (aa_counts > 0).sum(axis=0)).astype(np.float64)
+    c_idx = np.arange(C)
+    u0_seq = float((1.0 / (k_aa * np.maximum(1, aa_counts[q_aa_c, c_idx]).astype(np.float64))).mean())
+    u0 = np.where(q_has_3di, u0_seq, 0.0)
+    cnt_h = np.take_along_axis(aa_counts, np.where(vh_c, msa_aa_c, 0), axis=0).astype(np.float64)
+    uh_col = np.where(vh_c, 1.0 / (k_aa[None, :] * np.maximum(1.0, cnt_h)), 0.0)
+    uh = np.where(vh_c, uh_col.sum(axis=1, keepdims=True) / np.maximum(1.0, vh_c.sum(axis=1, keepdims=True)), 0.0)
+
+    wh_eff = uh * cp_c
+    fam_sum = wh_eff.sum(axis=0)
+    ok_u = fam_sum > 1e-9
+    if not np.any(ok_u):
+        return empty_c, np.empty(0, np.uint8), np.empty((0, 20), np.int8), np.empty(0, np.float32), None, None, None
+
+    w_tot = np.maximum(1e-12, u0 + fam_sum)
+    inv_wtot = 1.0 / w_tot
+    theta_0 = (u0 * inv_wtot)[:, None]
+
+    if c256_f32 is not None:
+        c256_64 = c256_f32.astype(np.float64)
+        oh_fallback = np.eye(20, dtype=np.float64)[np.clip(msa_st_c, 0, 19)]
+        seed_p20 = np.where(msa_hts_c[:, :, None], c256_64[np.clip(msa_vq_c, 0, 255)], oh_fallback)
+        state_w = (wh_eff[:, :, None] * seed_p20 * vh_c[:, :, None]).sum(axis=0)
+    else:
+        st_grid = np.arange(20, dtype=np.int32)[None, :, None]
+        state_w = (wh_eff[:, None, :] * ((msa_st_c[:, None, :] == st_grid) & vh_c[:, None, :])).sum(axis=0).T
+
+    s_q0 = q_prof_sl[act_cols].astype(np.float64) / float(prof_scale)
+    q_st_oh = np.zeros((C, 20), dtype=np.float64)
+    q_st_oh[c_idx, np.clip(q_3di_sl[act_cols].astype(np.int32) & 0x1F, 0, 19)] = q_has_3di.astype(np.float64)
+    p_mix = theta_0 * q_st_oh + (state_w * inv_wtot[:, None])
+    l_q0 = np.where(q_has_3di[:, None], np.exp(float(beta) * s_q0), 1.0)
+    l_mix = np.maximum(1e-6, theta_0 * l_q0 + (state_w * inv_wtot[:, None]) @ exp_beta_m3di)
+    s_new = np.log(l_mix) / float(beta)
+    prof_new_c = np.clip(np.rint(s_new * float(prof_scale)), -127.0, 127.0).astype(np.int8)
+    best_t_c = np.argmax(p_mix, axis=1).astype(np.uint8)
+    fam_conf = np.clip((wh_eff * tc_c).sum(axis=0) / np.maximum(1e-12, fam_sum), 0.0, 1.0)
+    conf_new_c = np.where(q_has_3di, q_conf_sl[act_cols].astype(np.float64), fam_conf).astype(np.float32)
+
+    z_new_u, conf_tok_u = None, None
+    if q_z_sl is not None and pq_cb_f32 is not None:
+        qz_f = q_z_sl[act_cols].astype(np.float64)
+        qz_n = np.linalg.norm(qz_f, axis=1, keepdims=True)
+        q_enc_ok = (q_tok_enc_sl[act_cols] > 0) if q_tok_enc_sl is not None else q_has_3di
+        q_has_tok = q_enc_ok & (qz_n[:, 0] > 1.0)
+        u0_t = np.where(q_has_tok, u0_seq, 0.0)
+        wh_tok = wh_eff * msa_hts_c
+        fam_tok_sum = wh_tok.sum(axis=0)
+        wt_t = np.maximum(1e-12, u0_t + fam_tok_sum)
+        th0_t = (u0_t / wt_t)[:, None]
+        thk_t = wh_tok / wt_t[None, :]
+        zq_unit = np.where(q_has_tok[:, None] & (qz_n > 1e-6), qz_f / np.maximum(1e-6, qz_n), 0.0)
+        z_seeds = _decode_pq4_unit_np(msa_pq4_c.reshape(-1), pq_cb_f32).reshape(M_s, C, 64)
+        R_vec = th0_t * zq_unit + (thk_t[:, :, None] * z_seeds).sum(axis=0)
+        r_coh = np.linalg.norm(R_vec, axis=1)
+        u_hat = R_vec / np.maximum(1e-8, r_coh[:, None])
+        z_i8_all = np.clip(np.rint(u_hat * 127.0), -127.0, 127.0).astype(np.int8)
+        denom_phi = max(0.05, float(c_cal_val) - float(mu_conf_rev))
+        phi_q0 = np.where(q_has_tok, np.clip((q_conf_sl[act_cols].astype(np.float64) - float(mu_conf_rev)) / denom_phi, 0.0, 1.0), 0.0)
+        phi_seeds = np.clip((tc_c - float(mu_conf_rev)) / denom_phi, 0.0, 1.0)
+        bar_phi = th0_t[:, 0] * phi_q0 + (thk_t * phi_seeds).sum(axis=0)
+        eff_phi = np.clip(bar_phi * r_coh, 0.0, 1.0)
+        eff_conf_all = (float(mu_conf_rev) + eff_phi * denom_phi).astype(np.float32)
+        has_ft = (fam_tok_sum > 1e-9)[ok_u]
+        z_new_u = np.where(has_ft[:, None], z_i8_all[ok_u], q_z_sl[act_cols[ok_u]])
+        conf_tok_u = np.where(has_ft, eff_conf_all[ok_u], q_conf_sl[act_cols[ok_u]])
+    else:
+        has_ft = None
+
+    return act_cols[ok_u], best_t_c[ok_u], prof_new_c[ok_u], conf_new_c[ok_u], z_new_u, conf_tok_u, has_ft
+
+
 def _smooth_floor(evs: list[float], inclusion_evalue: float, n_rounds_total: int) -> float:
     """Smooth, continuous weight-aware seed floor (zero discontinuous cliff at E_inc)."""
     if not evs:
@@ -509,11 +656,13 @@ def _run_box_tracebacks_by_block(
             cnt_pos = np.maximum(0, col_cnt).astype(np.int64)
             tot_c = int(cnt_pos.sum())
             if tot_c > 0:
-                from ._host_arrays import gather_aligned_columns_fast
+                has_ts = bool(getattr(blk, 'has_tok_store', False) and 't_p3_vq' in ha and 't_tok_pq4' in ha)
                 new_off = np.zeros(len(blist) + 1, dtype=np.int64)
                 np.cumsum(cnt_pos, out=new_off[1:])
-                packed = gather_aligned_columns_fast(
-                    pt_b, t_off, t_aa_all, t_3d_all, tconf_sq_f32, col_off, new_off, out_qp, out_tp,
+                packed = gather_aligned_dual_columns_fast(
+                    pt_b, t_off, t_aa_all, t_3d_all, tconf_sq_f32,
+                    ha['t_p3_vq'] if has_ts else None, ha['t_tok_pq4'] if has_ts else None,
+                    col_off, new_off, out_qp, out_tp,
                 )
                 if packed is None:
                     qp_pk = np.empty(tot_c, dtype=np.int32)
@@ -525,7 +674,10 @@ def _run_box_tracebacks_by_block(
                         tp_rel[d0 : d0 + c_k] = out_tp[s0 : s0 + c_k]
                     tp_abs = np.repeat(t_off[pt_b], cnt_pos) + tp_rel.astype(np.int64)
                     t3_r = t_3d_all[tp_abs]
-                    packed = (qp_pk, t_aa_all[tp_abs], t3_r & 0x1F, tconf_sq_f32[t3_r >> 5])
+                    vq_pk = ha['t_p3_vq'][tp_abs] if has_ts else (t3_r & 0x1F)
+                    pq4_pk = ha['t_tok_pq4'][tp_abs] if has_ts else np.zeros(tot_c, dtype=np.int32)
+                    hts_pk = np.full(tot_c, 1 if has_ts else 0, dtype=np.uint8)
+                    packed = (qp_pk, t_aa_all[tp_abs], t3_r & 0x1F, tconf_sq_f32[t3_r >> 5], vq_pk, pq4_pk, hts_pk)
                 flat_pools.append(packed)
                 for k_i, (ai_k, hi_k, _, _, _, _, _, _) in enumerate(blist):
                     c_k = int(cnt_pos[k_i])
@@ -533,7 +685,10 @@ def _run_box_tracebacks_by_block(
                         d0 = int(new_off[k_i])
                         index_map[(ai_k, hi_k)] = (pool_id, d0, d0 + c_k)
             else:
-                flat_pools.append((np.empty(0, dtype=np.int32), np.empty(0, dtype=np.uint8), np.empty(0, dtype=np.uint8), np.empty(0, dtype=np.float32)))
+                flat_pools.append((
+                    np.empty(0, dtype=np.int32), np.empty(0, dtype=np.uint8), np.empty(0, dtype=np.uint8),
+                    np.empty(0, dtype=np.float32), np.empty(0, dtype=np.uint8), np.empty(0, dtype=np.int32), np.empty(0, dtype=np.uint8),
+                ))
         else:
             qpl, tal, tsl, tcl = [], [], [], []
             cur_o = 0
@@ -596,15 +751,22 @@ def _profile_groups(plans, boxes, q_gpu):
         start = stop
 
 
-def _write_footprints(jobs, traced, pools, original, output):
-    """Consume one bounded trace pool. Each job holds one strand's loci.
-
-    Preserve the ordered seed intervals within each locus. Single-locus jobs
-    share the native batched reducer; separate loci update only their own
-    aligned positions, using the unchanged per-locus reference calculation.
-    """
+def _write_footprints(jobs, traced, pools, original, output, *, tok_ctx: dict | None = None):
+    """Apply traced footprints to output arrays in query order (Dual-Scale KA-Root 256-VQ 3Di + 64-D vMF Token)."""
     q_aa, q_3di, q_prof, q_conf = original
     out_3di, out_prof, out_conf, updated = output
+    tm = tok_ctx.get("tm") if tok_ctx is not None else None
+    c256_f32 = tm.c256_f32 if tm is not None else None
+    pq_cb_f32 = tm.pq_cb if tm is not None else None
+    mu_rev = float(tm.mu_conf_rev) if tm is not None else 0.454634
+    c_cal_v = float(tok_ctx.get("c_cal", 0.72)) if tok_ctx is not None else 0.72
+    q_z_orig = tok_ctx.get("q_z_orig") if tok_ctx is not None else None
+    q_tok_enc_orig = tok_ctx.get("q_tok_enc_orig") if tok_ctx is not None else None
+    rep_mask = tok_ctx.get("rep_mask") if tok_ctx is not None else None
+    out_z = tok_ctx.get("out_z") if tok_ctx is not None else None
+    out_tok_conf = tok_ctx.get("out_tok_conf") if tok_ctx is not None else None
+    out_tok_enc = tok_ctx.get("out_tok_enc") if tok_ctx is not None else None
+
     singles, multi = [], []
     for job in jobs:
         (singles if len(job[3]) == 1 else multi).append(job)
@@ -622,50 +784,99 @@ def _write_footprints(jobs, traced, pools, original, output):
                 if a != col_offsets[-1]:
                     in_order = False
                 intervals.append((pid, a, b, weight))
-                col_offsets.append(col_offsets[-1] + b-a)
+                col_offsets.append(col_offsets[-1] + b - a)
             seed_offsets.append(len(intervals))
         n = col_offsets[-1]
-        if in_order and n == len(pools[0][0]):
-            qp, ta, ts, tc = pools[0]
+        if in_order and len(pools) == 1 and n == len(pools[0][0]):
+            p0 = pools[0]
+            if len(p0) == 7:
+                qp, ta, ts, tc, tvq, tpq4, thts = p0
+            else:
+                qp, ta, ts, tc = p0
+                tvq, tpq4, thts = ts, np.zeros(n, dtype=np.int32), np.zeros(n, dtype=np.uint8)
             w = np.asarray([x[3] for x in intervals], dtype=np.float32)
             cp = np.repeat(w, np.diff(col_offsets)) * tc
         else:
-            qp, ta, ts, tc, cp = (np.empty(n, dtype=dt) for dt in ('i4','u1','u1','f4','f4'))
+            qp, ta, ts, tc, cp, tvq, tpq4, thts = (
+                np.empty(n, dtype=dt) for dt in ('i4', 'u1', 'u1', 'f4', 'f4', 'u1', 'i4', 'u1')
+            )
             for dst, (pid, a, b, weight) in zip(col_offsets, intervals):
-                end = dst + b-a
-                for dest, source in zip((qp, ta, ts, tc), pools[pid]):
-                    dest[dst:end] = source[a:b]
+                end = dst + b - a
+                p_cur = pools[pid]
+                qp[dst:end] = p_cur[0][a:b]
+                ta[dst:end] = p_cur[1][a:b]
+                ts[dst:end] = p_cur[2][a:b]
+                tc[dst:end] = p_cur[3][a:b]
+                if len(p_cur) == 7:
+                    tvq[dst:end] = p_cur[4][a:b]
+                    tpq4[dst:end] = p_cur[5][a:b]
+                    thts[dst:end] = p_cur[6][a:b]
+                else:
+                    tvq[dst:end] = p_cur[2][a:b]
+                    tpq4[dst:end] = 0
+                    thts[dst:end] = 0
                 cp[dst:end] = tc[dst:end] * np.float32(weight)
-        native = henikoff_3di_profiles_batch_fast(
+        native = henikoff_dual_profiles_batch_fast(
             np.array([j[0] for j in singles], dtype=np.int64),
             np.array([j[1] for j in singles], dtype=np.int32),
             np.array([j[2] for j in singles], dtype=np.int64),
             np.asarray(seed_offsets, dtype=np.int32), np.asarray(col_offsets, dtype=np.int64),
-            qp, ta, ts, cp, tc, *original,
-            EXP_LAM_REF_MAT3DI_NATS, float(LAM_3DI_JOINT), float(PROF_3DI_SCALE), *output,
+            qp, ta, ts, cp, tc, tvq, tpq4, thts, *original,
+            EXP_KA_MAT3DI_NATS, float(LAM_3DI_KA_ROOT), float(PROF_3DI_SCALE), *output,
+            q_z=q_z_orig, q_tok_enc=q_tok_enc_orig, rep_mask=rep_mask,
+            c256_f32=c256_f32, pq_cb_f32=pq_cb_f32,
+            mu_conf_rev=mu_rev, c_cal_val=c_cal_v,
+            out_z=out_z, out_tok_conf=out_tok_conf, out_tok_enc=out_tok_enc,
         )
         if not native:
             multi.extend(singles)
     for qb, length, dest, loci in multi:
-        source = slice(qb, qb+length)
+        source = slice(qb, qb + length)
+        qz_sl = q_z_orig[source] if q_z_orig is not None else None
+        qte_sl = q_tok_enc_orig[source] if q_tok_enc_orig is not None else None
         for locus in loci:
             intervals = []
             for key, weight in locus:
                 tr = traced.get(key)
                 if tr is not None and weight > 1e-6:
                     pid, a, b = tr
-                    qp, ta, ts, tc = pools[pid]
-                    intervals.append((qp[a:b], ta[a:b].astype(np.int32), ts[a:b].astype(np.int32),
-                                      (weight * tc[a:b]).astype(np.float64), tc[a:b].astype(np.float64)))
-            pos, states, scores, conf = _henikoff_sparse_3di_profile_np(
-                q_aa[source], q_3di[source], q_prof[source], q_conf[source], intervals, copy_full=False,
+                    p_cur = pools[pid]
+                    if len(p_cur) == 7:
+                        qp, ta, ts, tc, tvq, tpq4, thts = p_cur
+                        vq_s, pq_s, hts_s = tvq[a:b], tpq4[a:b], thts[a:b]
+                    else:
+                        qp, ta, ts, tc = p_cur
+                        vq_s = ts[a:b]
+                        pq_s = np.zeros(b - a, dtype=np.int32)
+                        hts_s = np.zeros(b - a, dtype=np.uint8)
+                    intervals.append((
+                        qp[a:b], ta[a:b].astype(np.int32), ts[a:b].astype(np.int32),
+                        (weight * tc[a:b]).astype(np.float64), tc[a:b].astype(np.float64),
+                        vq_s, pq_s, hts_s,
+                    ))
+            pos, states, scores, conf, z_u, tc_u, has_ft_u = _henikoff_sparse_dual_profile_np(
+                q_aa[source], q_3di[source], q_prof[source], q_conf[source], intervals,
+                q_z_sl=qz_sl, q_tok_enc_sl=qte_sl,
+                c256_f32=c256_f32, pq_cb_f32=pq_cb_f32,
+                mu_conf_rev=mu_rev, c_cal_val=c_cal_v,
             )
             if len(pos):
                 ix = dest + pos
                 out_3di[ix], out_prof[ix], out_conf[ix] = states, scores, conf
                 if updated is not None:
                     updated[ix] = 1
-
+                if z_u is not None and out_z is not None:
+                    if rep_mask is not None:
+                        keep_rep = rep_mask[ix] > 0
+                        out_z[ix[~keep_rep]] = z_u[~keep_rep]
+                        if out_tok_conf is not None and tc_u is not None:
+                            out_tok_conf[ix[~keep_rep]] = tc_u[~keep_rep]
+                    else:
+                        out_z[ix] = z_u
+                        if out_tok_conf is not None and tc_u is not None:
+                            out_tok_conf[ix] = tc_u
+                    if out_tok_enc is not None and has_ft_u is not None:
+                        out_tok_enc[ix[has_ft_u]] = 1
 
 
 class _ProteinLoci:
@@ -818,6 +1029,7 @@ def build_blastp_round_profiles_columnar(
     use_dense_prefilter: bool = True,
     requests=None,
     q_tok_p3: dict | None = None,
+    q_tok_orig: dict | None = None,
 ) -> dict | None:
     """OpenMP C++ accelerated, per-locus isolated blastp Pass-2 profile builder (excluding seed targets from Pass-2 DP!)."""
     Nq = len(q_names_all)
@@ -927,9 +1139,12 @@ def build_blastp_round_profiles_columnar(
     out_3di = np.empty(tot_act, dtype=np.uint8)
     out_prof = np.empty((tot_act, 20), dtype=np.int8)
     out_conf = np.empty(tot_act, dtype=np.float32)
+    _tm_bp_r = getattr(models, "tok_manifold", None)
+    _cc_bp_r = max(0.1, float(getattr(models, "c_cal", None) or 0.72))
+    q_tok_base = q_tok_orig if q_tok_orig is not None else q_tok_p3
+    out_z = np.empty((tot_act, 64), dtype=np.int8) if (q_tok_base is not None and _tm_bp_r is not None) else None
+    out_tok_conf = np.empty(tot_act, dtype=np.float32) if out_z is not None else None
 
-    # One C++ job per (query, locus) — for single-locus proteins, 1 job == 1 query!
-    # For multi-locus proteins, first initialize output with original query arrays, then apply each locus cleanly!
     original = (q_aa_orig, q_3di_orig, q_prof_orig, q_conf_orig)
     output = (out_3di, out_prof, out_conf, None)
     for ai, qi in enumerate(active.tolist()):
@@ -937,24 +1152,47 @@ def build_blastp_round_profiles_columnar(
         target = slice(act_off[ai], act_off[ai+1])
         for src, dest in zip(original[1:], output):
             dest[target] = src[start:stop]
+        if out_z is not None and out_tok_conf is not None:
+            out_z[target] = q_tok_base["q_z_i8"][start:stop]
+            out_tok_conf[target] = q_conf_orig[start:stop]
+
+    bp_tok_ctx = {
+        "tm": _tm_bp_r,
+        "c_cal": _cc_bp_r,
+        "q_z_orig": q_tok_base["q_z_i8"] if out_z is not None else None,
+        "q_tok_enc_orig": None,
+        "rep_mask": None,
+        "out_z": out_z,
+        "out_tok_conf": out_tok_conf,
+        "out_tok_enc": None,
+    } if _tm_bp_r is not None else None
 
     one_locus = loci.counts == 1
     def project(group, boxes, result):
         a, z = group.start, group.stop
         if isinstance(result, _ProfileColumns):
-            # For consecutive single-locus inputs the trace order *is* the
-            # reduction order. Columns with zero weight cannot contribute.
             begin = ptr[a:z+1] - ptr[a]
             job_weights = weights[order[ptr[a]:ptr[z]]]
             job_weights = np.where(job_weights > 1e-6, job_weights, 0.).astype(np.float32)
-            qp, ta, ts, tc = result.columns
+            p_cols = result.columns
+            if len(p_cols) == 7:
+                qp, ta, ts, tc, tvq, tpq4, thts = p_cols
+            else:
+                qp, ta, ts, tc = p_cols
+                tvq, tpq4, thts = ts, np.zeros(len(qp), dtype=np.int32), np.zeros(len(qp), dtype=np.uint8)
             cp = np.repeat(job_weights, np.diff(result.offsets)) * tc
-            ok = henikoff_3di_profiles_batch_fast(
+            ok = henikoff_dual_profiles_batch_fast(
                 s_offsets_orig[active[a:z]], act_lens[a:z], act_off[a:z], begin.astype(np.int32),
-                result.offsets, qp, ta, ts, cp, tc, *original,
-                EXP_LAM_REF_MAT3DI_NATS, float(LAM_3DI_JOINT), float(PROF_3DI_SCALE), *output,
+                result.offsets, qp, ta, ts, cp, tc, tvq, tpq4, thts, *original,
+                EXP_KA_MAT3DI_NATS, float(LAM_3DI_KA_ROOT), float(PROF_3DI_SCALE), *output,
+                q_z=(q_tok_base["q_z_i8"] if out_z is not None else None),
+                c256_f32=(_tm_bp_r.c256_f32 if _tm_bp_r is not None else None),
+                pq_cb_f32=(_tm_bp_r.pq_cb if _tm_bp_r is not None else None),
+                mu_conf_rev=(float(_tm_bp_r.mu_conf_rev) if _tm_bp_r is not None else 0.454634),
+                c_cal_val=_cc_bp_r,
+                out_z=out_z, out_tok_conf=out_tok_conf,
             )
-            del qp, ta, ts, tc, cp
+            del qp, ta, ts, tc, cp, tvq, tpq4, thts
             if ok:
                 return
             traced = {}
@@ -970,7 +1208,7 @@ def build_blastp_round_profiles_columnar(
             jobs.append((int(s_offsets_orig[active[ai]]), int(act_lens[ai]), int(act_off[ai]), [
                 [((ai, h), float(weights[ptr[ai] + h])) for h in loc['seed_indices']] for loc in loci.rows(ai)
             ]))
-        _write_footprints(jobs, traced, pools, original, output)
+        _write_footprints(jobs, traced, pools, original, output, tok_ctx=bp_tok_ctx)
         del jobs, traced, pools, result
 
     # The projection writes exactly the query range that owns these
@@ -1035,10 +1273,14 @@ def build_blastp_round_profiles_columnar(
                 rows_b, cols_b = np.nonzero((gb_b == bi) & (gt_b >= 0))
                 if len(rows_b):
                     prev_surv_by_bi[bi] = aq[rows_b], gt_b[rows_b, cols_b]
+    act_tok_out = None
+    if out_z is not None and out_tok_conf is not None and _tm_bp_r is not None and tot_act > 0:
+        act_aa_tmp = np.concatenate([q_aa_orig[s_offsets_orig[qi]:s_offsets_orig[qi + 1]] for qi in active.tolist()])
+        act_tok_out = _tm_bp_r.build_query_buffers(act_off, act_aa_tmp, out_tok_conf, out_z, _cc_bp_r, q_stride=1)
     return {
         "refined_q": active.tolist(), "self_dig_by_ai": own, "loci_by_ai": loci,
         "act_off": act_off, "act_lens": act_lens, "act_3di": out_3di,
-        "act_prof": out_prof, "act_conf": out_conf,
+        "act_prof": out_prof, "act_conf": out_conf, "act_tok": act_tok_out,
         "prev_surv_by_bi": prev_surv_by_bi, "skip_keys_by_bi": skip,
     }
 
@@ -1170,6 +1412,7 @@ def build_blastx_round_profiles(
     use_dense_prefilter: bool = True,
     defer_barycenter: bool = False,
     allow_lazy_runner: bool = False,
+    q_tok_cur: dict | None = None,
 ) -> dict | None:
     """OpenMP C++ accelerated, per-locus isolated 6-frame blastx Pass-2 profile builder (active windows only)."""
     blocks_by_id = {b.block_id: (bi, b) for bi, b in enumerate(idx.blocks)}
@@ -1374,8 +1617,10 @@ def build_blastx_round_profiles(
     act_enc_mask = np.empty(tot_act_nt, dtype=np.uint8)
     act_upd_mask = np.zeros(tot_act_nt, dtype=np.uint8)
     q_tok_0 = qdata_orig.get("_q_tok_p3")
+    q_tok_tb = q_tok_cur if q_tok_cur is not None else q_tok_0
     _tm_bx_r = getattr(models, "tok_manifold", None) if q_tok_0 is not None else None
     act_z_i8 = np.zeros((tot_act_nt, 64), dtype=np.int8) if q_tok_0 is not None else None
+    act_tok_conf_flat = np.empty(tot_act_nt, dtype=np.float32) if q_tok_0 is not None else None
     act_tok_enc_mask = np.empty(tot_act_nt, dtype=np.uint8) if q_tok_0 is not None else None
 
     for ai, qi, _, _, _ in query_plans:
@@ -1387,6 +1632,8 @@ def build_blastx_round_profiles(
             act_3di_flat[as0:as1] = q_3di_0[ss0:ss1]
             act_prof_flat[as0:as1] = q_prof_0[ss0:ss1]
             act_conf_flat[as0:as1] = q_conf_0[ss0:ss1]
+            if act_tok_conf_flat is not None:
+                act_tok_conf_flat[as0:as1] = q_conf_0[ss0:ss1]
             act_enc_mask[as0:as1] = q_enc_0[ss0:ss1]
             if act_z_i8 is not None and act_tok_enc_mask is not None:
                 act_z_i8[as0:as1] = q_tok_0["q_z_i8"][ss0:ss1]
@@ -1412,7 +1659,7 @@ def build_blastx_round_profiles(
         traced, pools = _run_box_tracebacks_by_block(
             boxes, idx, models, s_off_0, q_aa_0, q_3di_cur, q_alpha_orig, q_bias_cur, q_prof_cur,
             CALIBRATED_GO_J, CALIBRATED_GE_J, CALIBRATED_FS_J, CALIBRATED_STOP_PEN, 3, rvq_lut_bx,
-            q_gpu=q_gpu, use_gpu=use_gpu, q_tok_p3=q_tok_0,
+            q_gpu=q_gpu, use_gpu=use_gpu, q_tok_p3=q_tok_tb,
         )
         wave_rep_pos: dict[int, np.ndarray] = {}
 
@@ -1524,6 +1771,8 @@ def build_blastx_round_profiles(
                         act_3di_flat[a_pos] = s3_k
                         act_prof_flat[a_pos] = pr_k
                         act_conf_flat[a_pos] = cf_k
+                        if act_tok_conf_flat is not None:
+                            act_tok_conf_flat[a_pos] = cf_k
                         act_enc_mask[a_pos] = 1
                         if z_k is not None and q_tok_rep is not None and act_z_i8 is not None and act_tok_enc_mask is not None:
                             q_tok_rep["q_z_i8"][g_pos] = z_k
@@ -1574,8 +1823,23 @@ def build_blastx_round_profiles(
                          for h in lp[3]] for lp in plan if lp[0] == strand]
                 if loci:
                     jobs.append((int(s_off_0[old]), int(s_lens_act[new]), int(s_off_act[new]), loci))
+        bx_rep_mask = None
+        if wave_rep_pos and act_z_i8 is not None:
+            bx_rep_mask = np.zeros(tot_act_nt, dtype=np.uint8)
+            for nsi_r, rp_pos in wave_rep_pos.items():
+                bx_rep_mask[int(s_off_act[nsi_r]) + rp_pos] = 1
+        bx_tok_ctx = {
+            "tm": getattr(models, "tok_manifold", None),
+            "c_cal": _cc_r,
+            "q_z_orig": (q_tok_rep["q_z_i8"] if q_tok_rep is not None else (q_tok_0["q_z_i8"] if q_tok_0 is not None else None)),
+            "q_tok_enc_orig": q_enc_base,
+            "rep_mask": bx_rep_mask,
+            "out_z": act_z_i8,
+            "out_tok_conf": act_tok_conf_flat,
+            "out_tok_enc": act_tok_enc_mask,
+        }
         _write_footprints(jobs, traced, pools, (q_aa_0, q_3di_base, q_prof_base, q_conf_base),
-                          (act_3di_flat, act_prof_flat, act_conf_flat, act_upd_mask))
+                          (act_3di_flat, act_prof_flat, act_conf_flat, act_upd_mask), tok_ctx=bx_tok_ctx)
         for nsi_r, rp_pos in wave_rep_pos.items():
             act_upd_mask[int(s_off_act[nsi_r]) + rp_pos] = 1
         del jobs, traced, pools
@@ -1654,8 +1918,9 @@ def build_blastx_round_profiles(
 
     act_q_tok = None
     if act_z_i8 is not None and act_tok_enc_mask is not None and _tm_bx_r is not None and tot_act_nt > 0:
+        _bx_tcf = act_tok_conf_flat if act_tok_conf_flat is not None else act_conf_flat
         act_q_tok = _tm_bx_r.build_query_buffers(
-            s_off_act, act_aa_flat, act_conf_flat, act_z_i8, _cc_r, q_stride=3, q_enc_mask=act_tok_enc_mask,
+            s_off_act, act_aa_flat, _bx_tcf, act_z_i8, _cc_r, q_stride=3, q_enc_mask=act_tok_enc_mask,
         )
     qdata_act = {
         "q_names": act_q_names,

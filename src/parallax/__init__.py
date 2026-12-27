@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING
 if sys.platform == "darwin":
     os.environ.setdefault("NUMBA_THREADING_LAYER", "workqueue")
 
-__version__ = "1.0.1"
+__version__ = "1.1.0"
 
 if TYPE_CHECKING:
     from .engine import ParallaxIndex, ParallaxModels, index, search, calibrate_alp

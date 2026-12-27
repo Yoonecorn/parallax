@@ -111,11 +111,12 @@ class UniversalTokenManifold:
     @torch.no_grad()
     def project_batch_on_device(
         self,
-        h_f: torch.Tensor,         # (B, L, 1024) float32
+        h_f: torch.Tensor,         # (B, L, 1024) float32 or bfloat16
         p3_f: torch.Tensor,        # (B, L, 20) float32
         aa_idx_t: torch.Tensor,    # (B, L) long/int in 0..21
         need_query_z_i8: bool = True,
         need_target_codes: bool = True,
+        *, _scratch=None,
     ):
         """Project ProstT5 hidden states & 3Di posteriors directly on device in-flight.
 
@@ -134,7 +135,14 @@ class UniversalTokenManifold:
             return (z_u8, z_i32, z_i8) if need_target_codes else (None, None, z_i8)
 
         aa_cl = aa_idx_t.reshape(N).clamp(0, 21).long()
-        hc = h_f.reshape(N, D) - dt["mu_aa"].index_select(0, aa_cl)
+        # index_select produces private FP32 storage. The subtraction
+        # promotes BF16 exactly, with no need to materialize a float input.
+        if _scratch is None:
+            hc = dt["mu_aa"].index_select(0, aa_cl)
+        else:
+            hc = _scratch.view(N, D)
+            torch.index_select(dt["mu_aa"], 0, aa_cl, out=hc)
+        torch.sub(h_f.reshape(N, D), hc, out=hc)
         assign = None
         proj_fn = None
         if dev.type == "cuda":

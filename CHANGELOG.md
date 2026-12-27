@@ -1,5 +1,23 @@
 # Changelog
 
+## [1.1.0] - 2026-12-26
+
+### Added & Changed
+- **Dual-Scale Karlin-Altschul-Root (`beta* = lam_0 = 0.720477`) Iterative Propagation (`ABI 21/9/11`):** Propagates both 256-centroid posterior-3Di distributions (via exact KA unit-root likelihood mixing) and 64-D von Mises-Fisher spherical resultant structural tokens with coherence damping (`||R_i||_2 * bar_phi`) across both `blastp` and `blastx`, plus immutable Round-1 token anchoring for `n_iters >= 3` and native OpenMP C++ `uint32` `PQ4` column gathering.
+- **Monotone-Superset Posterior-Credible `3Di` Neighborhood 5-mer Prefilter + Projected-CSR Parity:** Adds a non-evicting posterior-credible `3Di` neighborhood seed stream (`NB_DROP_KA_INT8 = round(16 * H(pi_0) / lam_0) = 55`, `NB_MIN_INFO_NATS = 2 * H(pi_0) = 4.9134`) and posterior-profile ungapped extension across both CPU and GPU (including `parallax_cuda_mark_query_ranks_prof` and `visible_rank` parity for sharded/10M-target projected CSR, plus consistent 1-block == multi-block `SPARSE_TOP_K = 128` `nb_only` caps). Keeps `half_w = 23` (`ka_pi0_v1`) for 100% zero-reindex compatibility with v1.0.0/v1.0.1 `.pxdb` indexes.
+- **Exact `Q <-> T` Symmetric Zero-Centered `B_fold` Gate:** Aligns query-side fold-manifold confidence zero-centering algebraically with target-side gating (`_zero_center_query_fold_conf`).
+- **Sub-3.25 GiB Peak VRAM Streaming ProstT5 Encoder, `--devices` Multi-GPU `makedb` & CPU ESM Rotary-Cache Fix:** Streams ProstT5-24L with bit-exact int8 weight-only group projections and tight activation lifetimes, cutting one-shot CLI peak `nvidia-smi` VRAM by **28.2%–35.2%**: `makedb` SCOPe40 4,793 → **3,105 MiB** (3.03 GiB), 10k × 558k Swiss-Prot `blastp -n 2` 4,687 → **3,121 MiB** (3.05 GiB), and *Sulfolobus* CDS × 558k `blastx -n 2` 4,799 → **3,447 MiB** (3.37 GiB). Adds `--devices 0,1,2,3` multi-GPU parallel indexing to `parallax makedb` and fixes a thread-safety race in CPU ESM rotary caches.
+- **Strict `-e` Invariance Fix:** Sets internal iterative working threshold `e_work = max(evalue, 10.0, inc_ev_eff)` so `-e 1e-3` vs `-e 10.0` produce identical hits (`symdiff = 0` across 6,202 shared pairs).
+
+### Verified Paired Results (H100, Official `score_parallax.py v1.1`, vs. v1.0.1)
+- **18-for-18 Unanimous Superfamily AUC1 Wins (6/6 Disjoint `n=2`, 6/6 Disjoint `n=1`, 6/6 Standard `n=2`):**
+  - Strict Disjoint <=30% `n=2`: Mean6 SF AUC1 0.47731 → **0.49456** (+1.72 pp; `150bp` +3.15 pp, `300bp` +2.99 pp, `fs5` +1.61 pp), Mean6 F1@1e-3 0.66520 → **0.66622** (+0.10 pp), decoys 3 → 4.
+  - Strict Disjoint <=30% `n=1`: Mean6 SF AUC1 0.44568 → **0.46652** (+2.08 pp).
+  - Standard Open `n=2`: Mean6 SF AUC1 0.53131 → **0.54110** (+0.98 pp), total decoys **8 == 8** (+0).
+  - *Sulfolobus* CDS × 558k Swiss-Prot: 1736 → **1739** real archaeal CDS genes @1e-3 (1594 → **1596** @1e-5).
+- **Honest Tradeoffs:** Paired H100 wall time rises on 10k × 558k `blastp -n 2` CLI (62.71 → 82.97 s, +32.3%; host `VmHWM` 9,468.9 → 9,427.0 MB alongside 3,121 MiB GPU VRAM), *Sulfolobus* CDS × 558k CLI (74.34 → 85.48 s, +15.0%), `makedb` SCOPe40 (36.64 → 38.01 s), and the 12 SCOPe40/CATH40 tasks (+4.2%–+21.5%); Disjoint decoys@1e-3 move 3 → 4 (0 at 1e-5; Standard 8 == 8), wrong-fold@1e-3 move 197 → 223 Disjoint and 429 → 473 Standard, single-threshold F1@1e-3 shifts slightly on select tasks (largest −0.81 pp on Disjoint `cath40_fs5` alongside +1.61 pp SF AUC1), and 10k × 558k `q@1e-3` moves 9,982 → 9,981 (9,969 == 9,969 at 1e-5).
+- **All 5/5 Null Classes & Verification:** Class 1 vs 558k identical (`dinuc 0/0`, `lowcomp 0/0`, `polyg20 0/0`, `rev_sprot.faa 0/0`, `rev_sprot.fna 1/0`, `hg38 706/687`); Class 2 `0` symdiff across all 8 invariances + byte-exact CLI token repartitioning; Class 3 `0` flips (5 seeds); Class 4 `1k <-> 100k` role-swap `0/0` & `2/0`; Class 5 `0/0/0/0` across 1k / 5k / 25k / 1,117,322 IID targets; 486 passed, 1 skipped GPU pytest (`0` `nvcc` warnings, `9/9` strict C++ compiles, PyTorch 2.5.1 / Triton 3.1.0 dual-stack L4 smoke PASS).
+
 ## [1.0.1] - 2026-12-26
 
 ### Added & Changed

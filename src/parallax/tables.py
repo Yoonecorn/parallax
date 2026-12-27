@@ -248,3 +248,33 @@ LAM_REF_JOINT: float = _solve_joint_lam_ref(BLOSUM62_NATS, MAT3DI_NATS, AA_BG_PR
 # Uniform-20-state reference 3Di exponential scale inside S_joint = (1 - alpha)*S_evo + alpha*S_3Di: beta = alpha * lam_ref (~0.4127).
 LAM_3DI_JOINT: float = float(CALIBRATED_W_3DI_MAX) * LAM_REF_JOINT
 EXP_LAM_REF_MAT3DI_NATS: np.ndarray = np.ascontiguousarray(np.exp(LAM_3DI_JOINT * MAT3DI_NATS.astype(np.float64)), dtype=np.float64)
+
+def _derive_mat3di_ka_unit_root_and_shannon(m3di: np.ndarray, prof_scale: float) -> tuple[float, np.ndarray, float, int, float]:
+    """Solve exp(lam0 * M) @ pi0 = 1 (exact Karlin-Altschul unit root & equilibrium) for MAT3DI_NATS."""
+    m64 = np.asarray(m3di[:20, :20], dtype=np.float64)
+    ones = np.ones(20, dtype=np.float64)
+    lo, hi = 0.50, 1.00
+    for _ in range(80):
+        mid = 0.5 * (lo + hi)
+        try:
+            pg = np.linalg.solve(np.exp(mid * m64), ones)
+            if np.all(pg > 0.0) and float(np.sum(pg)) > 1.0:
+                lo = mid
+            else:
+                hi = mid
+        except np.linalg.LinAlgError:
+            hi = mid
+    lam0 = 0.5 * (lo + hi)
+    pi0 = np.linalg.solve(np.exp(lam0 * m64), ones)
+    pi0 = np.maximum(pi0, 1e-15)
+    pi0 = pi0 / float(np.sum(pi0))
+    h_shannon = -float(np.sum(pi0 * np.log(pi0)))
+    exp_ka = np.ascontiguousarray(np.exp(lam0 * m64), dtype=np.float64)
+    nb_drop_int8 = int(round(float(prof_scale) * h_shannon / lam0))
+    nb_min_info_nats = float(2.0 * h_shannon)
+    return float(lam0), exp_ka, h_shannon, nb_drop_int8, nb_min_info_nats
+
+
+LAM_3DI_KA_ROOT, EXP_KA_MAT3DI_NATS, H_3DI_SHANNON, NB_DROP_KA_INT8, NB_MIN_INFO_NATS = (
+    _derive_mat3di_ka_unit_root_and_shannon(MAT3DI_NATS, PROF_3DI_SCALE)
+)

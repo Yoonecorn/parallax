@@ -758,6 +758,10 @@ if _cand_cu is not None:
                 _pp_fn = _CUDA_LIB.parallax_cuda_pack_profile
                 _pp_fn.argtypes = [ctypes.c_int32] + [ctypes.c_void_p] * 16
                 _pp_fn.restype = ctypes.c_int32
+            if hasattr(_CUDA_LIB, "parallax_cuda_pack_profile_dual"):
+                _ppd_fn = _CUDA_LIB.parallax_cuda_pack_profile_dual
+                _ppd_fn.argtypes = [ctypes.c_int32] + [ctypes.c_void_p] * 21
+                _ppd_fn.restype = ctypes.c_int32
             if hasattr(_CUDA_LIB, "parallax_cuda_evo_screen"):
                 _es_fn = _CUDA_LIB.parallax_cuda_evo_screen
                 _es_fn.argtypes = (
@@ -956,6 +960,7 @@ class _TokV2WaveRunner:
         self.t_gpu = t_gpu
         self._lut256 = None
         self._profile_pack = None
+        self._gather = None
         self._cap = 0
         self._exp_t = None
         self.q_offsets_cpu = None
@@ -985,6 +990,7 @@ class _TokV2WaveRunner:
 
     def __exit__(self, exc_type, exc, tb):
         self._query_z = self._raw_z = None
+        self._gather = None
         if self.active:
             self.q_gpu = self._raw_query
         self._lut256 = None
@@ -994,6 +1000,7 @@ class _TokV2WaveRunner:
     def prioritize(self, query, offset, length, units, can_inline):
         self.q_gpu = self._raw_query
         self._query_z = self._raw_z
+        self._gather = None
         old = self.q_offsets_cpu
         group = getattr(_CUDA_LIB, 'parallax_cuda_query_groups', None)
         if group is not None and not can_inline and len(query):
@@ -1023,14 +1030,21 @@ class _TokV2WaveRunner:
                     rc = _CUDA_LIB.parallax_cuda_expand_profile_rows(rows, runs.data_ptr(), take.data_ptr(), stream)
                     if rc:
                         raise RuntimeError(f'CUDA profile indexing failed ({rc})')
+                    # The native waves already partition the packed profile.
+                    # Materialize only the wave about to run, not an extra
+                    # copy of all query vectors and their residue columns.
+                    size = max(w[3] for w in waves)
                     packed = dict(self._raw_query)
-                    # The shifted entries are origins plus the caller's unchanged
-                    # pair offset, not physical sequence boundaries.
-                    packed['s_offsets'] = torch.from_numpy(starts).to(self.dev, non_blocking=True)
+                    origins = torch.from_numpy(starts).to(self.dev, non_blocking=True)
+                    packed['s_offsets'] = torch.empty_like(origins)
+                    columns = []
                     for name in ('q_aa','q_alpha','q_3di','q_bias','q_phi_u8','q_tok_bias_u8','q_3di_prof'):
-                        a = self._raw_query[name]
-                        packed[name] = a.reshape(-1,20 if name=='q_3di_prof' else 1).index_select(0,take)
-                    self._query_z = self._raw_z.reshape(-1,64).index_select(0,take)
+                        a = self._raw_query[name].reshape(-1,20 if name=='q_3di_prof' else 1)
+                        packed[name] = a.new_empty((size,a.shape[1]))
+                        columns.append((a, packed[name]))
+                    self._query_z = self._raw_z.new_empty((size,64))
+                    columns.append((self._raw_z.reshape(-1,64), self._query_z))
+                    self._gather = (origins, take, columns)
                     self.q_gpu = packed
                     return order, waves
                 except torch.cuda.OutOfMemoryError:
@@ -1058,6 +1072,15 @@ class _TokV2WaveRunner:
         return perm, waves
 
     def prepare_wave(self, base_qp: int | None, wave_res: int, stream_ptr: int, lanes=1) -> _CudaTokV2CtxC:
+        if self._gather is not None:
+            # Subtracting the same origin from each packed query and the
+            # profile bank preserves row addresses, including lane padding.
+            origins, take, columns = self._gather
+            torch.sub(origins, base_qp, out=self.q_gpu['s_offsets'])
+            rows = take[base_qp:base_qp + wave_res]
+            for source, dest in columns:
+                torch.index_select(source, 0, rows, out=dest[:wave_res])
+            base_qp = 0
         if base_qp is None:
             if self._profile_pack is None:
                 self._profile_pack = torch.cat((self._exp_t.reshape(-1), self.q_gpu['_tok_c256_f32'].reshape(-1)))
@@ -1413,6 +1436,9 @@ def fsw3_dual_score_batch_cuda(
     dev = q_gpu["q_aa"].device
     dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
     torch.cuda.set_device(dev_idx)
+    # The preceding retrieval or calibration phase has finished. Its
+    # cached segments cannot be combined into one contiguous work queue.
+    torch.cuda.empty_cache()
     _ensure_cuda_tables(rvq_cb, b62, m3di, device=dev)
     _, sm_count = _get_cuda_l2_sm(dev_idx)
     cursor = _get_cuda_cursor(dev_idx, dev)
@@ -1781,6 +1807,9 @@ def _trace_rows_cuda(
     dev = q_gpu["q_aa"].device
     dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
     torch.cuda.set_device(dev_idx)
+    # The preceding retrieval or calibration phase has finished. Its
+    # cached segments cannot be combined into one contiguous work queue.
+    torch.cuda.empty_cache()
     _ensure_cuda_tables(rvq_cb, b62, m3di, device=dev)
     _, sm_count = _get_cuda_l2_sm(dev_idx)
     cursor = _get_cuda_cursor(dev_idx, dev)
@@ -2136,11 +2165,11 @@ def fsw3_trace_box_columns_batch_fast(
 
 class _ProfileColumns(NamedTuple):
     offsets: np.ndarray
-    columns: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]
+    columns: tuple
 
 
-def _pack_profile(fn, pt, off, gpu_counts, q, t, targets, confidence, order, counts):
-    """Restore seed order, gathering only aligned residues, not the whole DB."""
+def _pack_profile(fn, pt, off, gpu_counts, q, t, targets, confidence, order, counts, fn_dual=None):
+    """Restore seed order, gathering only aligned residues (incl. optional 256-VQ & PQ4 token codes), not the whole DB."""
     dev = pt.device
     new_off = np.zeros(len(counts)+1, np.int64)
     new_off[order+1] = np.maximum(counts, 0)
@@ -2148,15 +2177,35 @@ def _pack_profile(fn, pt, off, gpu_counts, q, t, targets, confidence, order, cou
     n = int(new_off[-1])
     dst = torch.from_numpy(new_off[order]).to(dev)
     lut = torch.from_numpy(confidence).to(dev)
+    bad = torch.zeros(1, device=dev, dtype=torch.int32)
+    if fn_dual is not None:
+        result = tuple(torch.empty(n, device=dev, dtype=dt)
+                       for dt in (torch.int32, torch.uint8, torch.uint8, torch.float32, torch.uint8, torch.int32, torch.uint8))
+        tvq_g = targets.get('t_p3_vq')
+        tpq_g = targets.get('t_tok_pq4')
+        has_g = (tvq_g is not None and tpq_g is not None and tvq_g.numel() == targets['t_aa'].numel() and tpq_g.numel() == targets['t_aa'].numel())
+        vq_ptr = int(tvq_g.data_ptr()) if has_g else 0
+        pq_ptr = int(tpq_g.data_ptr()) if has_g else 0
+        rc = fn_dual(
+            len(counts),
+            pt.data_ptr(), off.data_ptr(), gpu_counts.data_ptr(), dst.data_ptr(),
+            q.data_ptr(), t.data_ptr(),
+            targets['t_offsets'].data_ptr(), targets['t_aa'].data_ptr(), targets['t_3di'].data_ptr(), lut.data_ptr(),
+            vq_ptr, pq_ptr,
+            *(a.data_ptr() for a in result), bad.data_ptr(),
+            torch.cuda.current_stream(dev).cuda_stream,
+        )
+        if rc or int(bad.item()):
+            raise RuntimeError(f'Invalid GPU dual profile gather ({rc})')
+        return _ProfileColumns(new_off, tuple(a.cpu().numpy() for a in result))
     result = tuple(torch.empty(n, device=dev, dtype=dt)
                    for dt in (torch.int32, torch.uint8, torch.uint8, torch.float32))
-    bad = torch.zeros(1, device=dev, dtype=torch.int32)
     args = (pt, off, gpu_counts, dst, q, t, targets['t_offsets'], targets['t_aa'], targets['t_3di'], lut, *result, bad)
-    # argtypes/restype bound once at _CUDA_LIB init
     rc = fn(len(counts), *(a.data_ptr() for a in args), torch.cuda.current_stream(dev).cuda_stream)
     if rc or int(bad.item()):
         raise RuntimeError(f'Invalid GPU profile gather ({rc})')
-    return _ProfileColumns(new_off, tuple(a.cpu().numpy() for a in result))
+    cols_np = tuple(a.cpu().numpy() for a in result)
+    return _ProfileColumns(new_off, (*cols_np, cols_np[2].copy(), np.zeros(n, dtype=np.int32), np.zeros(n, dtype=np.uint8)))
 
 
 def _box_schedule(cells, lengths, sm_count, budget):
@@ -2359,24 +2408,32 @@ def fsw3_trace_box_columns_batch_cuda(
         fb_off, fb_cnt, fb_qp, fb_tp = fb
         cnt_s[ov_idx] = fb_cnt
     pack = getattr(_CUDA_LIB, 'parallax_cuda_pack_profile', None)
+    pack_dual = getattr(_CUDA_LIB, 'parallax_cuda_pack_profile_dual', None)
     if (pack is not None and pack_confidence is not None and pack_confidence.shape == (8,)
             and pack_confidence.dtype == np.float32 and pack_confidence.flags.c_contiguous):
         if np.any(cnt_s > caps_s):
             raise RuntimeError('Invalid profile box width')
         packed = _pack_profile(pack, pt_g, off_g, cnt_g, oqp_g, otp_g, t_gpu,
-                               pack_confidence, order, cnt_s)
+                               pack_confidence, order, cnt_s, fn_dual=pack_dual)
         # Only the oversized boxes used host traceback; fill those spans here.
-        qp, ta, ts, tc = packed.columns
-        for i, s in enumerate(ov_idx.tolist()):
-            count = int(cnt_s[s])
-            if count <= 0:
-                continue
-            a = int(fb_off[i]); b = int(packed.offsets[order[s]])
-            use = slice(b, b+count)
-            pos = int(t_off_c[pt_s[s]]) + fb_tp[a:a+count].astype(np.int64)
-            raw = t_3di_c[pos]
-            qp[use] = fb_qp[a:a+count]; ta[use] = t_aa_c[pos]
-            ts[use] = raw & 31; tc[use] = pack_confidence[raw >> 5]
+        if len(ov_idx) > 0:
+            qp, ta, ts, tc, tvq, tpq4, thts = packed.columns
+            ht_fb = t_gpu.get('_host_tok')
+            has_ht_fb = (ht_fb is not None and 't_p3_vq' in ht_fb and 't_tok_pq4' in ht_fb
+                         and len(ht_fb['t_p3_vq']) == len(t_aa_c) and len(ht_fb['t_tok_pq4']) == len(t_aa_c))
+            for i, s in enumerate(ov_idx.tolist()):
+                count = int(cnt_s[s])
+                if count <= 0:
+                    continue
+                a = int(fb_off[i]); b = int(packed.offsets[order[s]])
+                use = slice(b, b+count)
+                pos = int(t_off_c[pt_s[s]]) + fb_tp[a:a+count].astype(np.int64)
+                raw = t_3di_c[pos]
+                qp[use] = fb_qp[a:a+count]; ta[use] = t_aa_c[pos]
+                ts[use] = raw & 31; tc[use] = pack_confidence[raw >> 5]
+                tvq[use] = ht_fb['t_p3_vq'][pos] if has_ht_fb else (raw & 31)
+                tpq4[use] = ht_fb['t_tok_pq4'][pos] if has_ht_fb else 0
+                thts[use] = 1 if has_ht_fb else 0
         return packed
 
     oqp_s = oqp_g.cpu().numpy()

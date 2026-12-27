@@ -41,6 +41,23 @@ _DEFAULT_ESM2_35M_CFG = {
 }
 
 
+def _float_copy(x, scratch):
+    if scratch is None:
+        return x.to(dtype=torch.float32, copy=True)
+    return scratch.copy_(x)
+
+
+def _head_storage(backbone, shape):
+    # The transformer is finished. Its attention/FFN arena is now available
+    # for the heads. Use two non-overlapping views: the immutable padded
+    # states in BF16, and one FP32 copy for all sequential consumers.
+    arena = getattr(backbone, '_pk_big_buf', None)
+    size = math.prod(shape)
+    if arena is None or arena.dtype != torch.bfloat16 or arena.numel() < size * 3:
+        return None, None
+    return arena[2*size:3*size].view(shape), arena[:2*size].view(torch.float32).view(shape)
+
+
 class MaskedProstT5CNN3DiHead(nn.Module):
     """MIT ProstT5 2-layer Conv2d 3Di head with exact <eos>/<pad> masking for batch invariance."""
     def __init__(self, d_in: int = 1024):
@@ -52,9 +69,9 @@ class MaskedProstT5CNN3DiHead(nn.Module):
             _layers.Conv2d(32, 20, kernel_size=(7, 1), padding=(3, 0)),
         )
 
-    def forward(self, h_res: torch.Tensor, res_mask: torch.Tensor) -> torch.Tensor:
+    def forward(self, h_res: torch.Tensor, res_mask: torch.Tensor, *, _scratch=None) -> torch.Tensor:
         # h_res: (B, L, D), res_mask: (B, 1, L)
-        x = h_res.to(dtype=torch.float32, copy=True).transpose(1, 2).unsqueeze(-1)
+        x = _float_copy(h_res, _scratch).transpose(1, 2).unsqueeze(-1)
         m = res_mask.to(device=x.device, dtype=x.dtype).unsqueeze(-1)
         x.mul_(m)
         n_layers = len(self.classifier)
@@ -76,8 +93,8 @@ class MaskedResConvPSSMHead(nn.Module):
         self.norm2 = _layers.LayerNorm(d_hid)
         self.proj_out = _layers.Conv1d(d_hid, 20, kernel_size=1)
 
-    def forward(self, h_res: torch.Tensor, res_mask: torch.Tensor) -> torch.Tensor:
-        x = h_res.to(dtype=torch.float32, copy=True).transpose(1, 2)
+    def forward(self, h_res: torch.Tensor, res_mask: torch.Tensor, *, _scratch=None) -> torch.Tensor:
+        x = _float_copy(h_res, _scratch).transpose(1, 2)
         m = res_mask.to(device=x.device, dtype=x.dtype)
         x = self.proj_in(x.mul_(m)) * m
         r = F.gelu(self.norm1(self.conv1(x).transpose(1, 2)).transpose(1, 2)) * m
@@ -137,11 +154,11 @@ class ParallaxProstT5(nn.Module):
             pssm = None
         return pssm, l3, h_res
 
-    def forward_heads_only(self, h_res: torch.Tensor, res_mask_2d: torch.Tensor, need_pssm: bool = True):
+    def forward_heads_only(self, h_res: torch.Tensor, res_mask_2d: torch.Tensor, need_pssm: bool = True, *, _scratch=None):
         res_mask = res_mask_2d.unsqueeze(1)
-        l3 = self.head_3di(h_res, res_mask)
+        l3 = self.head_3di(h_res, res_mask, _scratch=_scratch)
         if need_pssm:
-            pssm = self.head_pssm(h_res, res_mask) if self.head_pssm_type == "resconv256" else self.head_pssm(h_res.float())
+            pssm = self.head_pssm(h_res, res_mask, _scratch=_scratch) if self.head_pssm_type == "resconv256" else self.head_pssm(h_res.float())
         else:
             pssm = None
         return pssm, l3
@@ -358,9 +375,6 @@ class FastESM3DiRunner:
             raw_sd = torch.load(self.model_dir / "esm3di.pt", map_location="cpu", weights_only=True)
         target_dt = self._amp_dtype
         unpack_dev = self.device if (self.arch == "prostt5_enc" and self._is_cuda) else None
-        sd = unpack_int8_checkpoint(raw_sd, target_dtype=target_dt, device=unpack_dev)
-        del raw_sd
-
         if self.arch == "prostt5_enc":
             t5_cfg_p = self.model_dir / "t5_config.json"
             t5_cfg_d = json.loads(t5_cfg_p.read_text()) if t5_cfg_p.exists() else cfg["t5_config"]
@@ -370,6 +384,11 @@ class FastESM3DiRunner:
             esm_cfg_d = json.loads(esm_cfg_p.read_text()) if esm_cfg_p.exists() else cfg.get("esm_config")
             self.model = ParallaxESM3Di(cfg["repo_name"], cache_dir=hf_cache, esm_config_dict=esm_cfg_d, from_pretrained_backbone=False)
 
+        if unpack_dev is not None and target_dt == torch.bfloat16:
+            from ._relative import group_projections
+            raw_sd = group_projections(self.model.backbone, raw_sd, unpack_dev, _ordinary_group)
+        sd = unpack_int8_checkpoint(raw_sd, target_dtype=target_dt, device=unpack_dev)
+        del raw_sd
         sd_clean = {k: v for k, v in sd.items() if not k.endswith("rotary_embeddings.inv_freq")}
         del sd
         missing, unexpected = self.model.load_state_dict(sd_clean, strict=False, assign=True)
@@ -415,13 +434,19 @@ class FastESM3DiRunner:
         rows = max(1, min(PACKED_ROWS, PACKED_TOKENS // width))
         top, confidences, profiles, scores, sums = [], [], [], [], []
         tok_vqs, tok_pqs, tok_zs = [], [], []
+        tile, scratch = _head_storage(self.model.backbone, (rows, width, h_b.shape[-1]))
+        workspace = {} if scratch is None else {"_scratch": scratch}
         for start in range(0, batch, rows):
             sl = slice(start, start + rows)
             n = min(rows, batch - start)
             pad = (0, width - length, 0, rows - n)
-            hidden = F.pad(h_b[sl], (0, 0, *pad))
+            if tile is None:
+                hidden = F.pad(h_b[sl], (0, 0, *pad))
+            else:
+                hidden = tile.zero_()
+                hidden[:n, :length].copy_(h_b[sl])
             keep = F.pad(mask[sl], pad)
-            pssm, pred = self.model.forward_heads_only(hidden, keep, need_pssm=need_pssm)
+            pssm, pred = self.model.forward_heads_only(hidden, keep, need_pssm=need_pssm, **workspace)
             with torch.amp.autocast("cuda", enabled=False):
                 logits = pred.float()
                 if need_top2_conf or exp_m3di_t is not None or tok_manifold is not None:
@@ -440,12 +465,12 @@ class FastESM3DiRunner:
                     scores.append(pssm[:n, :length].float())
                 if pool is not None:
                     pm = F.pad(pool[sl], pad)
-                    sums.append(hidden.to(dtype=torch.float32, copy=True).mul_(pm.unsqueeze(-1)).sum(dim=1)[:n])
+                    sums.append(_float_copy(hidden, scratch).mul_(pm.unsqueeze(-1)).sum(dim=1)[:n])
                 if tok_manifold is not None and aa_batch_g is not None:
                     aa_pad = F.pad(aa_batch_g[sl], pad, value=21)
                     p_out = tok_manifold.project_batch_on_device(
-                        hidden.to(dtype=torch.float32, copy=True), prob, aa_pad,
-                        need_query_z_i8=need_tok_q, need_target_codes=need_tok_codes,
+                        hidden, prob, aa_pad,
+                        need_query_z_i8=need_tok_q, need_target_codes=need_tok_codes, **workspace,
                     )
                     vq_t, pq_t, z_t = p_out[0], p_out[1], p_out[2]
                     if need_tok_codes:
@@ -830,6 +855,18 @@ class FastESM3DiRunner:
             del work
         return results
 
+    def _cpu_batch_owner(self):
+        # The ESM backbone updates its rotary cache as each batch arrives.
+        # Shards need private module state, not duplicate learned weights.
+        # ProstT5 has no mutable rotary tables.
+        if self.arch == "prostt5_enc":
+            return self
+        import copy
+        owner = copy.copy(self)
+        shared = {id(p): p for p in self.model.parameters()}
+        owner.model = copy.deepcopy(self.model, shared)
+        return owner
+
     @torch.no_grad()
     def encode_aa_list(
         self,
@@ -932,7 +969,7 @@ class FastESM3DiRunner:
                 with ThreadPoolExecutor(max_workers=n_workers) as ex:
                     all_res = [
                         item
-                        for sub_r in ex.map(lambda sh: self._run_window_batches(sh, need_pssm, need_pooled, max_win, win_overlap, sub_spans, exp_m3di_t, need_top2_conf=need_top2_conf, tok_manifold=(tok_manifold if _use_tok else None), need_tok_q=need_tok_query_z, need_tok_codes=need_tok_codes), shards)
+                        for sub_r in ex.map(lambda sh: self._cpu_batch_owner()._run_window_batches(sh, need_pssm, need_pooled, max_win, win_overlap, sub_spans, exp_m3di_t, need_top2_conf=need_top2_conf, tok_manifold=(tok_manifold if _use_tok else None), need_tok_q=need_tok_query_z, need_tok_codes=need_tok_codes), shards)
                         for item in sub_r
                     ]
             finally:

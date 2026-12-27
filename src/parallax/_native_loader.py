@@ -19,7 +19,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-NATIVE_ABI_VERSION = 20
+NATIVE_ABI_VERSION = 21
 _PKG_DIR = Path(__file__).parent
 _CACHED_CPU_LIB: ctypes.CDLL | None = None
 _CACHED_CPU_PATH: Path | None = None
@@ -183,7 +183,7 @@ def load_native_cuda_lib() -> ctypes.CDLL | None:
             continue
         try:
             cand = ctypes.CDLL(str(p))
-            if check_native_abi(cand) and hasattr(cand, "parallax_cuda_fsw3_dual") and hasattr(cand, "parallax_cuda_rms1024_ascending") and hasattr(cand, "parallax_cuda_precompute_tok_v2_wave") and hasattr(cand, "parallax_cuda_mark_query_ranks") and hasattr(cand, "parallax_cuda_run_heads"):
+            if check_native_abi(cand) and hasattr(cand, "parallax_cuda_fsw3_dual") and hasattr(cand, "parallax_cuda_rms1024_ascending") and hasattr(cand, "parallax_cuda_precompute_tok_v2_wave") and hasattr(cand, "parallax_cuda_mark_query_ranks") and hasattr(cand, "parallax_cuda_mark_query_ranks_prof") and hasattr(cand, "parallax_cuda_prefilter_prof") and hasattr(cand, "parallax_cuda_run_heads"):
                 _CACHED_CUDA_LIB = cand
                 _CACHED_CUDA_PATH = p
                 return cand
@@ -194,7 +194,7 @@ def load_native_cuda_lib() -> ctypes.CDLL | None:
     if jit_p is not None and jit_p.is_file():
         try:
             cand = ctypes.CDLL(str(jit_p))
-            if check_native_abi(cand) and hasattr(cand, "parallax_cuda_fsw3_dual") and hasattr(cand, "parallax_cuda_rms1024_ascending") and hasattr(cand, "parallax_cuda_precompute_tok_v2_wave") and hasattr(cand, "parallax_cuda_mark_query_ranks") and hasattr(cand, "parallax_cuda_run_heads"):
+            if check_native_abi(cand) and hasattr(cand, "parallax_cuda_fsw3_dual") and hasattr(cand, "parallax_cuda_rms1024_ascending") and hasattr(cand, "parallax_cuda_precompute_tok_v2_wave") and hasattr(cand, "parallax_cuda_mark_query_ranks") and hasattr(cand, "parallax_cuda_mark_query_ranks_prof") and hasattr(cand, "parallax_cuda_prefilter_prof") and hasattr(cand, "parallax_cuda_run_heads"):
                 _CACHED_CUDA_LIB = cand
                 _CACHED_CUDA_PATH = jit_p
                 return cand

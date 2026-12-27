@@ -8,16 +8,16 @@ import numpy as np
 from . import tables as t, dp as d, evalue as e
 
 _I, _L, _D, _P = C.c_int32, C.c_int64, C.c_double, C.c_void_p
-ARRAYS_ABI_VERSION = 8
+ARRAYS_ABI_VERSION = 9
 _EXT = ".dylib" if sys.platform == "darwin" else ".so"
 try:
     lib = C.CDLL(str(Path(__file__).parent / "_native" / f"libparallax_arrays{_EXT}"))
     _abi_fn = getattr(lib, "parallax_arrays_abi_version", None)
     if _abi_fn is None:
-        raise AttributeError("stale libparallax_arrays ABI < 7")
+        raise AttributeError(f"stale libparallax_arrays ABI < {ARRAYS_ABI_VERSION}")
     _abi_fn.restype = _I
     if int(_abi_fn()) < ARRAYS_ABI_VERSION:
-        raise AttributeError("stale libparallax_arrays ABI < 7")
+        raise AttributeError(f"stale libparallax_arrays ABI < {ARRAYS_ABI_VERSION}")
     for name, types in [
         ("two_strand", [_L] + [_P] * 4 + [_I] + [_P] * 4),
         ("comp_bias_batch", [_L] + [_P] * 5 + [_D, _P, _I, _D, _D, _L, _I, _I, _P]),
@@ -780,3 +780,103 @@ def merge_lists(prev, block, ids, values, k, offsets, digests):
     ok = fn(height, prior, width, k, block, targets, ptr(ids), ptr(values), ptr(offsets),
             0 if offsets is None else len(offsets), ptr(h0), ptr(h1), C.byref(old_c), C.byref(new_c))
     return new if ok else None
+
+def gather_aligned_dual_columns_fast(target, offsets, aa, states, lut, vq, pq4, source, dest, q, t):
+    """Gather ragged traceback slots including optional 256-VQ posterior-3Di & 4x256 PQ4 token codes."""
+    fn = getattr(lib, 'gather_aligned_dual_columns', None)
+    n = len(target)
+    has_tok = (vq is not None and pq4 is not None and len(vq) == len(aa) and len(pq4) == len(aa))
+    pq4_i4 = pq4.view(np.int32) if (has_tok and isinstance(pq4, np.ndarray) and pq4.dtype == np.uint32) else pq4
+    if (fn is None or not array(target, 'i4') or not offsets_ok(offsets, len(aa))
+            or not array(aa, 'u1') or not array(states, 'u1', len(aa)) or not array(lut, 'f4', 8)
+            or (has_tok and (not array(vq, 'u1', len(aa)) or not array(pq4_i4, 'i4', len(aa))))
+            or not array(q, 'i4') or not array(t, 'i4', len(q)) or not array(source, 'i8', n + 1)
+            or not array(dest, 'i8', n + 1) or not offsets_ok(dest) or dest[0] != 0):
+        return None
+    out = tuple(np.empty(int(dest[-1]), dtype=dt) for dt in ('i4', 'u1', 'u1', 'f4', 'u1', 'i4', 'u1'))
+    fn.argtypes = [_L] * 3 + [_P] * 18
+    fn.restype = _I
+    vq_p = ptr(vq) if has_tok else 0
+    pq_p = ptr(pq4_i4) if has_tok else 0
+    if fn(n, len(offsets) - 1, len(q), ptr(offsets), ptr(aa), ptr(states), ptr(lut), vq_p, pq_p,
+          ptr(target), ptr(source), ptr(dest), ptr(q), ptr(t), *map(ptr, out)):
+        raise ValueError('Invalid aligned dual column span or target position')
+    return out
+
+
+def henikoff_dual_profiles_batch_fast(
+    job_q_base: np.ndarray, job_q_len: np.ndarray, job_out_base: np.ndarray,
+    job_seed_off: np.ndarray, seed_col_off: np.ndarray,
+    col_qp: np.ndarray, col_ta: np.ndarray, col_ts: np.ndarray, col_cp: np.ndarray, col_tc: np.ndarray,
+    col_vq: np.ndarray | None, col_pq4: np.ndarray | None, col_hts: np.ndarray | None,
+    q_aa: np.ndarray, q_3di: np.ndarray, q_prof: np.ndarray, q_conf: np.ndarray,
+    exp_beta_m3di: np.ndarray, beta: float, prof_scale: float,
+    out_3di: np.ndarray, out_prof: np.ndarray, out_conf: np.ndarray,
+    out_upd_mask: np.ndarray | None = None,
+    *,
+    q_z: np.ndarray | None = None,
+    q_tok_enc: np.ndarray | None = None,
+    rep_mask: np.ndarray | None = None,
+    c256_f32: np.ndarray | None = None,
+    pq_cb_f32: np.ndarray | None = None,
+    mu_conf_rev: float = 0.454634,
+    c_cal_val: float = 0.72,
+    out_z: np.ndarray | None = None,
+    out_tok_conf: np.ndarray | None = None,
+    out_tok_enc: np.ndarray | None = None,
+) -> bool:
+    """OpenMP C++ batch Dual-Scale KA-Root (256-VQ soft-c256 3Di + 64-D vMF spherical resultant) profile builder."""
+    fn = getattr(lib, "henikoff_dual_profiles_batch_cpp", None)
+    if fn is None:
+        return False
+    n_jobs = int(len(job_q_base))
+    if n_jobs == 0:
+        return True
+    jb = np.ascontiguousarray(job_q_base, dtype=np.int64)
+    jl = np.ascontiguousarray(job_q_len, dtype=np.int32)
+    jo = np.ascontiguousarray(job_out_base, dtype=np.int64)
+    jso = np.ascontiguousarray(job_seed_off, dtype=np.int32)
+    sco = np.ascontiguousarray(seed_col_off, dtype=np.int64)
+    cqp = np.ascontiguousarray(col_qp, dtype=np.int32)
+    cta = np.ascontiguousarray(col_ta, dtype=np.uint8)
+    cts = np.ascontiguousarray(col_ts, dtype=np.uint8)
+    ccp = np.ascontiguousarray(col_cp, dtype=np.float32)
+    ctc = np.ascontiguousarray(col_tc, dtype=np.float32)
+    cvq = np.ascontiguousarray(col_vq, dtype=np.uint8) if col_vq is not None else None
+    cpq = np.ascontiguousarray(col_pq4, dtype=np.int32) if col_pq4 is not None else None
+    chts = np.ascontiguousarray(col_hts, dtype=np.uint8) if col_hts is not None else None
+    qa = np.ascontiguousarray(q_aa, dtype=np.uint8)
+    q3 = np.ascontiguousarray(q_3di, dtype=np.uint8)
+    qp = np.ascontiguousarray(q_prof, dtype=np.int8)
+    qc = np.ascontiguousarray(q_conf, dtype=np.float32)
+    qz = np.ascontiguousarray(q_z, dtype=np.int8) if q_z is not None else None
+    qte = np.ascontiguousarray(q_tok_enc, dtype=np.uint8) if q_tok_enc is not None else None
+    rm = np.ascontiguousarray(rep_mask, dtype=np.uint8) if rep_mask is not None else None
+    em = np.ascontiguousarray(exp_beta_m3di, dtype=np.float64)
+    c256 = np.ascontiguousarray(c256_f32, dtype=np.float32) if c256_f32 is not None else None
+    pqcb = np.ascontiguousarray(pq_cb_f32, dtype=np.float32) if pq_cb_f32 is not None else None
+
+    fn.argtypes = [_I] + [_P] * 23 + [_D] * 4 + [_P] * 7
+    fn.restype = None
+    fn(
+        n_jobs,
+        ptr(jb), ptr(jl), ptr(jo), ptr(jso), ptr(sco),
+        ptr(cqp), ptr(cta), ptr(cts), ptr(ccp), ptr(ctc),
+        ptr(cvq) if cvq is not None else 0,
+        ptr(cpq) if cpq is not None else 0,
+        ptr(chts) if chts is not None else 0,
+        ptr(qa), ptr(q3), ptr(qp), ptr(qc),
+        ptr(qz) if qz is not None else 0,
+        ptr(qte) if qte is not None else 0,
+        ptr(rm) if rm is not None else 0,
+        ptr(em),
+        ptr(c256) if c256 is not None else 0,
+        ptr(pqcb) if pqcb is not None else 0,
+        float(beta), float(prof_scale), float(mu_conf_rev), float(c_cal_val),
+        ptr(out_3di), ptr(out_prof), ptr(out_conf),
+        ptr(out_upd_mask) if out_upd_mask is not None else 0,
+        ptr(out_z) if out_z is not None else 0,
+        ptr(out_tok_conf) if out_tok_conf is not None else 0,
+        ptr(out_tok_enc) if out_tok_enc is not None else 0,
+    )
+    return True

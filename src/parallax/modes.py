@@ -277,6 +277,7 @@ def _blastp_chunk_against_block(
                     (s_offsets, q_aa_flat, q_3di_flat, q_alpha_pref if use_joint_channel else q_alpha_zero, q_bias),
                     top_k, not pass2_joint_only, use_joint_channel, 1,
                     csr_gpu, q_gpu, t_gpu, host=prefilter_unified_fast, targets=ha, store=store,
+                    q_3di_prof=q_3di_prof,
                 )
 
             def statistics():
@@ -379,6 +380,18 @@ def _blastp_chunk_against_block(
                     pair_t = np.concatenate([pair_t, dt_all])
                     if dense_out_cache is not None:
                         dense_out_cache.append((dq_all, dt_all))
+            if use_joint_channel and q_3di_prof is not None and len(win_q_idx) > 0 and blk.n_targets > 0:
+                _nb_i, _ = _block_prefilter(
+                    blk, models, (win_q_idx, win_q_off, win_q_len),
+                    (s_offsets, q_aa_flat, q_3di_flat, q_alpha_pref, q_bias),
+                    min(blk.n_targets, SPARSE_TOP_K), False, True, 1,
+                    csr_gpu, q_gpu, t_gpu, host=prefilter_unified_fast, targets=ha,
+                    q_3di_prof=q_3di_prof, nb_only=True,
+                )
+                _vm_nb = _nb_i >= 0; _wi_nb, _ = np.nonzero(_vm_nb)
+                if len(_wi_nb) > 0:
+                    pair_q = np.concatenate([pair_q, win_q_idx[_wi_nb].astype(np.int32)])
+                    pair_t = np.concatenate([pair_t, _nb_i[_vm_nb].astype(np.int32)])
             if prev_survivors is not None and len(prev_survivors[0]) > 0:
                 pair_q = np.concatenate([pair_q, prev_survivors[0]])
                 pair_t = np.concatenate([pair_t, prev_survivors[1]])
@@ -988,7 +1001,7 @@ def blastp(
             # Strict -e / -k invariance: when n_iters > 1, Pass 1 retains internal candidates at
             # e_work = max(evalue, inc_ev_eff) and k_work = max(max_target_seqs, 500) so seed selection,
             # profiles, floors, and every shared hit's E-value are 100% independent of -e and -k!
-            e_work = max(float(evalue), 1e-3, float(inc_ev_eff)) if (n_iters > 1 and use_joint_channel and q_3di_prof is not None) else float(evalue)
+            e_work = max(float(evalue), 10.0, float(inc_ev_eff)) if (n_iters > 1 and use_joint_channel and q_3di_prof is not None) else float(evalue)
             k_work = max(int(idx.n_targets), 1)
             multi_block = len(idx.blocks) > 1
             all_nm_full = tuple(target_names(b) for b in idx.blocks)
@@ -1031,6 +1044,7 @@ def blastp(
                     win_q_len = p_lens[win_q_idx].astype(np.int32)
                     k_sp_init = min(idx.n_targets, SPARSE_TOP_K)
                     k_sp_g = _sparse_ext_cap(idx.n_targets)
+                    k_nb_g = min(idx.n_targets, SPARSE_TOP_K)
                     k_dn_g = min(idx.n_targets, 2 * SPARSE_TOP_K)
                     vf = np.nonzero(np.linalg.norm(p_pooled, axis=1) > 1e-6)[0] if (dense_by_bi is None and use_dense_prefilter and use_joint_channel and p_pooled is not None and len(p_pooled) > 0) else np.empty(0, dtype=np.int64)
                     has_sw = bool(dense_by_bi is None and use_dense_prefilter and use_joint_channel and getattr(models, "fold_manifold", None) is not None and p_sub_info is not None and len(p_sub_info.get("sub_pooled", ())) > 0)
@@ -1045,6 +1059,7 @@ def blastp(
                     _sp_g = choose_block_seed_params(idx.total_aa)
                     sparse, dense = BlockTopK(k_sp_g), BlockTopK(k_dn_g)
                     subwindows = BlockTopK(k_sw_max)
+                    nb_sparse = BlockTopK(k_nb_g)
                     _ban_g = _get_ban_masks(idx, dev if use_gpu else None, models)
                     for blk, t_gpu_b in _stream.staged_blocks(idx, dev if use_gpu else None, models):
                         ugb = use_gpu and (t_gpu_b is not None) and (p_gpu is not None)
@@ -1055,10 +1070,20 @@ def blastp(
                                 (p_off, p_aa, p_3di, p_al_p if use_joint_channel else p_al_z, p_bias),
                                 min(blk.n_targets, k_sp_g), not pass2_joint_only, use_joint_channel, 1,
                                 csr_g_b, p_gpu, t_gpu_b, host=prefilter_unified_fast,
-                                seed_params=_sp_g, ban_masks=_ban_g,
+                                seed_params=_sp_g, ban_masks=_ban_g, q_3di_prof=p_prof,
                             )
                             sparse.add(blk.block_id, ct_b, cs_b)
                             del ct_b, cs_b
+                            if use_joint_channel and p_prof is not None:
+                                _nbi_b, _nbs_b = _block_prefilter(
+                                    blk, models, (win_q_idx, win_q_off, win_q_len),
+                                    (p_off, p_aa, p_3di, p_al_p, p_bias),
+                                    min(blk.n_targets, k_nb_g), False, True, 1,
+                                    csr_g_b, p_gpu, t_gpu_b, host=prefilter_unified_fast,
+                                    seed_params=_sp_g, ban_masks=_ban_g, q_3di_prof=p_prof, nb_only=True,
+                                )
+                                nb_sparse.add(blk.block_id, _nbi_b, _nbs_b)
+                                del _nbi_b, _nbs_b
                         _fm_raw = getattr(models, "fold_manifold", None)
                         fm_b = _fm_raw if (use_joint_channel and use_dense_prefilter and _fm_raw is not None and _fm_raw.supports_block(blk)) else None
                         if len(vf) > 0 and blk.n_targets > 0:
@@ -1080,6 +1105,7 @@ def blastp(
                     g_sp_b, g_sp_t = sparse.result()
                     g_dn_b, g_dn_t = dense.result()
                     g_sw_b, g_sw_t = subwindows.result()
+                    g_nb_b, g_nb_t = nb_sparse.result()
                     if g_sp_t.size > 0 and g_sp_t.shape[1] > k_sp_init and np.any(g_sp_t[:, k_sp_init - 1] >= 0):
                         _ce_p, _cj_p = models.cal_evo_blastp, models.cal_joint_blastp
                         _fm_p = getattr(models, "fold_manifold", None)
@@ -1161,6 +1187,11 @@ def blastp(
                                         dn_q_b.append(sq_v); dn_t_b.append(st_v)
                             if save_dense and dn_q_b:
                                 dense_cache_p1[bi] = (np.concatenate(dn_q_b), np.concatenate(dn_t_b))
+                        if g_nb_b.size > 0:
+                            m_nb = (g_nb_b == bi) & (g_nb_t >= 0)
+                            if m_nb.any():
+                                wi_nb, _ = np.nonzero(m_nb)
+                                pq_l.append(win_q_idx[wi_nb].astype(np.int32)); pt_l.append(g_nb_t[m_nb].astype(np.int32))
                         if prev_by_bi is not None and bi in prev_by_bi:
                             pq_l.append(prev_by_bi[bi][0])
                             pt_l.append(prev_by_bi[bi][1])
@@ -1241,6 +1272,10 @@ def blastp(
                         return best_li
 
                     q_gpu_cur = q_gpu
+                    q_tok_cur = (
+                        {**q_tok_bp, "q_z_i8": q_tok_bp["q_z_i8"].copy(), "q_phi_u8": q_tok_bp["q_phi_u8"].copy(), "q_tok_bias_u8": q_tok_bp["q_tok_bias_u8"].copy()}
+                        if (q_tok_bp is not None and n_iters > 2) else q_tok_bp
+                    )
                     for _it in range(2, n_iters + 1):
                         prof_round = build_blastp_round_profiles_columnar(
                             active_cand, q_names, cur_fpq, cur_bid, cur_fpt, cur_ev, cur_bs, cur_tb, all_nm_full,
@@ -1248,7 +1283,7 @@ def blastp(
                             s_offsets, q_aa_flat, q_3di_flat, q_3di_prof, q_conf_flat, q_alpha_joint,
                             q_bias_cur, q_prof_cur, q_3di_cur,
                             idx, models, inc_ev_eff, n_iters, _rvq_lut_it, seed_guar_by_q, q_digs_u64,
-                            q_gpu=q_gpu_cur, use_gpu=use_gpu, use_dense_prefilter=use_dense_prefilter, requests=requests, q_tok_p3=q_tok_bp,
+                            q_gpu=q_gpu_cur, use_gpu=use_gpu, use_dense_prefilter=use_dense_prefilter, requests=requests, q_tok_p3=q_tok_cur, q_tok_orig=q_tok_bp,
                         )
                         if prof_round is None:
                             break
@@ -1293,14 +1328,23 @@ def blastp(
                         if _it == n_iters:
                             dense_cache_p1.clear()
                             seed_guar_by_q = None
-                        act_tok_bp = None
-                        if _tm_bp is not None and q_tok_bp is not None and len(act_aa) > 0:
+                        act_tok_bp = prof_round.get("act_tok")
+                        if act_tok_bp is None and _tm_bp is not None and q_tok_bp is not None and len(act_aa) > 0:
                             act_tok_bp = {
                                 **q_tok_bp,
                                 "q_z_i8": np.concatenate([q_tok_bp["q_z_i8"][s_offsets[qi]:s_offsets[qi + 1]] for qi in ref_q], axis=0),
                                 "q_phi_u8": np.concatenate([q_tok_bp["q_phi_u8"][s_offsets[qi]:s_offsets[qi + 1]] for qi in ref_q], axis=0),
                                 "q_tok_bias_u8": np.concatenate([q_tok_bp["q_tok_bias_u8"][s_offsets[qi]:s_offsets[qi + 1]] for qi in ref_q], axis=0),
                             }
+                        if _it < n_iters and act_tok_bp is not None and q_tok_cur is not None:
+                            for ai_u, qi_u in enumerate(ref_q):
+                                s0_u, s1_u = int(s_offsets[qi_u]), int(s_offsets[qi_u + 1])
+                                a0_u, a1_u = int(act_off[ai_u]), int(act_off[ai_u + 1])
+                                q_tok_cur["q_z_i8"][s0_u:s1_u] = act_tok_bp["q_z_i8"][a0_u:a1_u]
+                                q_tok_cur["q_phi_u8"][s0_u:s1_u] = act_tok_bp["q_phi_u8"][a0_u:a1_u]
+                                q_tok_cur["q_tok_bias_u8"][s0_u:s1_u] = act_tok_bp["q_tok_bias_u8"][a0_u:a1_u]
+                            if use_gpu and q_gpu_cur is not None and _tm_bp is not None:
+                                _tm_bp.attach_to_q_gpu(q_gpu_cur, q_tok_cur, dev)
                         act_pooled = q_pooled[ref_q] if (q_pooled is not None and len(q_pooled) == Nq) else None
                         # Materialize any needed Pass-1 tracebacks BEFORE releasing q_gpu so q_gpu and act_gpu
                         # never overlap in VRAM on the final iteration (-133 MB Pass-2 peak VRAM!).

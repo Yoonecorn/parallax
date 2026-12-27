@@ -13,6 +13,16 @@ from . import __version__
 from ._defaults import DEFAULT_BLOCK_AA_LIMIT, DEFAULT_CHUNK_NT
 
 
+def _device_list(value):
+    try:
+        cards = tuple(int(i) for i in value.split(','))
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("use comma-separated CUDA indices") from exc
+    if min(cards) < 0 or len(set(cards)) != len(cards):
+        raise argparse.ArgumentTypeError("expected distinct nonnegative CUDA indices")
+    return cards
+
+
 def _positive_int(val: str) -> int:
     try:
         n = int(val)
@@ -162,7 +172,9 @@ def main(argv: list[str] | None = None):
     p_db.add_argument("-i", "--in", dest="target_fasta", required=True, help="Target protein FASTA (or .gz / '-')")
     p_db.add_argument("-d", "--db", required=True, help="Output .pxdb index directory")
     p_db.add_argument("--model-dir", default=None)
-    p_db.add_argument("--device", default="auto", help="auto, cpu, cuda, cuda:0, ...")
+    gpu = p_db.add_mutually_exclusive_group()
+    gpu.add_argument("--device", default="auto", help="auto, cpu, cuda, cuda:0, ...")
+    gpu.add_argument("--devices", type=_device_list, help="Index canonical chunks on identical CUDA cards, e.g. 0,1,2,3")
     p_db.add_argument("--threads", type=_positive_int, default=None, help="CPU thread limit")
     p_db.add_argument("--block-aa", type=int, default=DEFAULT_BLOCK_AA_LIMIT, help="Residues per mmap DB block")
     p_db.add_argument("--fast", action="store_true", help="Build a lightweight sequence-only CPU index (~220 MB for Swiss-Prot, zero neural encoder)")
@@ -251,6 +263,13 @@ def main(argv: list[str] | None = None):
     p_bn.add_argument("--cuda-arch", default="auto")
 
     args = p.parse_args(argv)
+    if args.cmd == "makedb" and args.devices:
+        if args.fast:
+            p.error("--devices requires the neural encoder")
+        if args.threads is not None:
+            if args.threads < len(args.devices):
+                p.error("--threads must allow at least one worker per device")
+            args.threads //= len(args.devices)
     is_light = bool(getattr(args, "fast", False) or args.cmd == "download-db")
     # Start checksum I/O before importing torch, unless the user explicitly
     # asked for one CPU thread. Never touch model files on the --fast path.
@@ -283,11 +302,22 @@ def _run(args, is_light):
             from .fast_cpu import makedb_aa_only
             makedb_aa_only(args.target_fasta, args.db, block_aa_limit=args.block_aa, quiet=args.quiet)
         else:
+            from contextlib import nullcontext
             from .engine import index
-            index(
-                args.target_fasta, args.db, model_dir=args.model_dir, device=args.device,
-                block_aa_limit=args.block_aa, resume=args.resume, quiet=args.quiet,
-            )
+            context = nullcontext()
+            replicas = ()
+            if args.devices:
+                import torch
+                if max(args.devices) >= torch.cuda.device_count():
+                    raise ValueError("CUDA device does not exist")
+                context = torch.cuda.device(args.devices[0])
+                args.device, replicas = "cuda", args.devices[1:]
+            with context:
+                index(
+                    args.target_fasta, args.db, model_dir=args.model_dir, device=args.device,
+                    block_aa_limit=args.block_aa, resume=args.resume, quiet=args.quiet,
+                    _replicas=replicas,
+                )
     elif args.cmd == "blastx":
         if args.fast:
             from .fast_cpu import fast_search

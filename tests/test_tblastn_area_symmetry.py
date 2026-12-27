@@ -117,3 +117,42 @@ def test_tblastn_matches_blastx_evalue_on_balanced_short_reads(tmp_path):
     assert math.isclose(ratio, 1.0, rel_tol=1e-2), (
         f"tblastn/blastx E-value asymmetry on balanced 150-bp set: ev_tn={ev_tn:.3e}, ev_bx={ev_bx:.3e}, ratio={ratio:.4f}"
     )
+
+
+def test_cpu_esm_shares_weights_not_mutable_state(tmp_path, monkeypatch):
+    """Overlap two calls and check that only their parameter storage aliases."""
+    import os
+    import threading
+
+    monkeypatch.setenv('OMP_NUM_THREADS', '4')
+    monkeypatch.setattr(os, 'cpu_count', lambda: 4)
+    runner = _make_offline_models(tmp_path).runner
+    inputs = [np.arange(45, dtype=np.uint8) % 20 for _ in range(4)]
+    expected = tuple(p.data_ptr() for p in runner.model.parameters())
+    backbone = type(runner.model.backbone)
+    forward = backbone.forward
+    ready = threading.Event()
+    lock = threading.Lock()
+    active = set()
+    weights = set()
+
+    def guard(model, *args, **kwargs):
+        with lock:
+            if active:
+                ready.set()
+            assert id(model) not in active, 'Concurrent calls share the ESM rotary cache'
+            active.add(id(model))
+            weights.add(tuple(p.data_ptr() for p in model.parameters()))
+        try:
+            assert ready.wait(timeout=10), 'No concurrent ESM batches'
+            return forward(model, *args, **kwargs)
+        finally:
+            with lock:
+                active.remove(id(model))
+
+    monkeypatch.setattr(backbone, 'forward', guard)
+    _, _, _, pssm, _ = runner.encode_aa_list(inputs, single_seq_batches=True, need_pssm=True)
+    assert weights == {tuple(p.data_ptr() for p in runner.model.backbone.parameters())}
+    assert expected == tuple(p.data_ptr() for p in runner.model.parameters())
+    for row in pssm:
+        np.testing.assert_array_equal(row, pssm[0])

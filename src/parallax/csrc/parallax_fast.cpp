@@ -62,7 +62,7 @@ static constexpr float TCONF_SQRT_LUT[8] = {
 
 extern "C" {
 
-int32_t parallax_native_abi_version() { return 20; }
+int32_t parallax_native_abi_version() { return 21; }
 static float g_cpu_rvq_conf[8] = {1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
 static int32_t g_cpu_rvq_conf_q8[8] = {256, 256, 256, 256, 256, 256, 256, 256};
 
@@ -1005,11 +1005,20 @@ int64_t build_block_seed_csr_cpp(
     }
 }
 
+static inline int32_t _encode_3di_arr_key_cpu(
+    int32_t tbl, const uint8_t* st, int32_t w_3di, int32_t n_3di_keys
+) {
+    uint64_t key = 0;
+    for (int32_t c = 0; c < w_3di; ++c) key = key * 20ULL + (uint64_t)st[c];
+    if (w_3di == 5 && n_3di_keys == 3200000) return (int32_t)key;
+    return (int32_t)_hash_seed_u64(key ^ ((uint64_t)tbl * 0x9e3779b97f4a7c15ULL), (uint32_t)n_3di_keys);
+}
+
 static inline float ungapped_diag_dual(
     const uint8_t* q_aa, const uint8_t* q_3d, const float* q_al, const float* q_bi,
     int32_t q_len, int32_t q_pos, int32_t q_step,
     const uint8_t* t_aa, const uint8_t* t_3d, const uint8_t* t_bi, int32_t t_len, int32_t t_pos,
-    const float* b62, const float* m3di
+    const float* b62, const float* m3di, const int8_t* q_prof_w = nullptr
 ) {
     float ble = 0.0f, sce = 0.0f, blj = 0.0f, scj = 0.0f;
     int32_t qi = q_pos, tj = t_pos;
@@ -1023,7 +1032,8 @@ static inline float ungapped_diag_dual(
             if (al > 0.0f) {
                 float bv = (t_bi != nullptr) ? (0.5f * (q_bi[qi] + (float)t_bi[tj] * 0.02f)) : q_bi[qi];
                 const int q3_v = (int)(q_3d[qi] & 0x1F), t3_v = (int)(t_3d[tj] & 0x1F);
-                sj = (1.0f - al) * se + al * (((q3_v < 20 && t3_v < 20) ? m3di[q3_v * 20 + t3_v] : 0.0f) - bv);
+                const float s3_m = (q3_v < 20 && t3_v < 20) ? ((q_prof_w != nullptr) ? (float(q_prof_w[(int64_t)qi * 20 + t3_v]) * 0.0625f) : m3di[q3_v * 20 + t3_v]) : 0.0f;
+                sj = (1.0f - al) * se + al * (s3_m - bv);
             } else sj = se;
         }
         sce += se; scj += sj;
@@ -1045,7 +1055,8 @@ static inline float ungapped_diag_dual(
             if (al > 0.0f) {
                 float bv = (t_bi != nullptr) ? (0.5f * (q_bi[qi] + (float)t_bi[tj] * 0.02f)) : q_bi[qi];
                 const int q3_v = (int)(q_3d[qi] & 0x1F), t3_v = (int)(t_3d[tj] & 0x1F);
-                sj = (1.0f - al) * se + al * (((q3_v < 20 && t3_v < 20) ? m3di[q3_v * 20 + t3_v] : 0.0f) - bv);
+                const float s3_m = (q3_v < 20 && t3_v < 20) ? ((q_prof_w != nullptr) ? (float(q_prof_w[(int64_t)qi * 20 + t3_v]) * 0.0625f) : m3di[q3_v * 20 + t3_v]) : 0.0f;
+                sj = (1.0f - al) * se + al * (s3_m - bv);
             } else sj = se;
         }
         sce += se; scj += sj;
@@ -1072,7 +1083,7 @@ static inline uint32_t _hash_tid(int32_t tid) {
     return (x >> 16) ^ x;
 }
 
-void prefilter_unified_cpp(
+void prefilter_unified_prof_cpp(
     int32_t W,
     const int32_t* win_q_idx, const int32_t* win_q_off, const int32_t* win_q_len,
     const int64_t* q_offsets, const uint8_t* q_aa_flat, const uint8_t* q_3di_flat,
@@ -1088,7 +1099,8 @@ void prefilter_unified_cpp(
     int32_t n_targets, int32_t top_k_out, int32_t max_df,
     float min_u_score, int32_t use_aa, int32_t use_3di,
     int32_t w_m11, int32_t n_m11_keys, int32_t w_3di, int32_t n_3di_keys, int32_t q_stride,
-    int32_t* cand_t, float* cand_s
+    int32_t* cand_t, float* cand_s,
+    const int8_t* q_prof_flat, int32_t max_nb_drop, float min_nb_info, int32_t nb_only
 ) {
     if (W <= 0 || n_targets <= 0) return;
 
@@ -1171,51 +1183,121 @@ void prefilter_unified_cpp(
             const uint8_t* q_3d_w = q_3di_flat + qs;
             const float* q_al_w = q_alpha_flat + qs;
             const float* q_bi_w = q_bias_flat + qs;
+            const int8_t* q_prof_w = (q_prof_flat != nullptr) ? (q_prof_flat + qs * 20) : nullptr;
 
-            for (int pass = 0; pass < 2; ++pass) {
+            auto scan_posting = [&](int t_id, int32_t key, int32_t pos, int pass) {
+                if (key < 0) return;
+                const int64_t* ind = tbl_ind[t_id];
+                const uint32_t* pt_arr = tbl_t[t_id];
+                const uint32_t* pp_arr = tbl_p[t_id];
+                int64_t ls = ind[key], le = ind[key + 1];
+                int64_t df = le - ls;
+                if (df <= 0 || df > max_df) return;
+                for (int64_t p_idx = ls; p_idx < le; ++p_idx) {
+                    int32_t tid = (int32_t)pt_arr[p_idx];
+                    int32_t tpos = (int32_t)pp_arr[p_idx];
+                    int32_t diag = (qs_step == 1) ? (pos - tpos) : (pos - 3 * tpos);
+                    if (pass == 0) {
+                        int64_t ts = t_offsets[tid], te = t_offsets[tid + 1];
+                        const uint8_t* tb_ptr = (t_bias_flat != nullptr) ? (t_bias_flat + ts) : nullptr;
+                        float u = ungapped_diag_dual(
+                            q_aa_w, q_3d_w, q_al_w, q_bi_w, q_len, pos, qs_step,
+                            t_aa_flat + ts, t_3di_flat + ts, tb_ptr, (int32_t)(te - ts), tpos, b62, m3di, q_prof_w
+                        );
+                        if (u >= 2.0f) record_pass0(tid, diag, u);
+                    } else {
+                        PrefSlot* sl = lookup_slot(tid);
+                        if (sl == nullptr || sl->b1_sc < 2.8f) continue;
+                        int32_t dd = std::abs(diag - sl->b1_diag);
+                        if (qs_step == 1) {
+                            if (dd <= 3 || dd > 60) continue;
+                        } else {
+                            if (dd == 0 || ((dd % 3) == 0 && dd <= 9) || dd > 180) continue;
+                        }
+                        int64_t ts = t_offsets[tid], te = t_offsets[tid + 1];
+                        const uint8_t* tb_ptr = (t_bias_flat != nullptr) ? (t_bias_flat + ts) : nullptr;
+                        float u = ungapped_diag_dual(
+                            q_aa_w, q_3d_w, q_al_w, q_bi_w, q_len, pos, qs_step,
+                            t_aa_flat + ts, t_3di_flat + ts, tb_ptr, (int32_t)(te - ts), tpos, b62, m3di, q_prof_w
+                        );
+                        if (u >= 2.0f && u > sl->b2_sc) sl->b2_sc = u;
+                    }
+                }
+            };
+
+            const int n_passes = nb_only ? 1 : 2;
+            for (int pass = 0; pass < n_passes; ++pass) {
                 for (int t_id = 0; t_id < 6; ++t_id) {
+                    if (nb_only && t_id < 4) continue;
                     if (t_id < 4 && !use_aa) continue;
                     if (t_id >= 4 && !use_3di) continue;
-                    const int64_t* ind = tbl_ind[t_id];
-                    const uint32_t* pt_arr = tbl_t[t_id];
-                    const uint32_t* pp_arr = tbl_p[t_id];
                     for (int32_t pos = 0; pos < q_len; ++pos) {
-                        int32_t key = (t_id < 4)
+                        int32_t key0 = (t_id < 4)
                             ? _seed_key_aa(q_aa_w, aa2m11, pos, q_len, qs_step, t_id, w_m11, n_m11_keys)
                             : _seed_key_3di(q_aa_w, q_3d_w, pos, q_len, qs_step, t_id, w_3di, n_3di_keys);
-                        if (key < 0) continue;
-                        int64_t ls = ind[key], le = ind[key + 1];
-                        int64_t df = le - ls;
-                        if (df <= 0 || df > max_df) continue;
-                        for (int64_t p_idx = ls; p_idx < le; ++p_idx) {
-                            int32_t tid = (int32_t)pt_arr[p_idx];
-                            int32_t tpos = (int32_t)pp_arr[p_idx];
-                            int32_t diag = (qs_step == 1) ? (pos - tpos) : (pos - 3 * tpos);
-                            if (pass == 0) {
-                                int64_t ts = t_offsets[tid], te = t_offsets[tid + 1];
-                                const uint8_t* tb_ptr = (t_bias_flat != nullptr) ? (t_bias_flat + ts) : nullptr;
-                                float u = ungapped_diag_dual(
-                                    q_aa_w, q_3d_w, q_al_w, q_bi_w, q_len, pos, qs_step,
-                                    t_aa_flat + ts, t_3di_flat + ts, tb_ptr, (int32_t)(te - ts), tpos, b62, m3di
-                                );
-                                if (u >= 2.0f) record_pass0(tid, diag, u);
-                            } else {
-                                PrefSlot* sl = lookup_slot(tid);
-                                if (sl == nullptr || sl->b1_sc < 2.8f) continue;
-                                int32_t dd = std::abs(diag - sl->b1_diag);
-                                if (qs_step == 1) {
-                                    if (dd <= 3 || dd > 60) continue;
-                                } else {
-                                    if (dd == 0 || ((dd % 3) == 0 && dd <= 9) || dd > 180) continue;
+                        if (!nb_only) scan_posting(t_id, key0, pos, pass);
+                        if (pass == 0 && t_id >= 4 && key0 >= 0 && q_prof_w != nullptr && max_nb_drop > 0 && w_3di <= 6) {
+                            static const int8_t OFF3[2][6] = {{0,1,2,3,4,5},{0,1,3,4,5,6}};
+                            const int t3 = t_id - 4;
+                            uint8_t b0[6], b1[6], b2[6];
+                            int16_t d1[6], d2[6];
+                            float modal_info = 0.0f;
+                            for (int c = 0; c < w_3di; ++c) {
+                                const int32_t p_c = pos + (int32_t)OFF3[t3][c] * qs_step;
+                                const int8_t* pr = q_prof_w + (int64_t)p_c * 20;
+                                int s_top0 = -999, s_top1 = -999, s_top2 = -999;
+                                uint8_t a_top0 = 0, a_top1 = 0, a_top2 = 0;
+                                for (uint8_t a = 0; a < 20; ++a) {
+                                    int sv = (int)pr[a];
+                                    if (sv > s_top0) { s_top2 = s_top1; a_top2 = a_top1; s_top1 = s_top0; a_top1 = a_top0; s_top0 = sv; a_top0 = a; }
+                                    else if (sv > s_top1) { s_top2 = s_top1; a_top2 = a_top1; s_top1 = sv; a_top1 = a; }
+                                    else if (sv > s_top2) { s_top2 = sv; a_top2 = a; }
                                 }
-                                int64_t ts = t_offsets[tid], te = t_offsets[tid + 1];
-                                const uint8_t* tb_ptr = (t_bias_flat != nullptr) ? (t_bias_flat + ts) : nullptr;
-                                float u = ungapped_diag_dual(
-                                    q_aa_w, q_3d_w, q_al_w, q_bi_w, q_len, pos, qs_step,
-                                    t_aa_flat + ts, t_3di_flat + ts, tb_ptr, (int32_t)(te - ts), tpos, b62, m3di
-                                );
-                                if (u >= 2.0f && u > sl->b2_sc) sl->b2_sc = u;
+                                b0[c] = a_top0; b1[c] = a_top1; b2[c] = a_top2;
+                                d1[c] = (int16_t)(s_top0 - s_top1);
+                                d2[c] = (int16_t)(s_top0 - s_top2);
+                                modal_info += float(s_top0) * 0.0625f - q_bi_w[p_c];
                             }
+                            int32_t key_mod = _encode_3di_arr_key_cpu(t_id, b0, w_3di, n_3di_keys);
+                            if (key_mod != key0 && modal_info >= min_nb_info) scan_posting(t_id, key_mod, pos, 0);
+
+                            constexpr int K_NB_CAP = 15;
+                            int32_t best_k[K_NB_CAP];
+                            int16_t best_d[K_NB_CAP];
+                            int n_nb = 0;
+                            const int max_eff_drop = std::min((int)max_nb_drop, (int)std::floor((modal_info - min_nb_info) * 16.0f));
+                            if (max_eff_drop < 0) continue;
+                            auto try_push_nb = [&](int32_t cand_k, int16_t drop) {
+                                if (cand_k == key0 || cand_k == key_mod || drop > max_eff_drop) return;
+                                if (n_nb < K_NB_CAP) {
+                                    best_k[n_nb] = cand_k; best_d[n_nb] = drop; ++n_nb;
+                                } else {
+                                    int worst_i = 0;
+                                    for (int u = 1; u < K_NB_CAP; ++u) if (best_d[u] > best_d[worst_i]) worst_i = u;
+                                    if (drop < best_d[worst_i]) { best_k[worst_i] = cand_k; best_d[worst_i] = drop; }
+                                }
+                            };
+                            uint8_t cur_s[6];
+                            for (int c = 0; c < w_3di; ++c) cur_s[c] = b0[c];
+                            for (int c1 = 0; c1 < w_3di; ++c1) {
+                                for (int r1 = 1; r1 <= 2; ++r1) {
+                                    int16_t dr1 = (r1 == 1) ? d1[c1] : d2[c1];
+                                    if (dr1 > max_eff_drop) continue;
+                                    cur_s[c1] = (r1 == 1) ? b1[c1] : b2[c1];
+                                    try_push_nb(_encode_3di_arr_key_cpu(t_id, cur_s, w_3di, n_3di_keys), dr1);
+                                    for (int c2 = c1 + 1; c2 < w_3di; ++c2) {
+                                        for (int r2 = 1; r2 <= 2; ++r2) {
+                                            int16_t dr12 = dr1 + ((r2 == 1) ? d1[c2] : d2[c2]);
+                                            if (dr12 > max_eff_drop) continue;
+                                            cur_s[c2] = (r2 == 1) ? b1[c2] : b2[c2];
+                                            try_push_nb(_encode_3di_arr_key_cpu(t_id, cur_s, w_3di, n_3di_keys), dr12);
+                                        }
+                                        cur_s[c2] = b0[c2];
+                                    }
+                                }
+                                cur_s[c1] = b0[c1];
+                            }
+                            for (int u = 0; u < n_nb; ++u) scan_posting(t_id, best_k[u], pos, 0);
                         }
                     }
                 }
@@ -1253,6 +1335,34 @@ void prefilter_unified_cpp(
             }
         }
     });
+}
+
+void prefilter_unified_cpp(
+    int32_t W,
+    const int32_t* win_q_idx, const int32_t* win_q_off, const int32_t* win_q_len,
+    const int64_t* q_offsets, const uint8_t* q_aa_flat, const uint8_t* q_3di_flat,
+    const float* q_alpha_flat, const float* q_bias_flat,
+    const int64_t* t_offsets, const uint8_t* t_aa_flat, const uint8_t* t_3di_flat, const uint8_t* t_bias_flat,
+    const float* b62, const float* m3di, const uint8_t* aa2m11,
+    const int64_t* m6_ind, const uint32_t* m6_t, const uint32_t* m6_p,
+    const int64_t* m6s_ind, const uint32_t* m6s_t, const uint32_t* m6s_p,
+    const int64_t* m6a_ind, const uint32_t* m6a_t, const uint32_t* m6a_p,
+    const int64_t* m6b_ind, const uint32_t* m6b_t, const uint32_t* m6b_p,
+    const int64_t* d5_ind, const uint32_t* d5_t, const uint32_t* d5_p,
+    const int64_t* d5s_ind, const uint32_t* d5s_t, const uint32_t* d5s_p,
+    int32_t n_targets, int32_t top_k_out, int32_t max_df,
+    float min_u_score, int32_t use_aa, int32_t use_3di,
+    int32_t w_m11, int32_t n_m11_keys, int32_t w_3di, int32_t n_3di_keys, int32_t q_stride,
+    int32_t* cand_t, float* cand_s
+) {
+    prefilter_unified_prof_cpp(
+        W, win_q_idx, win_q_off, win_q_len, q_offsets, q_aa_flat, q_3di_flat, q_alpha_flat, q_bias_flat,
+        t_offsets, t_aa_flat, t_3di_flat, t_bias_flat, b62, m3di, aa2m11,
+        m6_ind, m6_t, m6_p, m6s_ind, m6s_t, m6s_p, m6a_ind, m6a_t, m6a_p, m6b_ind, m6b_t, m6b_p,
+        d5_ind, d5_t, d5_p, d5s_ind, d5s_t, d5s_p,
+        n_targets, top_k_out, max_df, min_u_score, use_aa, use_3di,
+        w_m11, n_m11_keys, w_3di, n_3di_keys, q_stride, cand_t, cand_s, nullptr, 0, 0.0f, 0
+    );
 }
 
 // =============================================================================
