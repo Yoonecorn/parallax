@@ -996,6 +996,140 @@ def _plan_protein_columns(selected, q_offsets, t_offsets, query_digests, target_
     return active, own, loci, boxes, ptr, seed_weights(ev[rows]), rank, rows, starts
 
 
+
+def _decode_target_unit_centered_emb(blk, lti_arr: np.ndarray) -> np.ndarray | None:
+    """Decode unit-centered 1,024-D fold embeddings x_b in S^{d-1} from blk.t_pq & blk.pq_centroids."""
+    if getattr(blk, "t_pq", None) is None or getattr(blk, "pq_centroids", None) is None or len(lti_arr) == 0:
+        return None
+    cb = np.ascontiguousarray(blk.pq_centroids, dtype=np.float32)
+    M, K, ds = cb.shape
+    codes = np.ascontiguousarray(blk.t_pq[lti_arr], dtype=np.int64)
+    m_off = (np.arange(M, dtype=np.int64) * K)[None, :]
+    xb = cb.reshape(M * K, ds)[(codes + m_off).reshape(-1)].reshape(len(lti_arr), M * ds).astype(np.float64)
+    return xb / np.maximum(1e-8, np.linalg.norm(xb, axis=1, keepdims=True))
+
+
+def _spherical_fold_barycenter(
+    q_raw_1d: np.ndarray | None,
+    q_len_aa: float,
+    q_conf_raw: float,
+    seed_records: list[tuple[tuple[int, int], int, int, float]],
+    idx,
+    fm,
+    c_cal: float,
+    mu_rev: float,
+) -> tuple[np.ndarray | None, float, float]:
+    """Zero-constant spherical resultant barycenter on S^{d-1} for Pass-2 Channel-3 B_fold.
+
+    Uses the identical posterior resultant law as 64-D vMF token propagation:
+      theta_0 = phi_Q0 / (phi_Q0 + sum_k w_k * phi_Tk),
+      R_fold  = theta_0 * q_c0 + sum_k theta_k * x_{b,k},
+      u_hat   = R_fold / ||R_fold||_2,
+      phi_new = ||R_fold||_2 * (theta_0 * phi_Q0 + sum_k theta_k * phi_Tk),
+      L_eff   = L_q + ||R_fold||_2 * (1 - theta_0) * max(0, L_seeds - L_q).
+    Accumulates strictly in canonical 128-bit target-digest order so 1b == 4b == shuf4b is bit-exact.
+    """
+    if fm is None or not seed_records:
+        return q_raw_1d, q_len_aa, q_conf_raw
+    if not (math.isfinite(float(q_len_aa)) and math.isfinite(float(q_conf_raw))
+            and math.isfinite(float(c_cal)) and math.isfinite(float(mu_rev))):
+        return q_raw_1d, q_len_aa, q_conf_raw
+    mu_raw = np.asarray(fm.mu_raw_np, dtype=np.float64)
+    if not np.isfinite(mu_raw).all():
+        return q_raw_1d, q_len_aa, q_conf_raw
+    d = len(mu_raw)
+    denom_phi = max(1e-6, float(c_cal) - float(mu_rev))
+    has_q = (
+        q_raw_1d is not None and len(q_raw_1d) == d
+        and bool(np.isfinite(q_raw_1d).all())
+        and float(np.linalg.norm(q_raw_1d.astype(np.float64))) > 1e-6
+    )
+    phi_q0 = float(np.clip((float(q_conf_raw) - float(mu_rev)) / denom_phi, 0.0, 1.0)) if has_q else 0.0
+    if has_q:
+        qc0 = q_raw_1d.astype(np.float64) - mu_raw
+        n0 = float(np.linalg.norm(qc0))
+        qc0 = (qc0 / n0) if (math.isfinite(n0) and n0 > 1e-8) else np.zeros(d, dtype=np.float64)
+    else:
+        qc0 = np.zeros(d, dtype=np.float64)
+
+    # Deduplicate by 128-bit sequence digest (keeping max weight) and sort canonically by digest
+    dedup_by_dig: dict[tuple[int, int], tuple[int, int, float]] = {}
+    for dig_k, bi_k, lti_k, w_k in seed_records:
+        wf = float(w_k)
+        if not (math.isfinite(wf) and wf > 1e-9):
+            continue
+        prev = dedup_by_dig.get(dig_k)
+        if prev is None or wf > prev[2]:
+            dedup_by_dig[dig_k] = (int(bi_k), int(lti_k), wf)
+    if not dedup_by_dig:
+        return q_raw_1d, q_len_aa, q_conf_raw
+
+    ordered_keys = sorted(dedup_by_dig.keys())
+    by_bi: dict[int, list[int]] = {}
+    slot_of_ord: list[tuple[int, int, float]] = []
+    for dk in ordered_keys:
+        bi_k, lti_k, wf = dedup_by_dig[dk]
+        lst = by_bi.setdefault(bi_k, [])
+        slot_of_ord.append((bi_k, len(lst), wf))
+        lst.append(lti_k)
+
+    decoded_by_bi: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+    for bi_k, lti_list in by_bi.items():
+        blk_b = idx.blocks[bi_k]
+        ltis = np.asarray(lti_list, dtype=np.int64)
+        xb = _decode_target_unit_centered_emb(blk_b, ltis)
+        if xb is None:
+            continue
+        tg_b = blk_b.get_target_fold_gate(c_cal) if getattr(blk_b, "has_tok_store", False) else None
+        phi_t = tg_b[ltis].astype(np.float64) if tg_b is not None else np.ones(len(ltis), dtype=np.float64)
+        toff_b = blk_b.t_offsets
+        lt_arr = (toff_b[ltis + 1] - toff_b[ltis]).astype(np.float64)
+        decoded_by_bi[bi_k] = (xb, phi_t, lt_arr)
+
+    seed_vec_acc = np.zeros(d, dtype=np.float64)
+    wt_phi_sum = 0.0
+    wt_phi2_sum = 0.0
+    wt_len_sum = 0.0
+    for bi_k, pos_k, wf in slot_of_ord:
+        dec = decoded_by_bi.get(bi_k)
+        if dec is None:
+            continue
+        xb_k = dec[0][pos_k]
+        pt_k = float(dec[1][pos_k])
+        lt_k = float(dec[2][pos_k])
+        eff_w = wf * pt_k
+        if not (math.isfinite(eff_w) and eff_w > 1e-12 and math.isfinite(lt_k) and bool(np.isfinite(xb_k).all())):
+            continue
+        seed_vec_acc += eff_w * xb_k
+        wt_phi_sum += eff_w
+        wt_phi2_sum += eff_w * pt_k
+        wt_len_sum += eff_w * lt_k
+
+    tot_mass = phi_q0 + wt_phi_sum
+    if not (math.isfinite(tot_mass) and tot_mass > 1e-9 and math.isfinite(wt_phi_sum) and wt_phi_sum > 1e-9):
+        return q_raw_1d, q_len_aa, q_conf_raw
+
+    th0 = phi_q0 / tot_mass
+    R_vec = (th0 * qc0 + seed_vec_acc / tot_mass) if has_q else (seed_vec_acc / wt_phi_sum)
+    r_norm = float(np.linalg.norm(R_vec))
+    if not math.isfinite(r_norm):
+        return q_raw_1d, q_len_aa, q_conf_raw
+    if r_norm <= 1e-8:
+        # Antipodal seed cancellation: phi_fold -> 0 continuously (c_out -> mu_rev)
+        return q_raw_1d, float(q_len_aa), float(mu_rev)
+    r_coh = min(1.0, r_norm)
+
+    u_hat = R_vec / r_norm
+    bar_phi = (phi_q0 * phi_q0 + wt_phi2_sum) / tot_mass
+    eff_phi_new = min(1.0, r_coh * bar_phi)
+    c_new = float(mu_rev + eff_phi_new * denom_phi)
+    l_seeds_mean = wt_len_sum / wt_phi_sum
+    l_eff_aa = float(q_len_aa + r_coh * (1.0 - th0) * max(0.0, l_seeds_mean - q_len_aa))
+    if not (math.isfinite(c_new) and math.isfinite(l_eff_aa) and bool(np.isfinite(u_hat).all())):
+        return q_raw_1d, q_len_aa, q_conf_raw
+    return (mu_raw + u_hat).astype(np.float32), l_eff_aa, c_new
+
+
 def build_blastp_round_profiles_columnar(
     active_q_indices: list[int],
     q_names_all: list[str],
@@ -1030,6 +1164,7 @@ def build_blastp_round_profiles_columnar(
     requests=None,
     q_tok_p3: dict | None = None,
     q_tok_orig: dict | None = None,
+    q_pooled_orig: np.ndarray | None = None,
 ) -> dict | None:
     """OpenMP C++ accelerated, per-locus isolated blastp Pass-2 profile builder (excluding seed targets from Pass-2 DP!)."""
     Nq = len(q_names_all)
@@ -1277,10 +1412,41 @@ def build_blastp_round_profiles_columnar(
     if out_z is not None and out_tok_conf is not None and _tm_bp_r is not None and tot_act > 0:
         act_aa_tmp = np.concatenate([q_aa_orig[s_offsets_orig[qi]:s_offsets_orig[qi + 1]] for qi in active.tolist()])
         act_tok_out = _tm_bp_r.build_query_buffers(act_off, act_aa_tmp, out_tok_conf, out_z, _cc_bp_r, q_stride=1)
+    act_pooled_out = None
+    act_fold_aa_len = None
+    act_fold_conf = None
+    _fm_bp_r = getattr(models, "fold_manifold", None)
+    if _fm_bp_r is not None and q_pooled_orig is not None and len(q_pooled_orig) == Nq and Na > 0:
+        _mu_rev_bp = float(_tm_bp_r.mu_conf_rev) if _tm_bp_r is not None else 0.454634
+        _sel_map = {int(q_s): tk_s for q_s, tk_s in selected}
+        _ap_l: list[np.ndarray] = []
+        _al_l: list[int] = []
+        _ac_l: list[float] = []
+        for qi_p in active.tolist():
+            s0_p, s1_p = int(s_offsets_orig[qi_p]), int(s_offsets_orig[qi_p + 1])
+            lq_p = float(max(1, s1_p - s0_p))
+            qc_p = float(np.mean(q_conf_orig[s0_p:s1_p])) if s1_p > s0_p else 0.0
+            tk_p = _sel_map.get(int(qi_p), ())
+            srecs_p = []
+            for ri in tk_p:
+                bi_p = int(b_ids_arr[ri]); lti_p = int(fpt[ri])
+                dig_p = (int(blk_digs[bi_p][0][lti_p]), int(blk_digs[bi_p][1][lti_p]))
+                srecs_p.append((dig_p, bi_p, lti_p, _smooth_seed_weight(float(f_ev[ri]), inclusion_evalue)))
+            vp_new, lp_new, cp_new = _spherical_fold_barycenter(
+                q_pooled_orig[qi_p], lq_p, qc_p, srecs_p, idx, _fm_bp_r, _cc_bp_r, _mu_rev_bp,
+            )
+            _ap_l.append(vp_new)
+            _al_l.append(int(round(lp_new)))
+            _ac_l.append(cp_new)
+        act_pooled_out = np.stack(_ap_l, axis=0)
+        act_fold_aa_len = np.asarray(_al_l, dtype=np.int32)
+        act_fold_conf = np.asarray(_ac_l, dtype=np.float32)
+
     return {
         "refined_q": active.tolist(), "self_dig_by_ai": own, "loci_by_ai": loci,
         "act_off": act_off, "act_lens": act_lens, "act_3di": out_3di,
         "act_prof": out_prof, "act_conf": out_conf, "act_tok": act_tok_out,
+        "act_pooled": act_pooled_out, "act_fold_aa_len": act_fold_aa_len, "act_fold_conf": act_fold_conf,
         "prev_surv_by_bi": prev_surv_by_bi, "skip_keys_by_bi": skip,
     }
 
@@ -1716,8 +1882,9 @@ def build_blastx_round_profiles(
                 _rep_tok_out: dict = {}
                 _use_tm_rep = (_tm_bx_r is not None and _tm_bx_r.supports_runner(runner))
                 _rep_tok_kw = {"tok_manifold": _tm_bx_r, "tok_out": _rep_tok_out, "need_tok_query_z": True, "need_tok_codes": False} if _use_tm_rep else {}
-                s3_r, _, cf_r, _, _, prof_r = runner.encode_aa_list(
-                    rep_seqs, need_pssm=False, need_pooled=False,
+                _want_rep_pool = len(qdata_orig.get("win_pooled", ())) > 0
+                s3_r, _, cf_r, _, rep_pool_r, prof_r = runner.encode_aa_list(
+                    rep_seqs, need_pssm=False, need_pooled=_want_rep_pool,
                     need_3di_prof=True, need_top2_conf=True, single_seq_batches=True,
                     **_rep_tok_kw,
                 )
@@ -1733,7 +1900,8 @@ def build_blastx_round_profiles(
                     cf_new = cf_r[k_r]
                     if float(np.mean(cf_new)) <= cf_bar:
                         continue
-                    accepted_rep.append((ai_f, qi_f, sb_f, kept_ids_f, st_qpos, s3_r[k_r], cf_new, prof_r[k_r], rep_z_list[k_r] if rep_z_list is not None else None))
+                    _rp_vec = rep_pool_r[k_r] if (_want_rep_pool and rep_pool_r is not None) else None
+                    accepted_rep.append((ai_f, qi_f, sb_f, kept_ids_f, st_qpos, s3_r[k_r], cf_new, prof_r[k_r], rep_z_list[k_r] if rep_z_list is not None else None, _rp_vec))
 
                 if accepted_rep:
                     if not base_copied:
@@ -1753,7 +1921,11 @@ def build_blastx_round_profiles(
                             }
                     dirty_osis: set[int] = set()
                     retrace_ai_his: set[tuple[int, int]] = set()
-                    for ai_f, qi_f, sb_f, kept_ids_f, st_qpos, s3_k, cf_k, pr_k, z_k in accepted_rep:
+                    if '_rep_win_by_osi' not in locals():
+                        _rep_win_by_osi: dict[int, list[tuple[int, int, np.ndarray, float]]] = {}
+                    for ai_f, qi_f, sb_f, kept_ids_f, st_qpos, s3_k, cf_k, pr_k, z_k, rp_vec_k in accepted_rep:
+                        if rp_vec_k is not None and len(st_qpos) > 0:
+                            _rep_win_by_osi.setdefault((qi_f << 1) | sb_f, []).append((int(st_qpos[0]), int(st_qpos[-1]) + 3, rp_vec_k, float(np.mean(cf_k))))
                         osi_f = (qi_f << 1) | sb_f
                         nsi_f = (ai_f << 1) | sb_f
                         ss0_f = int(s_off_0[osi_f])
@@ -1885,10 +2057,14 @@ def build_blastx_round_profiles(
     act_win_len: list[int] = []
     act_win_pool_list: list[np.ndarray] = []
     act_win_fconf_list: list[np.ndarray] = []
+    act_win_fold_nt_len: list[int] = []
     loci_by_ai: list[list[dict]] = []
     self_digs_by_ai: list[set[tuple[int, int]]] = []
+    _fm_bx_r = getattr(models, "fold_manifold", None)
+    _mu_rev_bx = float(_tm_bx_r.mu_conf_rev) if _tm_bx_r is not None else 0.454634
+    _rwo_by_osi = locals().get("_rep_win_by_osi", {})
 
-    for ai, qi, sf_digs, _, loci_plan in query_plans:
+    for ai, qi, sf_digs, _seeds_q, loci_plan in query_plans:
         refined_q.append(qi)
         self_digs_by_ai.append(sf_digs)
         act_q_names.append(qdata_orig["q_names"][qi])
@@ -1908,10 +2084,41 @@ def build_blastx_round_profiles(
                 wo = int(wq_o_0[wi_orig]); wl = int(wq_l_0[wi_orig])
                 if np.any(upd_st[wo : wo + wl]):
                     act_win_si.append(nsi); act_win_off.append(wo); act_win_len.append(wl)
-                    if len(qdata_orig.get("win_pooled", ())) > wi_orig:
-                        act_win_pool_list.append(qdata_orig["win_pooled"][wi_orig])
-                    if len(qdata_orig.get("win_frame_conf", ())) > wi_orig:
+                    eff_wlen = wl
+                    has_wp0 = len(qdata_orig.get("win_pooled", ())) > wi_orig
+                    has_wf0 = len(qdata_orig.get("win_frame_conf", ())) > wi_orig
+                    if has_wp0:
+                        wp_cur = qdata_orig["win_pooled"][wi_orig].copy()
+                        wf_cur = qdata_orig["win_frame_conf"][wi_orig].copy() if has_wf0 else np.zeros(3, dtype=np.float32)
+                        dom_f = int(np.argmax(wf_cur))
+                        for r_lo, r_hi, rp_v, rp_cf in _rwo_by_osi.get(osi, ()):
+                            if min(wo + wl, r_hi) > max(wo, r_lo) and rp_cf > float(wf_cur[dom_f]):
+                                wp_cur[dom_f] = rp_v
+                                wf_cur[dom_f] = rp_cf
+                        if _fm_bx_r is not None:
+                            srecs_w = []
+                            for lp_w in loci_plan:
+                                if lp_w[0] == sb and min(wo + wl, lp_w[2]) > max(wo, lp_w[1]):
+                                    for hi_w in lp_w[3]:
+                                        s_it_w = _seeds_q[hi_w]
+                                        srecs_w.append((
+                                            s_it_w[1], int(s_it_w[2]), int(s_it_w[3]),
+                                            _smooth_seed_weight(float(s_it_w[4]["evalue"]), inclusion_evalue),
+                                        ))
+                            if srecs_w:
+                                v_w, l_aa_w, c_w = _spherical_fold_barycenter(
+                                    wp_cur[dom_f], wl / 3.0, float(wf_cur[dom_f]),
+                                    srecs_w, idx, _fm_bx_r, _cc_r, _mu_rev_bx,
+                                )
+                                wp_cur[dom_f] = v_w
+                                wf_cur[dom_f] = c_w
+                                eff_wlen = max(wl, int(round(3.0 * l_aa_w)))
+                        act_win_pool_list.append(wp_cur)
+                        if has_wf0:
+                            act_win_fconf_list.append(wf_cur)
+                    elif has_wf0:
                         act_win_fconf_list.append(qdata_orig["win_frame_conf"][wi_orig])
+                    act_win_fold_nt_len.append(eff_wlen)
 
     if not act_win_si:
         return None
@@ -1937,6 +2144,7 @@ def build_blastx_round_profiles(
         "win_q_len": np.array(act_win_len, dtype=np.int32),
         "win_pooled": np.stack(act_win_pool_list, axis=0) if act_win_pool_list else np.empty((0, 3, 1), dtype=np.float32),
         "win_frame_conf": np.stack(act_win_fconf_list, axis=0) if act_win_fconf_list else np.empty((0, 3), dtype=np.float32),
+        "win_fold_nt_len": np.asarray(act_win_fold_nt_len, dtype=np.int32),
     }
     if act_q_tok is not None:
         qdata_act["_q_tok_p3"] = act_q_tok

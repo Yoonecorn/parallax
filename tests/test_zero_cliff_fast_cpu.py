@@ -246,7 +246,9 @@ def test_titin_10k_griewank_and_swapped_topk_none_multi_gene(tmp_path: Path):
         "lib.fast_cpu_local_alignment(1, fc._ptr(z0), fc._ptr(z0), fc._ptr(z0), fc._ptr(z0), fc._ptr(qo), fc._ptr(q), 1, fc._ptr(to), fc._ptr(t), 2000, 11, 1, 15, -4, fc._ptr(sc), fc._ptr(tau), fc._ptr(lo), fc._ptr(ln), fc._ptr(al), None, None, fc._ptr(b_arr))\n"
         "r1 = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss\n"
         "assert int(al[0, 0]) == 0 and int(al[0, 1]) == L - 1 and int(al[0, 2]) == 0 and int(al[0, 3]) == L + 150 - 1 and int(al[0, 9]) > 150000\n"
-        "print(f'DMEM_MB={(r1 - r0) / 1024.0:.2f}')\n"
+        "import sys as _sys\n"
+        "div = (1024.0 * 1024.0) if _sys.platform == 'darwin' else 1024.0\n"
+        "print(f'DMEM_MB={(r1 - r0) / div:.2f}')\n"
     )
     r_sub = subprocess.run([sys.executable, "-c", titin_script], capture_output=True, text=True, check=True)
     dmem_mb = float([ln.split("=")[1] for ln in r_sub.stdout.splitlines() if ln.startswith("DMEM_MB=")][0])

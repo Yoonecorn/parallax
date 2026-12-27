@@ -22,7 +22,28 @@ pip install parallax-align
 
 ---
 
-## What's New in v1.1.1
+## What's New in v1.2.0
+
+- **Tri-Scale Fold-Manifold Propagation + Dual-Boundary Trans-Frame Coding Stitcher:** Adds pure-Python Pass-2 1,024-D spherical resultant fold-manifold propagation (matching v1.1.0's 64-D token coherence-damping law in canonical 128-bit target-digest order) and an intrinsic, reverse-complement-symmetric dual-boundary 3-state Viterbi trans-frame coding stitcher in query encoding (zero C++/CUDA changes, zero new tuning knobs, zero target-database access).
+- **Breaks 0.506 Strict Family-Disjoint SF AUC1 & +6.04 pp / +8.76 pp Frameshift Leap:** On official paired H100 evaluation (`score_parallax.py v1.1`) against the identical v1.1.0/v1.1.1 GPU baseline, Strict Family-Disjoint <=30% SeqID (`n = 2`) Mean6 SF AUC1 rises from 0.49456 to **0.50597** (+1.14 pp) and Mean6 F1@1e-3 rises from 0.66622 to **0.68083** (+1.46 pp), led by a **+6.04 pp** SF AUC1 and **+8.76 pp** F1@1e-3 leap on 5%-frameshifted `cath40_fs5` (0.41237 → **0.50000**). Standard Open (`n = 2`) sweeps 6/6 suites (0.54110 → **0.55108**, +1.00 pp; `cath40_150bp` +2.90 pp, `cath40_fs5` +2.16 pp) while cutting total Standard wrong-fold hits from 473 to **472** and keeping total decoys flat (4 == 4 Disjoint, 8 == 8 Standard).
+- **Zero VRAM Overhead, Near-Zero 558k Wall Cost & Prebuilt Token-Enabled Swiss-Prot:** Lossless `gate_floor >= 1.0` skipping keeps one-shot CLI peak `nvidia-smi` VRAM identical (10k × 558k `blastp -n 2` **3121 MiB**, 3.05 GiB; *Sulfolobus* CDS × 558k `blastx -n 2` **3447 MiB**, 3.37 GiB) with only +1.7% and +1.1% wall-time delta (80.07 → 81.45 s and 82.74 → 83.65 s). `parallax download-db swissprot` now fetches the live token-enabled UniProtKB/Swiss-Prot `2026_04` index (1.65 GiB, 576,073 proteins, zero legacy index warning).
+- **Honest Tradeoffs:** Frameshift Viterbi stitching and Pass-2 fold-manifold propagation increase wall time on frameshifted and short-read suites (`cath40_fs5` 3.04 → 4.59 s Disjoint and 6.45 → 8.86 s Standard; 10k × 558k CLI 80.07 → 81.45 s with host `VmHWM` 9,295.2 → 9,420.7 MB; *Sulfolobus* CLI 82.74 → 83.65 s), show minor SF AUC1 dips on Disjoint `scope40_bp` `n=2` (0.65980 → 0.65939, −0.04 pp while cutting wrong-fold 106 → 105) and Disjoint `cath40_300bp` `n=1` (0.46099 → 0.46043, −0.06 pp; +0.42 pp at `n=2`), and add +3 Disjoint wrong-fold@1e-3 (223 → 226; Standard improves 473 → 472).
+- **All 5/5 Null Classes & Verification:** Class 1 vs 558k & CATH68k identical at 1e-3 and 1e-5; Class 2 zero symdiff across all 9 invariances including `-e 1e-3` vs `-e 10` (6235 pairs) and `cath40_fs5` `blastx_revcomp` (5637 pairs, 0.0 bitscore diff); Class 3 zero flips across 5 seeds; Class 4 1k-to-100k role-swap 0/0 and 2/0; Class 5 0/0/0/0 up to 1,117,322 IID targets; 491 passed, 1 skipped L40S GPU pytest + Darwin `arm64` `ru_maxrss` test fix.
+
+| Benchmark (Paired H100, `score_parallax.py v1.1`) | v1.1.1 (v1.1.0 GPU) | v1.2.0 | Delta |
+|---|---:|---:|---:|
+| Disjoint <=30% Mean6 SF AUC1 (`n = 2`) | 0.49456 | 0.50597 | +1.14 pp |
+| Disjoint <=30% Mean6 F1@1e-3 (`n = 2`) | 0.66622 | 0.68083 | +1.46 pp |
+| Disjoint <=30% CATH40 5% fs SF AUC1 (`n = 2`) | 0.26179 | 0.32217 | +6.04 pp |
+| Disjoint <=30% CATH40 5% fs F1@1e-3 (`n = 2`) | 0.41237 | 0.50000 | +8.76 pp |
+| Standard Open Mean6 SF AUC1 (`n = 2`) | 0.54110 | 0.55108 | +1.00 pp |
+| Standard Open CATH40 150bp SF AUC1 (`n = 2`) | 0.25677 | 0.28573 | +2.90 pp |
+| Standard Open CATH40 5% fs SF AUC1 (`n = 2`) | 0.54338 | 0.56494 | +2.16 pp |
+| Standard Open Total Wrong-Fold@1e-3 (`n = 2`) | 473 | 472 | -1 |
+| 10k × 558k `blastp -n 2` CLI Peak VRAM (MiB) | 3121 | 3121 | 0 MiB |
+| Sulfolobus CDS × 558k `blastx -n 2` CLI Peak VRAM (MiB) | 3447 | 3447 | 0 MiB |
+
+### Highlights from v1.1.1
 
 - **Zero-Cliff Pure-CPU `--fast` Mode (`SEQCPU_ABI_VERSION = 12`, Open Constants 5 → 1):** Retires all 4 remaining `--fast` constant cliffs by deriving `FAST_N_SHAPES = 7` and `FAST_XDROP = 16` from `PG(2, 2)`, deleting the swapped `FAST_TOP_K = 128` cap (`int(idx.total_targets)` reserve), and replacing fixed `half_band = 48` with per-pair N→C colinear seed-diagonal envelopes `[d_min, d_max]` plus dense active-band `sqrt(n_rows)` Griewank checkpointing. Bridges 110-AA domain insertions (**2/150 → 150/150**, 1.0000 mean coverage) and 330-nt retained introns (**3/150 → 150/150**, 1.0000 mean coverage) on SCOPe40 while cutting paired Titin L = 35,000 traceback RAM **4.16x** at `band = 110` (8.82 → **2.12 MB**; v1.1.0 fixed `half_band = 48` fails to bridge `splice150`) and **9.72x** at wide-band `band = 2,000` (138.92 → **14.29 MB**).
 - **1.52x Faster Pure-CPU 10k × 576k Swiss-Prot CLI (`--fast`):** Bounded cache-resident 2-line projection streaming (with exact cross-pass colinear envelope union and post-union `kth_thr` filtering for strict `Nt > 32,768` sharding invariance), AVX-512 anti-diagonal wavefront DP (`cur_band < 64`), bidirectional 32+32-byte X-drop, native 256-bucket parallel radix fingerprint ordering, physical-order multi-block tie tiling, and `blastp --fast` CLI `chunk_size=None` forwarding accelerate one-shot 10k × 576k Swiss-Prot (576,073 UniProtKB/Swiss-Prot `2026_04` targets) CLI from 114.60 s to **75.19 s** (**1.52x** at `OMP_NUM_THREADS=8` on 16-vCPU `c3d-standard-16`, zero `torch` import) and speed up all 12 SCOPe40/CATH40 `--fast` suites by **1.09x** (11W/0T/1L SF AUC1, zero added decoys or wrong-folds). Zero GPU/CUDA code changes.
@@ -530,7 +551,7 @@ hits = parallax.search("reads.fna", idx, out_tsv="hits.tsv", genetic_code=1)
 
 - **Fast CPU vs. Full Structural Mode:** `--fast` is sequence-only (BLOSUM62 + projective posterior evidence). It beats DIAMOND `--ultra -F 15` on 4-CDS discovery (0.5484 vs. 0.5429), all 6 structural superfamily AUC1s, and 5 of 6 structural F1@1e-3 suites (trailing by 0.27 pp on 150 bp: 0.5556 vs. 0.5583); for deep twilight-zone structural homology (CATH40 `blastp` 0.6114, SCOPe40 0.6412), use default ProstT5 mode.
 - **Fast CPU E-Value Semantics & Throughput Scope:** `--fast` E-values are database-relative (leave-target-out posterior evidence over the query's adaptive donor panel, strictly invariant to `-k` across `-k 10..2000` with 0 strict FPs@1e-5 on 200×20 correlated paralog families). On 33,333 simulated 150-nt reads against 558,661 Swiss-Prot proteins, `--fast` runs in **11.78 s** (1,465.8 MB isolated `VmHWM`, **10,315** reads@1e-5) vs. `DIAMOND 2.1.3 --ultra -F 15` (50.78 s, 9,609 reads) and `DIAMOND 2.1.3 --sensitive` (15.35 s, 8,710 reads); on larger multi-hundred-thousand-read sets, DIAMOND `--sensitive` overtakes in wall time.
-- **Pre-v0.19 `.pxdb` Open-Time `t_bias` Recomputation:** Opening an untouched pre-v0.19 `.pxdb` index (including the downloadable Swiss-Prot index) transparently recomputes `t_bias` in memory on open (~0.3 s at 32 threads / ~2.3 s at 4 threads) for 100% SHA-256 bit-exact parity; re-running `parallax makedb` writes `t_bias_model = "ka_pi0_v1"` to disk and avoids open-time recomputation.
+- **Pre-v0.19 `.pxdb` Open-Time `t_bias` Recomputation:** Opening an untouched pre-v0.19 `.pxdb` index transparently recomputes `t_bias` in memory on open (~0.3 s at 32 threads / ~2.3 s at 4 threads) for 100% SHA-256 bit-exact parity; re-running `parallax makedb` writes `t_bias_model = "ka_pi0_v1"` to disk and avoids open-time recomputation.
 - **Fast CPU Platform & Option Scope:** On Linux, `--fast` uses OpenMP multi-threading; on macOS, `--fast` runs single-threaded. `--max-hsps` and `--resume` apply to default mode only, and `tblastn`/`tblastx --fast` emit one best HSP per pair. Custom `cal` dicts passed to `fast_search` must carry `"method": "sequence_b62_joint_renewal"` (legacy v0.18–v0.21 calibration dicts raise `ValueError`).
 - **Fast CPU Contigs, Memory & Repeats:** Query streaming bounds RAM across records (not within one giant chromosome), `-k` caps hits per query record, DNA queries and `--fast tblastx` subjects > 12 kb window at 12 kb / 9 kb stride (3 kb overlap guaranteeing 100% coverage up to 1,000 aa; genes > 1,000 aa centered on a window seam truncate to one shortened row with worst-case `50% + 500 / L_aa`, whereas v0.21.0 `--fast tblastx` returned subjects whole; revcomp parity holds up to 12 kb; proteins align unclipped), and long shared homopolymers (e.g. 60-aa poly-Q) can shadow a single seed anchor.
 - **Multi-Block Sharding (`--fast`):** Target-shuffle and 1-block vs. 4-block invariance are SHA-256 exact at matching block layouts.
@@ -546,7 +567,7 @@ hits = parallax.search("reads.fna", idx, out_tsv="hits.tsv", genetic_code=1)
   author  = {Tarashansky, Alexander},
   title   = {PARALLAX: Zero-Tuning Structural-Evolutionary Sequence Alignment},
   year    = {2026},
-  version = {1.1.1},
+  version = {1.2.0},
   url     = {https://github.com/openevidence/parallax},
   license = {MIT}
 }

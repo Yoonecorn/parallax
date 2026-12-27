@@ -1673,3 +1673,23 @@ def test_pr27_fast_tblastn_unrounded_bitscore_tiebreak(monkeypatch, tmp_path):
     lines = [l for l in out.read_text().splitlines() if l.strip()]
     assert len(lines) == 1
     assert lines[0].split("\t")[1] == "s_zzz"
+
+
+def test_download_db_swissprot_points_to_v110_token_enabled_asset():
+    """Kills v1.1.0 (36c6ae5a): default `parallax download-db swissprot` must point to the
+    v1.1.0 token-enabled 2026_04 Swiss-Prot archive so fresh users get full v1.0+ token
+    scoring with zero legacy index warnings."""
+    from parallax import _download_db as ddb
+
+    dbs = ddb.list_databases()
+    sp = dbs["swissprot"]
+    assert sp["release"] == "2026_04"
+    assert sp["scoring_version"] == 11
+    assert sp.get("has_tok_store") is True
+    assert sp["archive_name"] == "swissprot_2026_04_v110.pxdb.tar.gz"
+    assert sp["subdir"] == "swissprot_2026_04_v110.pxdb"
+    assert sp["size_bytes"] == 1774210146
+    assert sp["url"] == "https://github.com/openevidence/parallax/releases/download/v1.1.0/swissprot_2026_04_v110.pxdb.tar.gz"
+    assert sp["sha256"] == "b3273d370b44e28b22bb7667840b6e221948f6d99402f7ba39bfe1a27f3f6e81"
+    # Fast aa_only registry entry stays cleanly intact on v0.13.0
+    assert dbs["swissprot-fast"]["archive_name"] == "swissprot_2026_04_aa_only.pxdb.tar.gz"

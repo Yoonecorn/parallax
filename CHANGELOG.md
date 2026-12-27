@@ -1,5 +1,18 @@
 # Changelog
 
+## [1.2.0] - 2026-12-27
+
+### Added & Improved (Pure Python, Zero C++/CUDA Changes, Zero New Tuning Knobs)
+- **Tri-Scale Fold-Manifold Propagation (`_iterative.py`, `modes.py`):** Extends v1.1.0's dual-scale iterative refinement with a Pass-2 1,024-D spherical resultant fold-manifold vector accumulated in canonical 128-bit target-digest order, applying the exact `||R_fold||_2` coherence-damping law (continuous `r_coh -> 0+` limit, finite guards on all norms/weights/centroids).
+- **Dual-Boundary Trans-Frame Coding Stitcher (`engine.py`):** Intrinsic, reverse-complement-symmetric 3-state Viterbi trans-frame coding stitcher in query encoding with lossless `max(raw_phi_late, opp_u_phi) >= 1.0 - 1e-9` skipping on clean uninterrupted CDS (zero target-database access, zero C++/CUDA diff).
+- **Official Paired H100 Results (`score_parallax.py v1.1`, vs. v1.1.0/v1.1.1 identical GPU baseline):**
+  - Strict Family-Disjoint <=30% SeqID (`n = 2`): Mean6 SF AUC1 0.49456 -> **0.50597** (+1.14 pp), Mean6 F1@1e-3 0.66622 -> **0.68083** (+1.46 pp), `cath40_fs5` **+6.04 pp** SF AUC1 (0.26179 -> 0.32217) and **+8.76 pp** F1@1e-3 (0.41237 -> 0.50000), Disjoint `scope40_bp` wrong-fold 106 -> 105, Disjoint decoys flat (4 == 4).
+  - Standard Open (`n = 2`, 6/6 sweep): Mean6 SF AUC1 0.54110 -> **0.55108** (+1.00 pp; `cath40_150bp` +2.90 pp, `cath40_fs5` +2.16 pp, `cath40_300bp` +0.77 pp), total Standard wrong-fold 473 -> **472**, total Standard decoys flat (8 == 8).
+  - One-shot CLI 558k Swiss-Prot: 10k × 558k `blastp -n 2` 80.07 -> 81.45 s (+1.7%, peak VRAM 3,121 == 3,121 MiB, 9,981 == 9,981 q@1e-3); *Sulfolobus* CDS × 558k `blastx -n 2` 82.74 -> 83.65 s (+1.1%, peak VRAM 3,447 == 3,447 MiB, 1,739 == 1,739 genes).
+- **Prebuilt `parallax download-db swissprot` Upgrade (`_download_db.py`):** Upgrades default `swissprot` from the legacy v0.13.0 pre-token archive to the live v1.1.0 token-enabled UniProtKB/Swiss-Prot `2026_04` index (`swissprot_2026_04_v110.pxdb.tar.gz`, 1.65 GiB, 576,073 proteins, `has_tok_store = True`, SHA-256 verified) so new users get full v1.0+ token scoring out of the box with zero legacy index warnings.
+- **macOS `arm64` Test Portability Fix (`tests/test_zero_cliff_fast_cpu.py`):** Normalizes Darwin byte-unit `resource.getrusage(...).ru_maxrss` (`1024 * 1024`) vs. Linux KiB (`1024`) in the Titin active-band Griewank RSS bound test.
+- **Honest Tradeoffs:** Frameshift Viterbi stitching and Pass-2 fold-manifold propagation add wall time on frameshifted and short-read suites (`cath40_fs5` 3.04 -> 4.59 s Disjoint and 6.45 -> 8.86 s Standard; 10k × 558k CLI 80.07 -> 81.45 s with host `VmHWM` 9,295.2 -> 9,420.7 MB; *Sulfolobus* CLI 82.74 -> 83.65 s), show minor SF AUC1 dips on Disjoint `scope40_bp` `n=2` (0.65980 -> 0.65939, -0.04 pp while cutting wrong-fold 106 -> 105) and Disjoint `cath40_300bp` `n=1` (0.46099 -> 0.46043, -0.06 pp; +0.42 pp at `n=2`), and add +3 Disjoint wrong-fold@1e-3 (223 -> 226; Standard improves 473 -> 472).
+
 ## [1.1.1] - 2026-12-27
 
 ### Added & Improved (Pure-CPU `--fast`, `SEQCPU_ABI_VERSION = 12`, Zero GPU/CUDA Changes)

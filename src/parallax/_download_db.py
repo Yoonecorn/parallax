@@ -23,21 +23,23 @@ import urllib.request
 from pathlib import Path
 
 _GH_DB_RELEASE_BASE = "https://github.com/openevidence/parallax/releases/download/v0.13.0"
+_GH_DB_V110_RELEASE_BASE = "https://github.com/openevidence/parallax/releases/download/v1.1.0"
 
 # Data-driven database manifest. `list_databases()` surfaces only currently downloadable entries.
 DB_REGISTRY: dict[str, dict] = {
     "swissprot": {
-        "title": "UniProtKB/Swiss-Prot 2026_04 (Full ProstT5-24L index; works for both default and --fast)",
+        "title": "UniProtKB/Swiss-Prot 2026_04 (Full v1.0+ token-enabled ProstT5-24L index; works for both default and --fast)",
         "release": "2026_04",
         "license": "CC BY 4.0 (UniProt Consortium)",
         "provider": "github",
         "mode": "full",
         "scoring_version": 11,
-        "archive_name": "swissprot_2026_04_v11.pxdb.tar.gz",
-        "subdir": "swissprot_2026_04_v11.pxdb",
-        "size_bytes": 761133819,
-        "url": f"{_GH_DB_RELEASE_BASE}/swissprot_2026_04_v11.pxdb.tar.gz",
-        "sha256": "adbcbe841fa8f87838b58515a98fec7e9f97484971b82ef6feb3d16b9fb3deb4",
+        "has_tok_store": True,
+        "archive_name": "swissprot_2026_04_v110.pxdb.tar.gz",
+        "subdir": "swissprot_2026_04_v110.pxdb",
+        "size_bytes": 1774210146,
+        "url": f"{_GH_DB_V110_RELEASE_BASE}/swissprot_2026_04_v110.pxdb.tar.gz",
+        "sha256": "b3273d370b44e28b22bb7667840b6e221948f6d99402f7ba39bfe1a27f3f6e81",
     },
     "swissprot-fast": {
         "title": "UniProtKB/Swiss-Prot 2026_04 (Sequence-only fast CPU index; for --fast)",

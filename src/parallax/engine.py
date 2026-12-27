@@ -18,6 +18,7 @@ from __future__ import annotations
 import gc
 import gzip
 import hashlib
+import inspect
 import io
 import json
 import math
@@ -43,6 +44,8 @@ from ._execution import selected_arrays, _drop, missing_bias, background, _relea
 from . import _canonical_index
 from ._topk import BlockTopK
 from .tables import (
+    H_3DI_SHANNON,
+    UNK_IDX,
     STOP_IDX, rvq_conf_scale_lut,
     BLOSUM62_KL_NATS, PROF_3DI_SCALE,
     AA_ALPHABET, AA_BG_PROBS, BLOSUM62_NATS, MAT3DI_NATS,
@@ -1601,6 +1604,231 @@ def _active_shadow_frames_6(frames_6: list[np.ndarray], p_stop: float) -> list[b
     return keep if any(keep) else [True] * len(frames_6)
 
 
+
+def _dual_boundary_transframe_viterbi_stitch(
+    Nq: int,
+    s_aa_list: list[np.ndarray],
+    s_offsets: np.ndarray,
+    win_by_si: list[list[tuple[int, int, int]]],
+    q_3di_flat: np.ndarray,
+    q_conf_flat: np.ndarray,
+    q_3di_prof_flat: np.ndarray | None,
+    q_z_i8_flat: np.ndarray | None,
+    q_encoded_mask: np.ndarray,
+    win_pooled: np.ndarray,
+    win_frame_conf: np.ndarray,
+    need_3di_prof: bool,
+    need_pooled: bool,
+    p_stop: float,
+    runner_q,
+    tm_q,
+    models: ParallaxModels,
+) -> int:
+    """Zero-constant intrinsic 3-state Viterbi dual-boundary trans-frame coding stitcher.
+
+    Operates window-by-window (each window <= WINDOW_SIZE_NT) with zero target-database access:
+      - Sense codon log-odds: -ln(1 - p_stop) + H(pi_0) * phi_Q(c)
+      - Internal stop hazard: 2 * ln(p_stop)
+      - Frame-switch penalty: -CALIBRATED_FS
+    For every window lacking an uninterrupted stop-free frame, reconstructs both the late-switch
+    Viterbi path (switching at the outgoing frame's stop/drop) and the early-switch path (entering
+    each incoming frame right after its preceding stop codon), encodes them through ProstT5, and
+    accepts only when mean zero-centered foldability strictly exceeds both the raw single-frame path
+    and any uninterrupted ORF covering the locus-matched opposite-strand interval (100% revcomp-invariant).
+    Accepted late and early paths populate their distinct, non-colliding reading-frame slots across
+    every frameshift overlap zone so Gotoh DP transitions at the true frameshift coordinate.
+    """
+    if not need_3di_prof or runner_q is None or p_stop <= 0.0 or p_stop >= 1.0:
+        return 0
+    mu_rev = float(tm_q.mu_conf_rev) if tm_q is not None else 0.454634
+    c_cal = float(getattr(models, "c_cal", 0.6826) or 0.6826)
+    denom_phi = max(1e-6, c_cal - mu_rev)
+    sense_bonus = -math.log(max(1e-9, 1.0 - p_stop))
+    stop_hazard = 2.0 * math.log(max(1e-6, p_stop))
+    fs_pen = float(CALIBRATED_FS)
+    h_info = float(H_3DI_SHANNON)
+
+    def _window_opp_unint_phi(si_opp: int, c0_opp: int, c1_opp: int) -> float:
+        a_opp = s_aa_list[si_opp]
+        L_opp = len(a_opp)
+        s0_opp = int(s_offsets[si_opp])
+        w0_o = max(0, min(L_opp, c0_opp))
+        w1_o = max(w0_o, min(L_opp, c1_opp))
+        M_o = (w1_o - w0_o) // 3
+        if M_o < 3:
+            return 0.0
+        best_phi = 0.0
+        for ph in range(3):
+            fa_o = a_opp[w0_o + ph : w0_o + ph + 3 * M_o : 3]
+            if not np.any(fa_o[:-1] == STOP_IDX):
+                sl_o = slice(s0_opp + w0_o + ph, s0_opp + w0_o + ph + 3 * M_o, 3)
+                cf_o = q_conf_flat[sl_o].astype(np.float64)
+                enc_o = q_encoded_mask[sl_o] > 0
+                ph_o = np.where(enc_o & (fa_o < 20), np.clip((cf_o - mu_rev) / denom_phi, 0.0, 1.0), 0.0)
+                best_phi = max(best_phi, float(np.mean(ph_o)))
+        return best_phi
+
+    cand_meta = []
+    cand_seqs: list[np.ndarray] = []
+    for si in range(2 * Nq):
+        a = s_aa_list[si]
+        L = len(a)
+        s0 = int(s_offsets[si])
+        for wi, w0, wl in win_by_si[si]:
+            M = wl // 3
+            if M < 3:
+                continue
+            aa3 = np.empty((3, M), dtype=np.uint8)
+            phi3 = np.zeros((3, M), dtype=np.float64)
+            has_u = False
+            for ph in range(3):
+                fa = a[w0 + ph : w0 + ph + 3 * M : 3]
+                aa3[ph] = fa
+                if not np.any(fa[:-1] == STOP_IDX):
+                    has_u = True
+                    break
+                sl = slice(s0 + w0 + ph, s0 + w0 + ph + 3 * M, 3)
+                cf_p = q_conf_flat[sl].astype(np.float64)
+                enc_p = q_encoded_mask[sl] > 0
+                phi3[ph] = np.where(enc_p & (fa < 20), np.clip((cf_p - mu_rev) / denom_phi, 0.0, 1.0), 0.0)
+            if has_u:
+                continue
+
+            em = np.where(aa3 == STOP_IDX, stop_hazard, np.where(aa3 < 20, sense_bonus + h_info * phi3, 0.0))
+            dp_v = np.zeros(3, dtype=np.float64)
+            bt_v = np.zeros((M, 3), dtype=np.uint8)
+            for k in range(M):
+                best_prev = int(np.argmax(dp_v))
+                sw_val = dp_v[best_prev] - fs_pen
+                new_dp = np.empty(3, dtype=np.float64)
+                for p in range(3):
+                    if dp_v[p] >= sw_val:
+                        new_dp[p] = dp_v[p] + em[p, k]
+                        bt_v[k, p] = p
+                    else:
+                        new_dp[p] = sw_val + em[p, k]
+                        bt_v[k, p] = best_prev
+                dp_v = new_dp
+            end_p = int(np.argmax(dp_v))
+            if dp_v[end_p] <= fs_pen:
+                continue
+
+            path_late = np.empty(M, dtype=np.int64)
+            cur_p = end_p
+            for k in range(M - 1, -1, -1):
+                path_late[k] = cur_p
+                cur_p = int(bt_v[k, cur_p])
+            sw_indices = np.flatnonzero(path_late[1:] != path_late[:-1]) + 1
+            if len(sw_indices) < 1:
+                continue
+
+            ks = np.arange(M, dtype=np.int64)
+            st_late = aa3[path_late, ks]
+            st_late_clean = np.where(st_late < 20, st_late, np.uint8(UNK_IDX))
+            raw_phi_late = float(np.mean(phi3[path_late, ks]))
+            opp_u_phi = _window_opp_unint_phi(si ^ 1, L - (w0 + wl), L - w0)
+            if not (max(raw_phi_late, opp_u_phi) < 1.0 - 1e-9):
+                continue
+            dom_ph = int(np.argmax(np.bincount(path_late, minlength=3)))
+
+            path_early = path_late.copy()
+            prev_bound = 0
+            for k_r in sw_indices.tolist():
+                p_in = int(path_late[k_r])
+                k_e = k_r
+                while k_e > prev_bound + 1 and aa3[p_in, k_e - 1] < 20:
+                    k_e -= 1
+                if k_e < k_r:
+                    path_early[k_e:k_r] = p_in
+                prev_bound = k_r
+
+            i_late = len(cand_seqs)
+            cand_seqs.append(st_late_clean)
+            i_early = -1
+            sense_early = None
+            if not np.array_equal(path_early, path_late):
+                st_early = aa3[path_early, ks]
+                sense_early = st_early < 20
+                i_early = len(cand_seqs)
+                cand_seqs.append(np.where(sense_early, st_early, np.uint8(UNK_IDX)))
+            cand_meta.append((
+                si, s0 + w0, wi, M, path_late, st_late < 20, raw_phi_late, opp_u_phi, dom_ph,
+                i_late, i_early, path_early, sense_early,
+            ))
+
+    if not cand_seqs:
+        return 0
+
+    tok_d: dict = {}
+    tok_kw = (
+        {"tok_manifold": tm_q, "tok_out": tok_d, "need_tok_query_z": True, "need_tok_codes": False}
+        if tm_q is not None else {}
+    )
+    _ssb_kw = {"single_seq_batches": True} if "single_seq_batches" in inspect.signature(runner_q.encode_aa_list).parameters else {}
+    s3_l, _, cf_l, _, pool_l, prof_l = runner_q.encode_aa_list(
+        cand_seqs, need_pssm=False, need_pooled=bool(need_pooled),
+        need_3di_prof=True, need_top2_conf=True, **_ssb_kw, **tok_kw,
+    )
+    z_l = tok_d.get("z_i8")
+    stitched_touched = np.zeros(len(q_conf_flat), dtype=bool)
+    n_acc = 0
+
+    for (
+        si, base_pos, wi, M, path_late, sense_late, raw_phi_late, opp_u_phi, dom_ph,
+        i_late, i_early, path_early, sense_early,
+    ) in cand_meta:
+        cf_late = cf_l[i_late]
+        phi_late = np.where(sense_late, np.clip((cf_late.astype(np.float64) - mu_rev) / denom_phi, 0.0, 1.0), 0.0)
+        mean_phi_late = float(np.mean(phi_late))
+
+        mean_phi_early = -1.0
+        if i_early >= 0 and sense_early is not None:
+            cf_early = cf_l[i_early]
+            phi_early = np.where(sense_early, np.clip((cf_early.astype(np.float64) - mu_rev) / denom_phi, 0.0, 1.0), 0.0)
+            mean_phi_early = float(np.mean(phi_early))
+
+        gate_floor = max(raw_phi_late, opp_u_phi)
+        if not (max(mean_phi_late, mean_phi_early) > gate_floor):
+            continue
+        n_acc += 1
+        ks = np.arange(M, dtype=np.int64)
+
+        if mean_phi_late > gate_floor:
+            g_late_all = base_pos + path_late + 3 * ks
+            upd_l = sense_late & ((~stitched_touched[g_late_all]) | (cf_late > q_conf_flat[g_late_all]))
+            g_late = g_late_all[upd_l]
+            stitched_touched[g_late] = True
+            q_encoded_mask[g_late] = 1
+            q_3di_flat[g_late] = s3_l[i_late][upd_l]
+            q_conf_flat[g_late] = cf_late[upd_l]
+            if q_3di_prof_flat is not None and prof_l is not None:
+                q_3di_prof_flat[g_late] = prof_l[i_late][upd_l]
+            if q_z_i8_flat is not None and z_l is not None:
+                q_z_i8_flat[g_late] = z_l[i_late][upd_l]
+
+        if i_early >= 0 and sense_early is not None and mean_phi_early > gate_floor:
+            cf_early = cf_l[i_early]
+            g_early_all = base_pos + path_early + 3 * ks
+            upd_e = sense_early & ((~stitched_touched[g_early_all]) | (cf_early > q_conf_flat[g_early_all]))
+            g_early = g_early_all[upd_e]
+            stitched_touched[g_early] = True
+            q_encoded_mask[g_early] = 1
+            q_3di_flat[g_early] = s3_l[i_early][upd_e]
+            q_conf_flat[g_early] = cf_early[upd_e]
+            if q_3di_prof_flat is not None and prof_l is not None:
+                q_3di_prof_flat[g_early] = prof_l[i_early][upd_e]
+            if q_z_i8_flat is not None and z_l is not None:
+                q_z_i8_flat[g_early] = z_l[i_early][upd_e]
+
+        if need_pooled and pool_l is not None and wi < len(win_pooled):
+            pick_i = i_early if (i_early >= 0 and mean_phi_early > mean_phi_late) else i_late
+            pick_s = sense_early if (pick_i == i_early and sense_early is not None) else sense_late
+            win_pooled[wi, dom_ph] = pool_l[pick_i]
+            cf_ms = float(cf_l[pick_i][pick_s].mean()) if np.any(pick_s) else 0.0
+            win_frame_conf[wi, dom_ph] = max(float(win_frame_conf[wi, dom_ph]), cf_ms)
+    return n_acc
+
+
 def _encode_queries(
     recs: list[tuple[str, str]], models: ParallaxModels, genetic_code: int = 1,
     need_3di_prof: bool = True, need_pooled: bool = False, want_tok: bool = True,
@@ -1736,6 +1964,12 @@ def _encode_queries(
                             fc_flat[sub_i] = float(cf_arr[a0:a1][ok_m].mean())
                 win_frame_conf = fc_flat.reshape(W, 3)
 
+    if fr_aa and want_neural and need_3di_prof:
+        _dual_boundary_transframe_viterbi_stitch(
+            Nq, s_aa_list, s_offsets, win_by_si, q_3di_flat, q_conf_flat, q_3di_prof_flat,
+            q_z_i8_flat, q_encoded_mask, win_pooled, win_frame_conf, need_3di_prof, need_pooled,
+            p_stop, _runner_q, _tm_q, models,
+        )
     return {
         "q_names": q_names, "q_nt_lens": q_nt_lens, "s_lens": s_lens,
         "s_offsets": s_offsets, "q_aa": q_aa_flat, "q_3di": q_3di_flat, "q_conf": q_conf_flat,
@@ -2275,8 +2509,10 @@ def _search_chunk_against_block(
             cand_b = np.nonzero(ev_ceil <= ev_thr_b)[0]
             del ev_ceil
             if len(cand_b) > 0:
+                _wfn = qdata.get("win_fold_nt_len")
+                _plen_b = np.maximum(pair_len[cand_b], _wfn[pair_wid[cand_b]]).astype(np.int32) if (_wfn is not None and len(_wfn) == W) else pair_len[cand_b]
                 b_fold[cand_b] = fm.compute_pair_b_nats_blastx(
-                    pair_wid[cand_b], pair_t[cand_b], pair_len[cand_b], ha["t_offsets"],
+                    pair_wid[cand_b], pair_t[cand_b], _plen_b, ha["t_offsets"],
                     qdata.get("win_pooled"), qdata.get("win_frame_conf"), models.c_cal, blk, device=dev,
                 ).astype(np.float32)
             ev_nom_c = clamped_exp_evalue(bonf * K_c_x * p_areas_c, harmonic_upper_bound(x_nm_c, b_fold))
@@ -2312,8 +2548,10 @@ def _search_chunk_against_block(
                     bonf * cal_j.K0 * p_areas_j[cand_fp32], (_LAM_J_UB * cal_j.lam0 * inv_sq_tau[cand_fp32]) * sj_f,
                 )
                 if fm is not None and p_areas_c is not None:
+                    _wfn2 = qdata.get("win_fold_nt_len")
+                    _plen_f = np.maximum(pair_len[cand_fp32], _wfn2[pair_wid[cand_fp32]]).astype(np.int32) if (_wfn2 is not None and len(_wfn2) == W) else pair_len[cand_fp32]
                     b_fold[cand_fp32] = fm.compute_pair_b_nats_blastx(
-                        pair_wid[cand_fp32], pair_t[cand_fp32], pair_len[cand_fp32], ha["t_offsets"],
+                        pair_wid[cand_fp32], pair_t[cand_fp32], _plen_f, ha["t_offsets"],
                         qdata.get("win_pooled"), qdata.get("win_frame_conf"), models.c_cal, blk, device=dev,
                     ).astype(np.float32)
                     ev_c_f = clamped_exp_evalue(
@@ -3233,6 +3471,7 @@ def search(
                                     "win_q_len": zf["win_q_len"],
                                     "win_pooled": zf["win_pooled"] if "win_pooled" in zf.files else np.empty((0, 3, 1), dtype=np.float32),
                                     "win_frame_conf": zf["win_frame_conf"] if "win_frame_conf" in zf.files else np.empty((0, 3), dtype=np.float32),
+                                    "win_fold_nt_len": zf["win_fold_nt_len"] if "win_fold_nt_len" in zf.files else None,
                                 }
                                 qaj = zf["q_alpha_joint"]
                                 qap = zf["q_alpha_pref"] if "q_alpha_pref" in zf.files else qaj
@@ -3647,6 +3886,7 @@ def search(
                                         "q_bias": qb_a, "win_q_idx": qd_a["win_q_idx"],
                                         "win_q_off": qd_a["win_q_off"], "win_q_len": qd_a["win_q_len"],
                                         "win_pooled": qd_a["win_pooled"], "win_frame_conf": qd_a["win_frame_conf"],
+                                        **({"win_fold_nt_len": qd_a["win_fold_nt_len"]} if qd_a.get("win_fold_nt_len") is not None else {}),
                                         "q_3di_prof": qd_a["q_3di_prof"],
                                         **({"q_z_i8": qd_a["_q_tok_p3"]["q_z_i8"], "q_phi_u8": qd_a["_q_tok_p3"]["q_phi_u8"], "q_tok_bias_u8": qd_a["_q_tok_p3"]["q_tok_bias_u8"]} if qd_a.get("_q_tok_p3") is not None else {}),
                                     }

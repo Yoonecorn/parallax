@@ -188,6 +188,8 @@ def _blastp_chunk_against_block(
     retain_postings: bool = True,
     q_tok_p3: dict | None = None,
     preselected_tau: np.ndarray | None = None,
+    q_fold_aa_lens: np.ndarray | None = None,
+    q_fold_conf_override: np.ndarray | None = None,
 ):
     Nq = len(q_names)
     win_q_idx = np.nonzero(q_aa_lens >= 3)[0].astype(np.int32)
@@ -335,7 +337,7 @@ def _blastp_chunk_against_block(
                 if len(cd_q) > 0:
                     pair_q = np.concatenate([pair_q, cd_q])
                     pair_t = np.concatenate([pair_t, cd_t])
-            elif use_dense_prefilter and use_joint_channel and q_pooled is not None and blk.n_targets > 0:
+            if use_dense_prefilter and use_joint_channel and q_pooled is not None and blk.n_targets > 0:
                 dn_q_parts, dn_t_parts = [], []
                 wn = np.linalg.norm(q_pooled, axis=1)
                 valid_f = wn > 1e-6
@@ -451,6 +453,8 @@ def _blastp_chunk_against_block(
                 float(np.mean(np.square(q_alpha_pref[a:b] / w))) if b > a else 0.
                 for a, b in zip(s_offsets[:-1], s_offsets[1:])
             ], dtype=np.float32)
+            if q_fold_conf_override is not None and len(q_fold_conf_override) == Nq:
+                conf = np.asarray(q_fold_conf_override, dtype=np.float32)
         return tau, inv, ae, aj, ac, conf
 
     if use_gpu_blk:
@@ -497,8 +501,9 @@ def _blastp_chunk_against_block(
         if fm is not None:
             ids = np.flatnonzero(need_fold)
             if len(ids):
+                _fplen = np.maximum(pair_len[ids], q_fold_aa_lens[pair_q[ids]]).astype(np.int32) if (q_fold_aa_lens is not None and len(q_fold_aa_lens) == Nq) else pair_len[ids]
                 b_fold[ids] = fm.compute_pair_b_nats_blastp(
-                    pair_q[ids], pair_t[ids], pair_len[ids], ha['t_offsets'], q_pooled, blk,
+                    pair_q[ids], pair_t[ids], _fplen, ha['t_offsets'], q_pooled, blk,
                     q_fold_conf=q_fconf, c_cal=models.c_cal, sub_info=sub_info, device=dev,
                 )
             del ids
@@ -1012,7 +1017,7 @@ def blastp(
 
             def _exec_bp_pass(
                 p_names, p_lens, p_off, p_aa, p_3di, p_al_j, p_al_p, p_al_z, p_bias,
-                p_pooled, p_gpu, p_prof, p_sub_info, prev_by_bi=None, dense_by_bi=None, save_dense: bool = False, pass2_joint_only: bool = False, skip_by_bi=None, k_prune: int | None = None, p_tok=None,
+                p_pooled, p_gpu, p_prof, p_sub_info, prev_by_bi=None, dense_by_bi=None, save_dense: bool = False, pass2_joint_only: bool = False, skip_by_bi=None, k_prune: int | None = None, p_tok=None, p_fold_aa_lens=None, p_fold_conf=None,
             ):
                 p_parts = []
                 if not multi_block:
@@ -1031,6 +1036,8 @@ def blastp(
                         k_prune=k_prune,
                         retain_postings=isinstance(target_index, ParallaxIndex) or not exhausted,
                         q_tok_p3=p_tok,
+                        q_fold_aa_lens=p_fold_aa_lens,
+                        q_fold_conf_override=p_fold_conf,
                     )
                     if save_dense and d_out:
                         dense_cache_p1[0] = d_out[0]
@@ -1046,7 +1053,7 @@ def blastp(
                     k_sp_g = _sparse_ext_cap(idx.n_targets)
                     k_nb_g = min(idx.n_targets, SPARSE_TOP_K)
                     k_dn_g = min(idx.n_targets, 2 * SPARSE_TOP_K)
-                    vf = np.nonzero(np.linalg.norm(p_pooled, axis=1) > 1e-6)[0] if (dense_by_bi is None and use_dense_prefilter and use_joint_channel and p_pooled is not None and len(p_pooled) > 0) else np.empty(0, dtype=np.int64)
+                    vf = np.nonzero(np.linalg.norm(p_pooled, axis=1) > 1e-6)[0] if (use_dense_prefilter and use_joint_channel and p_pooled is not None and len(p_pooled) > 0) else np.empty(0, dtype=np.int64)
                     has_sw = bool(dense_by_bi is None and use_dense_prefilter and use_joint_channel and getattr(models, "fold_manifold", None) is not None and p_sub_info is not None and len(p_sub_info.get("sub_pooled", ())) > 0)
                     if has_sw:
                         sub_q_arr = p_sub_info["sub_q_idx"].astype(np.int32)
@@ -1167,15 +1174,15 @@ def blastp(
                             cd_b = dense_by_bi.get(bi)
                             if cd_b is not None and len(cd_b[0]) > 0:
                                 pq_l.append(cd_b[0]); pt_l.append(cd_b[1])
-                        else:
-                            if g_dn_b.size > 0:
-                                m_dn = (g_dn_b == bi) & (g_dn_t >= 0)
-                                if m_dn.any():
-                                    wi_d, _ = np.nonzero(m_dn)
-                                    dq_v = vf[wi_d].astype(np.int32); dt_v = g_dn_t[m_dn].astype(np.int32)
-                                    pq_l.append(dq_v); pt_l.append(dt_v)
-                                    if save_dense:
-                                        dn_q_b.append(dq_v); dn_t_b.append(dt_v)
+                        if g_dn_b.size > 0:
+                            m_dn = (g_dn_b == bi) & (g_dn_t >= 0)
+                            if m_dn.any():
+                                wi_d, _ = np.nonzero(m_dn)
+                                dq_v = vf[wi_d].astype(np.int32); dt_v = g_dn_t[m_dn].astype(np.int32)
+                                pq_l.append(dq_v); pt_l.append(dt_v)
+                                if save_dense:
+                                    dn_q_b.append(dq_v); dn_t_b.append(dt_v)
+                        if dense_by_bi is None:
                             if g_sw_b.size > 0:
                                 col_idx = np.arange(g_sw_b.shape[1], dtype=np.int32)[None, :]
                                 m_sw = (g_sw_b == bi) & (g_sw_t >= 0) & (col_idx < k_per_sub[:, None])
@@ -1208,6 +1215,8 @@ def blastp(
                             pass2_joint_only=pass2_joint_only,
                             skip_keys=(skip_by_bi.get(bi) if skip_by_bi is not None else None),
                             q_tok_p3=p_tok,
+                            q_fold_aa_lens=p_fold_aa_lens,
+                            q_fold_conf_override=p_fold_conf,
                         )
                         if bh is not None:
                             p_parts.append((bi, bh))
@@ -1283,7 +1292,7 @@ def blastp(
                             s_offsets, q_aa_flat, q_3di_flat, q_3di_prof, q_conf_flat, q_alpha_joint,
                             q_bias_cur, q_prof_cur, q_3di_cur,
                             idx, models, inc_ev_eff, n_iters, _rvq_lut_it, seed_guar_by_q, q_digs_u64,
-                            q_gpu=q_gpu_cur, use_gpu=use_gpu, use_dense_prefilter=use_dense_prefilter, requests=requests, q_tok_p3=q_tok_cur, q_tok_orig=q_tok_bp,
+                            q_gpu=q_gpu_cur, use_gpu=use_gpu, use_dense_prefilter=use_dense_prefilter, requests=requests, q_tok_p3=q_tok_cur, q_tok_orig=q_tok_bp, q_pooled_orig=q_pooled,
                         )
                         if prof_round is None:
                             break
@@ -1345,7 +1354,11 @@ def blastp(
                                 q_tok_cur["q_tok_bias_u8"][s0_u:s1_u] = act_tok_bp["q_tok_bias_u8"][a0_u:a1_u]
                             if use_gpu and q_gpu_cur is not None and _tm_bp is not None:
                                 _tm_bp.attach_to_q_gpu(q_gpu_cur, q_tok_cur, dev)
-                        act_pooled = q_pooled[ref_q] if (q_pooled is not None and len(q_pooled) == Nq) else None
+                        act_pooled = prof_round.get('act_pooled')
+                        if act_pooled is None:
+                            act_pooled = q_pooled[ref_q] if (q_pooled is not None and len(q_pooled) == Nq) else None
+                        act_fold_len = prof_round.get('act_fold_aa_len')
+                        act_fold_cf = prof_round.get('act_fold_conf')
                         # Materialize any needed Pass-1 tracebacks BEFORE releasing q_gpu so q_gpu and act_gpu
                         # never overlap in VRAM on the final iteration (-133 MB Pass-2 peak VRAM!).
                         need_ov = (prof_round['loci_by_ai'].counts != 1) if requests is not None else None
@@ -1384,6 +1397,8 @@ def blastp(
                             skip_by_bi=prof_round.get("skip_keys_by_bi"),
                             k_prune=None,
                             p_tok=act_tok_bp,
+                            p_fold_aa_lens=act_fold_len,
+                            p_fold_conf=act_fold_cf,
                         )
                         if requests is not None and pr_res is not None and np.any(need_ov):
                             requests.fill(pr_res[5], np.flatnonzero(need_ov[pr_res[0]]))
