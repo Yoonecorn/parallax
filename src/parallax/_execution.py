@@ -91,8 +91,8 @@ def _row_key(blocks, starts, k):
     parts = [getattr(block, key)[residues].tobytes() for key in _RESIDUES]
     if getattr(block, 'has_tok_store', False):
         parts.extend(getattr(block, key)[residues].tobytes() for key in _OPT_RESIDUES)
-    for key in ("t_pq", "t_emb_c"):
-        field = getattr(block, key)
+    for key in ("t_pq", "t_pq_mid", "t_emb_c"):
+        field = getattr(block, key, None)
         if field is not None:
             parts.append(field[i].tobytes())
     return tuple(parts)
@@ -477,7 +477,9 @@ def execution_index(index, *, device=None):
         names = [s for b in blocks for s in b.names]
     if (names is not None and len(names) != len(sizes)) or np.any(sizes < 0):
         raise ValueError("Invalid target names or offsets")
-    has_all_tok = all(getattr(b, "has_tok_store", False) for b in blocks)
+    from .engine import resolve_uniform_tok_manifold_id
+    uniform_tok_id = resolve_uniform_tok_manifold_id(blocks, getattr(index, "_manifest_tok_id", ""))
+    has_all_tok = bool(uniform_tok_id)
     unit_cap = (DEFAULT_BLOCK_AA_LIMIT * 5) // 11 if has_all_tok else DEFAULT_BLOCK_AA_LIMIT
     aux = digs = None
     if device is not None and index.total_aa > unit_cap:
@@ -506,6 +508,8 @@ def execution_index(index, *, device=None):
             digs = tuple(a[order] for a in digs)
     del order, sizes, aux
     view = copy.copy(index)
+    view.tok_manifold_id = uniform_tok_id
+    view._manifest_tok_id = uniform_tok_id
     view.blocks = []
     view._global_ban_masks = None
     for i, (s, e) in enumerate(ranges):
@@ -521,8 +525,11 @@ def execution_index(index, *, device=None):
         b.n_targets, b.total_aa = e-s, int(b.t_offsets[-1])
         b.block_id, b.global_t_offset = i, s
         b.has_tok_store = has_all_tok
+        b.tok_manifold_id = uniform_tok_id
+        b.is_dual_depth_tok = (uniform_tok_id == "univ_tok_dual_v3")
+        b._raw_bmeta_tok_id = uniform_tok_id
         if not has_all_tok:
-            b.t_p3_vq = b.t_tok_pq4 = b.t_tok_bias = None
+            b.t_p3_vq = b.t_tok_pq4 = b.t_tok_bias = b.t_pq_mid = None
         view.blocks.append(b)
     ends = np.cumsum([b.n_targets for b in blocks])
     def attach(key):
@@ -548,8 +555,8 @@ def execution_index(index, *, device=None):
         from concurrent.futures import ThreadPoolExecutor
         with ThreadPoolExecutor(max_workers=len(res_keys)) as pool:
             list(pool.map(attach, res_keys))
-    for key in ("t_pq", "t_emb_c", "t_tau"):
-        if all(getattr(b, key, None) is not None for b in blocks):
+    for key in ("t_pq", "t_pq_mid", "t_emb_c", "t_tau"):
+        if (key != "t_pq_mid" or uniform_tok_id == "univ_tok_dual_v3") and all(getattr(b, key, None) is not None for b in blocks):
             attach(key)
         else:
             for vb in view.blocks:

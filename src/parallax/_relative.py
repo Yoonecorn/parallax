@@ -533,6 +533,12 @@ def _get_triton_varlen_kernel():
     return _TRITON_VARLEN_KERNEL
 
 
+
+def _unit_rms_mid(x: torch.Tensor, eps: float) -> torch.Tensor:
+    xf = x.float()
+    return (xf * torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + eps)).to(x.dtype)
+
+
 class RelativeEncoder(nn.Module):
     def __init__(self, cfg):
         super().__init__()
@@ -601,7 +607,7 @@ class RelativeEncoder(nn.Module):
         expanded = mask.bool()[:, None, None, :].expand(-1, 1, mask.shape[1], -1)
         return torch.where(expanded, bias, bias.new_full((), fill), out=where)
 
-    def forward(self, input_ids, attention_mask, _workspace=None):
+    def forward(self, input_ids, attention_mask, _workspace=None, return_midpoint: bool = False):
         if self.training:
             raise RuntimeError("The inference-only T5 runner requires evaluation mode")
         x = self.encoder.embed_tokens(input_ids)
@@ -618,9 +624,13 @@ class RelativeEncoder(nn.Module):
             where = scratch.narrow(0, offset, copies * width).view(copies, heads, length, length)
             bias = self._bias(attention_mask, x.dtype, where, all_real)
             scratch = scratch[:offset]
-        for block in self.encoder.block:
+        li_mid = max(0, len(self.encoder.block) // 2 - 1)
+        mid_h = None
+        for li, block in enumerate(self.encoder.block):
             x = block(x, bias, scratch)
-        return SimpleNamespace(last_hidden_state=self.encoder.final_layer_norm(x))
+            if return_midpoint and li == li_mid:
+                mid_h = _unit_rms_mid(x, float(self.config.layer_norm_epsilon))
+        return SimpleNamespace(last_hidden_state=self.encoder.final_layer_norm(x), mid_hidden_state=mid_h)
 
     def prepare_turbo(self, *, _compiler=None) -> bool:
         """Prepare zero-dependency pure-BF16 fused-QKV + cuDNN SM90 SDPA + addmm epilogue runner (no Triton/Python.h needed!)."""
@@ -746,7 +756,7 @@ class RelativeEncoder(nn.Module):
         if freed and torch.cuda.is_available():
             torch.cuda.empty_cache()
 
-    def forward_turbo_padded(self, input_ids: torch.Tensor, attention_mask: torch.Tensor):
+    def forward_turbo_padded(self, input_ids: torch.Tensor, attention_mask: torch.Tensor, return_midpoint: bool = False):
         """Zero-dependency pure-BF16 fused-QKV + cuDNN SM90 FlashAttention + fused addmm epilogue + shared scratch."""
         if self.training:
             raise RuntimeError("The inference-only T5 runner requires evaluation mode")
@@ -756,7 +766,7 @@ class RelativeEncoder(nn.Module):
         B, L, _ = x.shape
         M = B * L
         if M == 0:
-            return SimpleNamespace(last_hidden_state=x)
+            return SimpleNamespace(last_hidden_state=x, mid_hidden_state=(x if return_midpoint else None))
         bias = self._bias(attention_mask, x.dtype)
 
         big_cols = max(3 * Z, int(c.d_ff))
@@ -768,7 +778,9 @@ class RelativeEncoder(nn.Module):
         h_ff = self._pk_big_buf[: M * int(c.d_ff)].view(M, int(c.d_ff))
         x_2d = x.view(M, D)
 
-        for blk in self.encoder.block:
+        li_mid = max(0, len(self.encoder.block) // 2 - 1)
+        mid_h = None
+        for li, blk in enumerate(self.encoder.block):
             att, ff = blk.layer
             v = att.layer_norm(x).view(M, D)
             torch.mm(v, _projection_t(blk._w_qkv_t), out=qkv)
@@ -784,7 +796,9 @@ class RelativeEncoder(nn.Module):
             torch.mm(v2, _projection_t(blk._wi_wt), out=h_ff)
             F.relu_(h_ff)
             torch.addmm(x_2d, h_ff, _projection_t(blk._wo_wt), out=x_2d)
-        return SimpleNamespace(last_hidden_state=self.encoder.final_layer_norm(x))
+            if return_midpoint and li == li_mid:
+                mid_h = _unit_rms_mid(x, float(c.layer_norm_epsilon))
+        return SimpleNamespace(last_hidden_state=self.encoder.final_layer_norm(x), mid_hidden_state=mid_h)
 
     def _toeplitz_rel_bias_1d(self, max_len: int, device: torch.device) -> torch.Tensor:
         cached = getattr(self, "_rel_bias_1d_cache", None)
@@ -869,7 +883,8 @@ class RelativeEncoder(nn.Module):
         max_seqlen: int,
         *,
         plan_capacity: int = PACKED_TOKENS,
-    ) -> torch.Tensor:
+        return_midpoint: bool = False,
+    ):
         if self.training or torch.is_grad_enabled():
             raise RuntimeError("Packed T5 encoding requires evaluation mode without gradients")
         kern = _get_triton_varlen_kernel()
@@ -882,7 +897,7 @@ class RelativeEncoder(nn.Module):
         x = self.encoder.embed_tokens(input_ids_packed)
         N_tok = int(x.shape[0])
         if N_tok == 0 or B == 0:
-            return x
+            return (x, x) if return_midpoint else x
         bias_1d = self._toeplitz_rel_bias_1d(int(max_seqlen), x.device)
         self.reserve_packed(N_tok)
         attn_out = self._pk_attn_buf[:N_tok]
@@ -891,8 +906,10 @@ class RelativeEncoder(nn.Module):
         blk_m = blk_n = 64
         grid = ((int(max_seqlen) + blk_m - 1) // blk_m, B * H)
         from ._lt import packed_projections
+        li_mid = max(0, len(self.encoder.block) // 2 - 1)
+        mid_pk = None
         with packed_projections(x, c, plan_capacity) as (qkvp, op, wip, wop):
-            for blk in self.encoder.block:
+            for li, blk in enumerate(self.encoder.block):
                 att, ff = blk.layer
                 v = att.layer_norm(x, packed=True)
                 qkvp(v, _projection_t(blk._w_qkv_t), qkv)
@@ -902,12 +919,8 @@ class RelativeEncoder(nn.Module):
                     N_HEADS=H, D_KV=D_KV, BLOCK_M=blk_m, BLOCK_N=blk_n,
                     num_warps=4, num_stages=1,
                 )
-                # The previous feed-forward write also covered the padding.
                 if real_tokens < N_tok:
                     attn_out[real_tokens:].zero_()
-                # T5 rounds each projection to BF16 before adding the residual.
-                # A nonzero beta in cuBLASLt may instead add it in FP32. Use
-                # the dead normalized inputs as the two product destinations.
                 op(attn_out, _projection_t(blk._o_wt), v)
                 x.add_(v)
                 del v
@@ -916,7 +929,10 @@ class RelativeEncoder(nn.Module):
                 wop(h_ff, _projection_t(blk._wo_wt), v2)
                 x.add_(v2)
                 del v2
-        return self.encoder.final_layer_norm(x, packed=True)[:real_tokens]
+                if return_midpoint and li == li_mid:
+                    mid_pk = _unit_rms_mid(x[:real_tokens], float(c.layer_norm_epsilon))
+        h_top = self.encoder.final_layer_norm(x, packed=True)[:real_tokens]
+        return (h_top, mid_pk) if return_midpoint else h_top
 
 
 def _relative_cache_path(dev, n_buckets: int, max_dist: int, eps: float):

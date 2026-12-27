@@ -107,6 +107,10 @@ def recipe(models, chunk, digest, fixed, owned):
         tm_npz = getattr(tm, "npz_path", None) if (tm is not None and tm.supports_runner(runner)) else None
         if tm_npz is not None and Path(tm_npz).is_file():
             fields += (digest(Path(tm_npz)),)
+        fmm = getattr(models, "fold_manifold_mid", None)
+        fmm_npz = getattr(fmm, "npz_path", None) if fmm is not None else None
+        if fmm_npz is not None and Path(fmm_npz).is_file():
+            fields += (digest(Path(fmm_npz)),)
         if checkpoint:
             config = models.model_dir / "t5_config.json"
             fields += (digest(models.model_dir / "config.json"),
@@ -155,7 +159,7 @@ def marker(folder, key, digest):
     for name in ("block_meta.json", "names.txt", "t_offsets.npy", "t_aa.npy", "t_3di.npy",
                  "t_rvq.npy", "t_bias.npy", "t_pq.npy"):
         h.update(digest(folder / name).encode())
-    for name in ("t_p3_vq.npy", "t_tok_pq4.npy", "t_tok_bias.npy", "t_tau.npy"):
+    for name in ("t_p3_vq.npy", "t_tok_pq4.npy", "t_tok_bias.npy", "t_tau.npy", "t_pq_mid.npy"):
         p_tok = folder / name
         if p_tok.is_file():
             h.update(name.encode())
@@ -201,15 +205,16 @@ class PreviousBlock:
         (self.folder / ".done").unlink(missing_ok=True)
         for name in ("t_offsets.npy", "t_aa.npy", "t_3di.npy", "t_rvq.npy", "t_pq.npy"):
             (self.folder / name).rename(target / name)
-        for name in ("t_p3_vq.npy", "t_tok_pq4.npy", "t_tok_bias.npy", "t_tau.npy"):
+        for name in ("t_p3_vq.npy", "t_tok_pq4.npy", "t_tok_bias.npy", "t_tau.npy", "t_pq_mid.npy"):
             p_tok = self.folder / name
             if p_tok.is_file():
                 p_tok.rename(target / name)
         self.folder = target
 
     def copy_into(self, result, aa, offsets, structure, residual, tok_arrays=None):
+        need_mid_pq = (tok_arrays is not None and len(tok_arrays) >= 5 and tok_arrays[4] is not None)
         has_src_tok = all((self.folder / f"{k}.npy").is_file() for k in ("t_p3_vq", "t_tok_pq4", "t_tok_bias", "t_tau"))
-        if tok_arrays is not None and not has_src_tok:
+        if tok_arrays is not None and (not has_src_tok or (need_mid_pq and not (self.folder / "t_pq_mid.npy").is_file())):
             return
         old = memoryview(self._load("t_aa"))
         old_offsets = self._load("t_offsets")
@@ -229,7 +234,7 @@ class PreviousBlock:
         prev = itertools.groupby(range(first, stop), old_key)
         cur = itertools.groupby(range(begin, end), lambda i: _key(aa[i]))
         labels, codes, pooled = (self._load(k) for k in ("t_3di", "t_rvq", "t_pq"))
-        src_tok = (self._load("t_p3_vq"), self._load("t_tok_pq4"), self._load("t_tok_bias"), self._load("t_tau")) if tok_arrays is not None else None
+        src_tok = (self._load("t_p3_vq"), self._load("t_tok_pq4"), self._load("t_tok_bias"), self._load("t_tau"), (self._load("t_pq_mid") if need_mid_pq else None)) if tok_arrays is not None else None
         if result.pooled is None:
             result.pooled = np.empty((len(aa), pooled.shape[1]), dtype=pooled.dtype)
         before = next(prev, None)
@@ -255,6 +260,8 @@ class PreviousBlock:
                         tok_arrays[1][dst] = src_tok[1][src]
                         tok_arrays[2][dst] = src_tok[2][src]
                         tok_arrays[3][i] = src_tok[3][j]
+                        if need_mid_pq and src_tok[4] is not None:
+                            tok_arrays[4][i] = src_tok[4][j]
                     result.pooled[i] = pooled[j]
                     result.hit[i] = True
                     result.missing -= 1

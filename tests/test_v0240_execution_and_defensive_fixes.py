@@ -126,6 +126,7 @@ def test_single_query_three_file_blastx_matches_one_file_at_evalue_10(tmp_path):
         t_3di = np.load(b0 / "t_3di.npy"); t_rvq = np.load(b0 / "t_rvq.npy")
         t_b = np.load(b0 / "t_bias.npy") if (b0 / "t_bias.npy").exists() else None
         t_pq = np.load(b0 / "t_pq.npy") if (b0 / "t_pq.npy").exists() else None
+        t_pqm = np.load(b0 / "t_pq_mid.npy") if (b0 / "t_pq_mid.npy").exists() else None
         t_ec = np.load(b0 / "t_emb_c.npy") if (b0 / "t_emb_c.npy").exists() else None
         t_vq = np.load(b0 / "t_p3_vq.npy") if (b0 / "t_p3_vq.npy").exists() else None
         t_tpq = np.load(b0 / "t_tok_pq4.npy") if (b0 / "t_tok_pq4.npy").exists() else None
@@ -153,6 +154,7 @@ def test_single_query_three_file_blastx_matches_one_file_at_evalue_10(tmp_path):
             if t_ttb is not None: np.save(bd / "t_tok_bias.npy", np.concatenate(ttbs))
             if t_tau is not None: np.save(bd / "t_tau.npy", t_tau[idxs])
             if t_pq is not None: np.save(bd / "t_pq.npy", t_pq[idxs])
+            if t_pqm is not None: np.save(bd / "t_pq_mid.npy", t_pqm[idxs])
             if t_ec is not None: np.save(bd / "t_emb_c.npy", t_ec[idxs])
             bmeta.append({"block_id": bi, "dir": f"blocks/b{bi:04d}", "n_targets": len(idxs), "total_aa": offs[-1]})
         for top_fn in ("t_emb_mean.npy", "pq_centroids.npy"):

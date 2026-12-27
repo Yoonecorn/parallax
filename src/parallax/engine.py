@@ -57,7 +57,7 @@ from .quantize import (
     PQ_TILE, RVQ_TILE, pq_workspace,
     encode_rvq_4x16, encode_rvq_4x16_tensor, fit_pq60, encode_pq60, pq60_topk_cosine, pq60_topk_windows_cosine, pq_m_for_dim,
 )
-from ._tok_manifold import UniversalTokenManifold, load_default_token_manifold
+from ._tok_manifold import UniversalTokenManifold, load_default_token_manifold, load_legacy_token_manifold
 from ._fold_manifold import (
     UNIV_FOLD_FILENAME, UniversalFoldManifold, fit_universal_fold_calibration_end_to_end,
     harmonic_upper_bound, merge_corroborated_channel,
@@ -98,6 +98,50 @@ T_BIAS_MODEL_ID = "ka_pi0_v1"
 VERSIONED_ALP_FILENAME = "alp_dual_v12.json"
 _BUNDLED_ALP_PATH = Path(__file__).resolve().parent / "_data" / VERSIONED_ALP_FILENAME
 _BUNDLED_FOLD_PATH = Path(__file__).resolve().parent / "_data" / UNIV_FOLD_FILENAME
+UNIV_FOLD_MID_FILENAME = "univ_pq_fr_mid12_v1.npz"
+_BUNDLED_FOLD_MID_PATH = Path(__file__).resolve().parent / "_data" / UNIV_FOLD_MID_FILENAME
+
+
+def resolve_uniform_tok_manifold_id(blocks, manifest_tok_id: str = "") -> str:
+    """Return the uniform token-manifold format_id across `blocks`, or '' if absent/inconsistent."""
+    if not blocks or not all(getattr(b, "has_tok_store", False) for b in blocks):
+        return ""
+    man_id = str(manifest_tok_id or "")
+    eff_ids: set[str] = set()
+    for b in blocks:
+        raw_b = str(getattr(b, "_raw_bmeta_tok_id", "") or "")
+        has_bm = bool(getattr(b, "_has_bmeta_file", False))
+        if raw_b:
+            eff_ids.add(raw_b)
+        elif (not has_bm) and man_id and (not hasattr(b, "tok_manifold_id") or getattr(b, "tok_manifold_id", "") in ("", "univ_tok_p3_v2", man_id)):
+            b_explicit = str(getattr(b, "tok_manifold_id", "") or "")
+            if b_explicit and b_explicit != "univ_tok_p3_v2" and b_explicit != man_id:
+                eff_ids.add(b_explicit)
+            elif getattr(b, "is_dual_depth_tok", False) and man_id != "univ_tok_dual_v3":
+                eff_ids.add("univ_tok_dual_v3")
+            else:
+                eff_ids.add(man_id)
+        else:
+            b_id = str(getattr(b, "tok_manifold_id", "") or "")
+            if b_id:
+                eff_ids.add(b_id)
+            else:
+                eff_ids.add("univ_tok_dual_v3" if getattr(b, "is_dual_depth_tok", False) else "univ_tok_p3_v2")
+    if len(eff_ids) != 1:
+        return ""
+    uid = next(iter(eff_ids))
+    if man_id and uid != man_id:
+        return ""
+    return uid
+
+
+def tok_manifold_for_index(models, idx=None) -> UniversalTokenManifold | None:
+    tm = getattr(models, "tok_manifold", None)
+    if tm is None or idx is None or not getattr(tm, "is_dual_depth", False):
+        return tm
+    if getattr(idx, "has_dual_depth_tok", False):
+        return tm
+    return getattr(models, "tok_manifold_legacy", None)
 
 # Uniform tiling & retrieval constants (identical across all query lengths and DB sizes)
 WINDOW_SIZE_NT = 1050
@@ -165,6 +209,8 @@ _KNOWN_MODEL_FILES = (
     "alp_dual_v11.json",
     "alp_dual_v12.json",
     "univ_pq_fr_v12.npz",
+    "univ_pq_fr_mid12_v1.npz",
+    "univ_tok_dual_v3.npz",
     "LICENSE_PROSTT5.txt",
 )
 
@@ -205,7 +251,7 @@ def resolve_model_dir(model_dir: str | Path | None = None, quiet: bool = False) 
         return p
 
     def _stage_bundled_alp(mdir: Path) -> Path:
-        for fn, src_p in ((VERSIONED_ALP_FILENAME, _BUNDLED_ALP_PATH), (UNIV_FOLD_FILENAME, _BUNDLED_FOLD_PATH)):
+        for fn, src_p in ((VERSIONED_ALP_FILENAME, _BUNDLED_ALP_PATH), (UNIV_FOLD_FILENAME, _BUNDLED_FOLD_PATH), (UNIV_FOLD_MID_FILENAME, _BUNDLED_FOLD_MID_PATH)):
             dst = mdir / fn
             if not dst.exists() and src_p.is_file():
                 try:
@@ -496,11 +542,23 @@ class ParallaxModels:
                     break
                 except (OSError, ValueError, KeyError, EOFError, zipfile.BadZipFile):
                     continue
-        self.tok_manifold: UniversalTokenManifold | None = (
-            load_default_token_manifold()
-            if (self.fold_manifold is not None and self.runner is not None and int(getattr(self.runner, "hidden_size", 0)) == 1024)
-            else None
-        )
+        self.fold_manifold_mid: UniversalFoldManifold | None = None
+        if self.fold_manifold is not None:
+            for fmm_cand in (self.model_dir / UNIV_FOLD_MID_FILENAME, _BUNDLED_FOLD_MID_PATH):
+                if fmm_cand.is_file():
+                    try:
+                        self.fold_manifold_mid = UniversalFoldManifold(
+                            fmm_cand, expected_sha256=self.model_sha256, expected_dim=self.runner.hidden_size,
+                        )
+                        break
+                    except (OSError, ValueError, KeyError, EOFError, zipfile.BadZipFile):
+                        continue
+        _is_p5_1024 = (self.fold_manifold is not None and self.runner is not None and int(getattr(self.runner, "hidden_size", 0)) == 1024)
+        self.tok_manifold: UniversalTokenManifold | None = load_default_token_manifold() if _is_p5_1024 else None
+        self.tok_manifold_legacy: UniversalTokenManifold | None = load_legacy_token_manifold() if _is_p5_1024 else None
+
+    def tok_manifold_for_index(self, idx=None) -> UniversalTokenManifold | None:
+        return tok_manifold_for_index(self, idx)
 
     def park_runner(self) -> bool:
         """Release resident CUDA encoder weights when target-slab VRAM is tight.
@@ -524,6 +582,23 @@ class ParallaxModels:
             self.runner = FastESM3DiRunner(self.model_dir, device=self.device)
             self.hidden_size = int(self.runner.hidden_size)
         return self.runner
+
+
+
+class _MidFoldBlockView:
+    def __init__(self, parent_blk: ParallaxBlock, pq_cb_mid: np.ndarray):
+        self._parent = parent_blk
+        self.n_targets = parent_blk.n_targets
+        self.t_pq = parent_blk.t_pq_mid
+        self.pq_centroids = pq_cb_mid
+        self.has_tok_store = parent_blk.has_tok_store
+        self._fm_cache = None
+
+    def get_target_fold_gate(self, c_cal: float) -> np.ndarray:
+        return self._parent.get_target_fold_gate(c_cal)
+
+    def __getattr__(self, name: str):
+        return getattr(self._parent, name)
 
 
 class ParallaxBlock:
@@ -573,8 +648,10 @@ class ParallaxBlock:
         self._name_data = NameColumn.read(block_dir / "names.txt")
 
         pq_p = block_dir / "t_pq.npy"
+        pq_mid_p = block_dir / "t_pq_mid.npy"
         emb_p = block_dir / "t_emb_c.npy"
         self.t_pq = np.load(pq_p, mmap_mode="r") if pq_p.exists() else None
+        self.t_pq_mid = np.load(pq_mid_p, mmap_mode="r") if pq_mid_p.exists() else None
         self.t_emb_c = np.load(emb_p, mmap_mode="r") if (self.t_pq is None and emb_p.exists()) else None
         vq_p = block_dir / "t_p3_vq.npy"
         tpq_p = block_dir / "t_tok_pq4.npy"
@@ -590,6 +667,11 @@ class ParallaxBlock:
             self.t_tok_pq4 = None
             self.t_tok_bias = None
             self.has_tok_store = False
+        self._has_bmeta_file = meta_p.exists()
+        self._raw_bmeta_tok_id = str(bmeta.get("tok_manifold") or "")
+        self.tok_manifold_id = (self._raw_bmeta_tok_id or "univ_tok_p3_v2") if self.has_tok_store else ""
+        self.is_dual_depth_tok = bool(self.has_tok_store and self.tok_manifold_id == "univ_tok_dual_v3")
+        self._mid_view = None
         self.t_tau = np.load(ttau_p, mmap_mode="r") if ttau_p.exists() else None
         self._t_fold_gate_cache: tuple[float, np.ndarray] | None = None
         if "bg3_counts" in bmeta and len(bmeta["bg3_counts"]) == 20:
@@ -1022,22 +1104,33 @@ class ParallaxBlock:
         self._gpu_dp = None
         self._gpu_dp_tried = False
 
+    def get_mid_view(self, fm_mid: UniversalFoldManifold | None):
+        if not self.has_tok_store or fm_mid is None or self.t_pq_mid is None or len(self.t_pq_mid) != self.n_targets or fm_mid.pq_centroids_univ is None:
+            return None
+        mv = getattr(self, '_mid_view', None)
+        if mv is None or mv.t_pq is not self.t_pq_mid:
+            mv = _MidFoldBlockView(self, fm_mid.pq_centroids_univ)
+            self._mid_view = mv
+        return mv
+
     def _clear_buffers(self):
-        # Also used on fresh copies while assembling an index in a host
-        # worker: never call into the CUDA allocator from that worker.
         self._csr_cpu = None
         self._release_dp()
         self._gpu_csr = None
         self._gpu_csr_tried = False
         self._host_contig = None
         self._fm_cache = None
+        mv = getattr(self, '_mid_view', None)
+        if mv is not None:
+            mv._fm_cache = None
+        self._mid_view = None
 
     def release_transient(self):
         """Free transient CSR and GPU tensors (called between blocks on multi-block databases)."""
         self._clear_buffers()
         if getattr(self, "_execution", None):
             self._execution.clear()
-        for key in ("t_aa", "t_3di", "t_rvq", "t_bias", "t_pq", "t_p3_vq", "t_tok_pq4", "t_tok_bias", "t_tau"):
+        for key in ("t_aa", "t_3di", "t_rvq", "t_bias", "t_pq", "t_pq_mid", "t_p3_vq", "t_tok_pq4", "t_tok_bias", "t_tau"):
             field = getattr(self, key, None)
             if field is not None:
                 _drop(field)
@@ -1066,6 +1159,8 @@ class ParallaxIndex:
                     "Pass --fast to search it on CPU, or rebuild with `parallax makedb` (without --fast) for full ProstT5 structural search."
                 )
             idx_sv = man.get("scoring_version")
+            self._manifest_tok_id = str(man.get("tok_manifold") or "")
+            self.tok_manifold_id = self._manifest_tok_id
             if idx_sv is not None and int(idx_sv) != SCORING_VERSION:
                 raise ValueError(
                     f"Index {self.index_dir} has scoring_version={idx_sv}, expected {SCORING_VERSION}. "
@@ -1087,10 +1182,13 @@ class ParallaxIndex:
                 g_off += blk.n_targets
             self.n_targets = sum(b.n_targets for b in self.blocks)
             self.total_aa = sum(b.total_aa for b in self.blocks)
+            self._sync_uniform_tok_manifold()
         else:
             # Backward-compatible v1 single-directory index
             self.format_version = 1
             self.t_conf_packed = False
+            self._manifest_tok_id = ""
+            self.tok_manifold_id = ""
             self.model_sha256 = ""
             self.t_emb_mean = np.load(self.index_dir / "t_emb_mean.npy")
             self.pq_centroids = None
@@ -1143,9 +1241,28 @@ class ParallaxIndex:
     def t_rvq(self): return self.blocks[0].t_rvq
     @property
     def t_bias(self): return self.blocks[0].t_bias
+    def _sync_uniform_tok_manifold(self) -> str:
+        uid = resolve_uniform_tok_manifold_id(self.blocks, getattr(self, "_manifest_tok_id", ""))
+        self.tok_manifold_id = uid
+        if uid:
+            is_dual = (uid == "univ_tok_dual_v3")
+            for b in self.blocks:
+                b.tok_manifold_id = uid
+                b.is_dual_depth_tok = is_dual
+        else:
+            for b in self.blocks:
+                b.has_tok_store = False
+                b.tok_manifold_id = ""
+                b.is_dual_depth_tok = False
+                b.t_pq_mid = None
+        return uid
+
     @property
     def has_tok_store(self) -> bool:
-        return bool(self.blocks) and all(getattr(b, 'has_tok_store', False) for b in self.blocks)
+        return bool(resolve_uniform_tok_manifold_id(self.blocks, getattr(self, "_manifest_tok_id", "")))
+    @property
+    def has_dual_depth_tok(self) -> bool:
+        return resolve_uniform_tok_manifold_id(self.blocks, getattr(self, "_manifest_tok_id", "")) == "univ_tok_dual_v3"
     @property
     def names(self):
         if len(self.blocks) == 1:
@@ -1206,10 +1323,13 @@ def _encode_target_block(
                  if _consume is None else None)
     _tm_raw = getattr(models, 'tok_manifold', None)
     _tm_enc = _tm_raw if (_tok_out is not None and _tm_raw is not None and _tm_raw.supports_runner(_runner_init)) else None
+    _fmm_enc = getattr(models, 'fold_manifold_mid', None) if (_tm_enc is not None and getattr(_tm_enc, 'is_dual_depth', False)) else None
+    _cb_mid_enc = getattr(_fmm_enc, 'pq_centroids_univ', None) if _fmm_enc is not None else None
     t_p3_vq = np.zeros(tot, dtype=np.uint8) if _tm_enc is not None else None
     t_tok_pq4 = np.zeros(tot, dtype=np.uint32) if _tm_enc is not None else None
     t_tok_bias = np.zeros(tot, dtype=np.uint8) if _tm_enc is not None else None
     t_tau_reuse = np.zeros(n_t, dtype=np.float32) if _tm_enc is not None else None
+    t_pq_mid = np.zeros((n_t, _cb_mid_enc.shape[0]), dtype=np.uint8) if _cb_mid_enc is not None else None
 
     dev = torch.device(models.device if (str(models.device).startswith("cuda") and torch.cuda.is_available()) else "cpu")
     aa_bg_log_t = torch.from_numpy(np.log(models.aa_bg)).to(dev)
@@ -1220,7 +1340,7 @@ def _encode_target_block(
     if _reuse is not None:
         if not _already_sorted:
             raise ValueError("Partial transfer requires canonical record order")
-        _reuse.transfer(aa_list, t_offsets, t_3di, t_rvq, tok_arrays=(t_p3_vq, t_tok_pq4, t_tok_bias, t_tau_reuse) if _tm_enc is not None else None)
+        _reuse.transfer(aa_list, t_offsets, t_3di, t_rvq, tok_arrays=(t_p3_vq, t_tok_pq4, t_tok_bias, t_tau_reuse, t_pq_mid) if _tm_enc is not None else None)
     if _already_sorted:
         canon_ord = np.arange(n_t, dtype=np.int64)
     else:
@@ -1239,7 +1359,7 @@ def _encode_target_block(
             sub_aa = [aa_list[int(i)] for i in idxs]
             _tb_tok: dict = {}
             _tb_kw = (
-                {'tok_manifold': _tm_enc, 'tok_out': _tb_tok, 'need_tok_query_z': False}
+                {'tok_manifold': _tm_enc, 'tok_out': _tb_tok, 'need_tok_query_z': False, 'tok_c_cal': float(getattr(models, 'c_cal', 0.6901))}
                 if _tm_enc is not None else {}
             )
             s3_t1, _, conf_l, pssm_l, pooled = acquire().encode_aa_list(sub_aa, need_pssm=True, need_pooled=True, **_tb_kw)
@@ -1282,6 +1402,11 @@ def _encode_target_block(
                     cur += L
                 del rvq_sub
             del pssm_l, s3_t1, conf_l, c_ps, c_aa
+            if t_pq_mid is not None and 'mid_pooled' in _tb_tok:
+                _mp_tile = np.array(_tb_tok['mid_pooled'], dtype=np.float32, order='C', copy=True)
+                _center_rows(_mp_tile, _fmm_enc.mu_raw_np)
+                t_pq_mid[idxs] = encode_pq60(_mp_tile, _cb_mid_enc, device=str(dev))
+                del _mp_tile
             if _consume is None:
                 t_emb_raw[idxs] = pooled
             else:
@@ -1295,6 +1420,8 @@ def _encode_target_block(
         _tok_out['t_tok_pq4'] = t_tok_pq4
         _tok_out['t_tok_bias'] = _tm_enc.compute_target_tok_bias_u8(t_offsets, t_aa, t_tok_pq4)
         _tok_out['t_tau'] = compute_tau_batch_cpu(t_offsets, t_aa, True)
+        if t_pq_mid is not None:
+            _tok_out['t_pq_mid'] = t_pq_mid
     return names, t_offsets, t_aa, t_3di, t_rvq, t_bias, t_emb_raw
 
 
@@ -1457,6 +1584,7 @@ def index(
         counts = np.zeros(20, dtype=np.int64)
         total = sum(len(seq) for _, seq in recs_ord)
         t_tau_arr = None
+        t_pq_mid_arr = None
         has_tok_written = False
         workers = replicas if stream and previous is None else ()
         for start, future in _index_cards.chunks(recs_ord, max(1, step), workers):
@@ -1478,6 +1606,10 @@ def index(
                 if t_tau_arr is None:
                     t_tau_arr = np.empty(n, dtype=np.float32)
                 t_tau_arr[start : start + len(group)] = _chunk_tok["t_tau"]
+                if "t_pq_mid" in _chunk_tok:
+                    if t_pq_mid_arr is None:
+                        t_pq_mid_arr = np.empty((n, _chunk_tok["t_pq_mid"].shape[1]), dtype=np.uint8)
+                    t_pq_mid_arr[start : start + len(group)] = _chunk_tok["t_pq_mid"]
                 _residue_columns(
                     bdir, total, start == 0,
                     (aa, labels, codes, bias, _chunk_tok["t_p3_vq"], _chunk_tok["t_tok_pq4"], _chunk_tok["t_tok_bias"]),
@@ -1512,14 +1644,19 @@ def index(
         np.save(bdir / "t_pq.npy", t_pq)
         if has_tok_written and t_tau_arr is not None:
             np.save(bdir / "t_tau.npy", t_tau_arr)
+        if has_tok_written and t_pq_mid_arr is not None:
+            np.save(bdir / "t_pq_mid.npy", t_pq_mid_arr)
         (bdir / "names.txt").write_text("\n".join(names) + ("\n" if names else ""))
         b_aa = int(t_offsets[-1])
         bg3_counts = counts.tolist()
-        (bdir / "block_meta.json").write_text(json.dumps({
+        _bmeta_d = {
             "block_id": bid, "n_targets": len(names), "total_aa": b_aa,
             "block_aa_limit": int(block_aa_limit), "model_sha256": models.model_sha256,
             "fingerprint": fp, "t_bias_model": T_BIAS_MODEL_ID, "bg3_counts": bg3_counts,
-        }, indent=2))
+        }
+        if has_tok_written and _tm_idx is not None:
+            _bmeta_d["tok_manifold"] = getattr(_tm_idx, "format_id", "univ_tok_p3_v2")
+        (bdir / "block_meta.json").write_text(json.dumps(_bmeta_d, indent=2))
         done_p.write_text(_index_reuse.marker(bdir, key, _sha256_file))
         total_targets += len(names)
         total_aa += b_aa
@@ -1555,6 +1692,7 @@ def index(
         "pq_m": pq_m,
         "block_aa_limit": int(block_aa_limit),
         "model_sha256": models.model_sha256,
+        **({"tok_manifold": getattr(_tm_idx, "format_id", "univ_tok_p3_v2")} if (_need_tok_idx and _tm_idx is not None) else {}),
     }
     (out / "manifest.json").write_text(json.dumps(manifest, indent=2))
     if not quiet:
@@ -1623,6 +1761,7 @@ def _dual_boundary_transframe_viterbi_stitch(
     runner_q,
     tm_q,
     models: ParallaxModels,
+    win_mid_pooled: np.ndarray | None = None,
 ) -> int:
     """Zero-constant intrinsic 3-state Viterbi dual-boundary trans-frame coding stitcher.
 
@@ -1824,6 +1963,9 @@ def _dual_boundary_transframe_viterbi_stitch(
             pick_i = i_early if (i_early >= 0 and mean_phi_early > mean_phi_late) else i_late
             pick_s = sense_early if (pick_i == i_early and sense_early is not None) else sense_late
             win_pooled[wi, dom_ph] = pool_l[pick_i]
+            mp_l = tok_d.get("mid_pooled")
+            if win_mid_pooled is not None and mp_l is not None and wi < len(win_mid_pooled):
+                win_mid_pooled[wi, dom_ph] = mp_l[pick_i]
             cf_ms = float(cf_l[pick_i][pick_s].mean()) if np.any(pick_s) else 0.0
             win_frame_conf[wi, dom_ph] = max(float(win_frame_conf[wi, dom_ph]), cf_ms)
     return n_acc
@@ -1832,6 +1974,7 @@ def _dual_boundary_transframe_viterbi_stitch(
 def _encode_queries(
     recs: list[tuple[str, str]], models: ParallaxModels, genetic_code: int = 1,
     need_3di_prof: bool = True, need_pooled: bool = False, want_tok: bool = True,
+    tok_manifold_override=None,
 ) -> dict:
     """Single-pass query encoding for arbitrary DNA/RNA lengths & NCBI genetic code."""
     Nq = len(recs)
@@ -1914,9 +2057,10 @@ def _encode_queries(
 
     q_3di_prof_flat = np.zeros((tot, 20), dtype=np.int8) if need_3di_prof else None
     _runner_q = (models.acquire_runner() if hasattr(models, 'acquire_runner') else models.runner) if (fr_aa and want_neural) else None
-    _tm_q_raw = getattr(models, "tok_manifold", None) if (need_3di_prof and want_tok) else None
+    _tm_q_raw = (tok_manifold_override if tok_manifold_override is not None else getattr(models, "tok_manifold", None)) if (need_3di_prof and want_tok) else None
     _tm_q = _tm_q_raw if (_tm_q_raw is not None and _runner_q is not None and _tm_q_raw.supports_runner(_runner_q)) else None
     q_z_i8_flat = np.zeros((tot, 64), dtype=np.int8) if _tm_q is not None else None
+    win_mid_pooled = None
     win_frame_conf = np.zeros((W, 3), dtype=np.float32) if need_pooled else np.empty((0, 3), dtype=np.float32)
     if fr_aa and want_neural:
         spans_arg = fr_spans if need_pooled else None
@@ -1952,7 +2096,10 @@ def _encode_queries(
                     win_frame_conf.reshape(-1)[sub_i] = 1.0
         if need_pooled and sub_res is not None:
             _, sub_p, _ = sub_res
-            win_pooled = sub_p.reshape(W, 3, getattr(models, 'hidden_size', getattr(models.runner, 'hidden_size', 1024)))
+            _hd_q = getattr(models, 'hidden_size', getattr(models.runner, 'hidden_size', 1024))
+            win_pooled = sub_p.reshape(W, 3, _hd_q)
+            if 'mid_sub_pooled' in _q_tok_d and len(_q_tok_d['mid_sub_pooled']) == W * 3:
+                win_mid_pooled = _q_tok_d['mid_sub_pooled'].reshape(W, 3, _hd_q)
             if need_3di_prof:
                 fc_flat = np.zeros(W * 3, dtype=np.float32)
                 for k_f, spans_k in enumerate(fr_spans):
@@ -1968,7 +2115,7 @@ def _encode_queries(
         _dual_boundary_transframe_viterbi_stitch(
             Nq, s_aa_list, s_offsets, win_by_si, q_3di_flat, q_conf_flat, q_3di_prof_flat,
             q_z_i8_flat, q_encoded_mask, win_pooled, win_frame_conf, need_3di_prof, need_pooled,
-            p_stop, _runner_q, _tm_q, models,
+            p_stop, _runner_q, _tm_q, models, win_mid_pooled=win_mid_pooled,
         )
     return {
         "q_names": q_names, "q_nt_lens": q_nt_lens, "s_lens": s_lens,
@@ -1978,6 +2125,7 @@ def _encode_queries(
         "win_q_off": np.array(wq_o, dtype=np.int32),
         "win_q_len": np.array(wq_l, dtype=np.int32),
         "win_pooled": win_pooled,
+        "win_mid_pooled": win_mid_pooled,
         "win_frame_conf": win_frame_conf,
     }
 
@@ -2297,6 +2445,12 @@ def _search_chunk_against_block(
                     # (full-protein whitened W_qtr amplifies pooling noise on 150-300 bp fragments; whitened B stays for 3rd-channel corroboration).
                     k_dense = min(blk.n_targets, SPARSE_TOP_K)
                     top_idx = blk.dense_topk_windows(qdata["win_pooled"][vw], k_dense, device=dev, fold_manifold=fm)
+                    _fmm_bx = getattr(models, "fold_manifold_mid", None) if fm is not None else None
+                    _mv_bx = blk.get_mid_view(_fmm_bx) if (_fmm_bx is not None and hasattr(blk, "get_mid_view")) else None
+                    _wmp_bx = qdata.get("win_mid_pooled")
+                    if _mv_bx is not None and _wmp_bx is not None and len(_wmp_bx) == len(qdata["win_pooled"]):
+                        _mid_idx = _fmm_bx.dense_topk_windows_whitened(_wmp_bx[vw], _mv_bx, k_dense, device=dev, return_scores=False)
+                        top_idx = np.concatenate([top_idx, _mid_idx], axis=1)
                     k_eff = top_idx.shape[1]
                     if k_eff > 0:
                         d_wids = np.repeat(vw, k_eff)
@@ -2400,7 +2554,7 @@ def _search_chunk_against_block(
         )
     # Self-stopping adaptive extension for windows that filled k_init AND whose k_init-th candidate passed evalue!
     cal_e, _cal_j_base = models.cal_evo, models.cal_joint
-    _tm_cal = getattr(models, "tok_manifold", None) if _use_tok_blk else None
+    _tm_cal = tok_manifold_for_index(models, idx) if _use_tok_blk else None
     cal_j = (
         EValueCalibrator(_cal_j_base.lam0 * _tm_cal.gapped_lam_scale, _cal_j_base.K0, _cal_j_base.fs_pen, _cal_j_base.h_entropy, _cal_j_base.lam_rev, _cal_j_base.K_rev)
         if _tm_cal is not None else _cal_j_base
@@ -2503,18 +2657,27 @@ def _search_chunk_against_block(
         if fm is not None:
             # Since K_c_x == cal_j.K0 (exact Karlin-Altschul prefactor!), reuse p_areas_j directly when equal (0 extra memory!)
             p_areas_c = p_areas_j if abs(K_c_x - cal_j.K0) <= 1e-12 * max(1.0, abs(cal_j.K0)) else _calc_bx_areas_for_pairs(pair_q, pair_t, qdata, ha, blk, idx, K_c_x, cal_j.h_entropy)
+            _fmm_c = getattr(models, "fold_manifold_mid", None) if (hasattr(blk, "get_mid_view") and blk.get_mid_view(getattr(models, "fold_manifold_mid", None)) is not None) else None
+            _bmax_bx = fm.dual_b_max(_fmm_c) if hasattr(fm, "dual_b_max") else fm.b_max
             x_nm_c = (_LAM_J_UB * lam_c_x * inv_sq_tau) * sc_jnt
-            ev_ceil = clamped_exp_evalue(bonf * K_c_x * p_areas_c, harmonic_upper_bound(x_nm_c, fm.b_max))
+            ev_ceil = clamped_exp_evalue(bonf * K_c_x * p_areas_c, harmonic_upper_bound(x_nm_c, _bmax_bx))
             ev_thr_b = (float(evalue) * q_err_fac_pre) if q_err_fac_pre is not None else float(evalue)
             cand_b = np.nonzero(ev_ceil <= ev_thr_b)[0]
             del ev_ceil
             if len(cand_b) > 0:
                 _wfn = qdata.get("win_fold_nt_len")
                 _plen_b = np.maximum(pair_len[cand_b], _wfn[pair_wid[cand_b]]).astype(np.int32) if (_wfn is not None and len(_wfn) == W) else pair_len[cand_b]
-                b_fold[cand_b] = fm.compute_pair_b_nats_blastx(
-                    pair_wid[cand_b], pair_t[cand_b], _plen_b, ha["t_offsets"],
-                    qdata.get("win_pooled"), qdata.get("win_frame_conf"), models.c_cal, blk, device=dev,
-                ).astype(np.float32)
+                if _fmm_c is not None and hasattr(fm, "compute_dual_pair_b_nats_blastx"):
+                    b_fold[cand_b] = fm.compute_dual_pair_b_nats_blastx(
+                        pair_wid[cand_b], pair_t[cand_b], _plen_b, ha["t_offsets"],
+                        qdata.get("win_pooled"), qdata.get("win_frame_conf"), models.c_cal, blk,
+                        win_mid_emb_raw=qdata.get("win_mid_pooled"), fm_mid=_fmm_c, device=dev,
+                    ).astype(np.float32)
+                else:
+                    b_fold[cand_b] = fm.compute_pair_b_nats_blastx(
+                        pair_wid[cand_b], pair_t[cand_b], _plen_b, ha["t_offsets"],
+                        qdata.get("win_pooled"), qdata.get("win_frame_conf"), models.c_cal, blk, device=dev,
+                    ).astype(np.float32)
             ev_nom_c = clamped_exp_evalue(bonf * K_c_x * p_areas_c, harmonic_upper_bound(x_nm_c, b_fold))
             del x_nm_c
             np.minimum(ev_nom_j, ev_nom_c, out=ev_nom_j)
@@ -2849,6 +3012,7 @@ def search(
             recs, models, genetic_code=genetic_code,
             need_3di_prof=bool(use_joint_channel), need_pooled=want_pooled,
             want_tok=bool(getattr(idx, "has_tok_store", False)),
+            tok_manifold_override=tok_manifold_for_index(models, idx),
         )
         n_windows_total += len(qdata["win_q_idx"])
         # Constant CALIBRATED_W_3DI_MAX across all residues (Bayesian soft-3Di profile already
@@ -2877,7 +3041,7 @@ def search(
                 _qmap = _nuc_area_override[3]
                 _qarr = np.array([int(_qmap[nm]) for nm, _ in recs], dtype=np.int32)
                 qdata["_nuc_area_override"] = ("tblastx", float(_nuc_area_override[1]), int(_nuc_area_override[2]), _qarr, _nuc_area_override[4], bool(_nuc_area_override[5]), int(_nuc_area_override[6]), *_nuc_area_override[7:])
-        _tm_s = getattr(models, "tok_manifold", None) if (use_joint_channel and getattr(idx, "has_tok_store", False)) else None
+        _tm_s = tok_manifold_for_index(models, idx) if (use_joint_channel and getattr(idx, "has_tok_store", False)) else None
         if _tm_s is not None and qdata.get("_q_z_i8") is not None:
             qdata["_q_tok_p3"] = _tm_s.build_query_buffers(
                 qdata["s_offsets"], qdata["q_aa"], qdata["q_conf"], qdata.pop("_q_z_i8"),
@@ -2903,7 +3067,7 @@ def search(
         }
         if qdata.get("q_3di_prof") is not None:
             qg["q_3di_prof"] = torch.from_numpy(qdata["q_3di_prof"]).to(dev)
-        _tm_up = getattr(models, "tok_manifold", None)
+        _tm_up = tok_manifold_for_index(models, idx)
         if _tm_up is not None and getattr(idx, "has_tok_store", False) and qdata.get("_q_tok_p3") is not None:
             _tm_up.attach_to_q_gpu(qg, qdata["_q_tok_p3"], dev)
         return qg
@@ -3077,7 +3241,7 @@ def search(
         w_has = (np.linalg.norm(qd_p["win_pooled"], axis=2) > 1e-6).any(axis=1) if (use_dense_prefilter and use_joint_channel and W_ch > 0) else np.zeros(0, dtype=bool)
         vw = np.nonzero(w_has)[0] if len(w_has) else np.empty(0, dtype=np.int64)
         _sp_g = choose_block_seed_params(idx.total_aa)
-        sparse, dense = BlockTopK(k_sp_g), BlockTopK(k_dn_g)
+        sparse, dense, dense_mid = BlockTopK(k_sp_g), BlockTopK(k_dn_g), BlockTopK(k_dn_g)
         nb_sparse = BlockTopK(k_dn_g)
         _ban_g = _get_ban_masks(idx, dev if use_gpu else None, models)
         for blk, t_gpu_b in _stream.staged_blocks(idx, dev if use_gpu else None, models):
@@ -3108,10 +3272,18 @@ def search(
                 di_b, ds_b = blk.dense_topk_windows(qd_p["win_pooled"][vw], min(blk.n_targets, k_dn_g), device=dev, return_scores=True, fold_manifold=getattr(models, "fold_manifold", None))
                 dense.add(blk.block_id, di_b, ds_b)
                 del di_b, ds_b
+                _fmm_g = getattr(models, "fold_manifold_mid", None)
+                _mv_g = blk.get_mid_view(_fmm_g) if (_fmm_g is not None and hasattr(blk, "get_mid_view")) else None
+                _wmp_g = qd_p.get("win_mid_pooled")
+                if _mv_g is not None and _wmp_g is not None and len(_wmp_g) == len(qd_p["win_pooled"]):
+                    mi_b, ms_b = _fmm_g.dense_topk_windows_whitened(_wmp_g[vw], _mv_g, min(blk.n_targets, k_dn_g), device=dev, return_scores=True)
+                    dense_mid.add(blk.block_id, mi_b, ms_b)
+                    del mi_b, ms_b
             blk._clear_buffers()
             del t_gpu_b, csr_g_b
         g_sp_b, g_sp_t = sparse.result()
         g_dn_b, g_dn_t = dense.result()
+        g_dnm_b, g_dnm_t = dense_mid.result()
         g_nb_b, g_nb_t = nb_sparse.result()
         _win_tau_g = compute_tau_pairs_cpu(qd_p["win_q_idx"], qd_p["win_q_off"], qd_p["win_q_len"], qd_p["s_offsets"], qd_p["q_aa"], False)
         if g_sp_t.size > 0 and g_sp_t.shape[1] > k_sp_init:
@@ -3156,7 +3328,8 @@ def search(
                     _ev_s = clamped_exp_evalue(_bonf_g * cal_e.K0 * _ae_s, (cal_e.lam0 * _inv_s) * _se_s)
                     if use_joint_channel:
                         _aj_s = _calc_bx_areas_for_pairs(_q_s, _t_s, qd_p, _ha_s, _blk_s, idx, cal_j.K0, cal_j.h_entropy)
-                        _lj_s = cal_j.lam0 * (models.tok_manifold.gapped_lam_scale if (getattr(idx, 'has_tok_store', False) and getattr(models, 'tok_manifold', None) is not None) else 1.0)
+                        _tm_sat_bx = tok_manifold_for_index(models, idx)
+                        _lj_s = cal_j.lam0 * (_tm_sat_bx.gapped_lam_scale if (getattr(idx, 'has_tok_store', False) and _tm_sat_bx is not None) else 1.0)
                         _ev_s = np.minimum(_ev_s, clamped_exp_evalue(_bonf_g * cal_j.K0 * _aj_s, (_lj_s * _inv_s) * _sj_s))
                     out_n[_sel] = _ev_s <= _ext_thr_g
                     _blk_s._clear_buffers()
@@ -3180,11 +3353,17 @@ def search(
                 _sw_w, _sw_t = blk.dense_topk_windows_per_target(qd_p["win_pooled"][vw], SPARSE_TOP_K, device=dev)
                 if len(_sw_w) > 0:
                     pw_l.append(vw[_sw_w].astype(np.int32)); pt_l.append(_sw_t)
-            elif g_dn_b.size > 0:
-                m_dn = (g_dn_b == bi) & (g_dn_t >= 0)
-                if m_dn.any():
-                    wi_d, _ = np.nonzero(m_dn)
-                    pw_l.append(vw[wi_d].astype(np.int32)); pt_l.append(g_dn_t[m_dn].astype(np.int32))
+            else:
+                if g_dn_b.size > 0:
+                    m_dn = (g_dn_b == bi) & (g_dn_t >= 0)
+                    if m_dn.any():
+                        wi_d, _ = np.nonzero(m_dn)
+                        pw_l.append(vw[wi_d].astype(np.int32)); pt_l.append(g_dn_t[m_dn].astype(np.int32))
+                if g_dnm_b.size > 0:
+                    m_dnm = (g_dnm_b == bi) & (g_dnm_t >= 0)
+                    if m_dnm.any():
+                        wi_dm, _ = np.nonzero(m_dnm)
+                        pw_l.append(vw[wi_dm].astype(np.int32)); pt_l.append(g_dnm_t[m_dnm].astype(np.int32))
             if g_nb_b.size > 0:
                 m_nb = (g_nb_b == bi) & (g_nb_t >= 0)
                 if m_nb.any():
@@ -3301,8 +3480,9 @@ def search(
                     "q_alpha": torch.from_numpy(qa_j_cur).to(dev),
                     "q_bias": torch.from_numpy(qb_cur).to(dev),
                 }
-                if getattr(models, "tok_manifold", None) is not None and getattr(idx, "has_tok_store", False) and q_tok_cur_c is not None:
-                    models.tok_manifold.attach_to_q_gpu(q_gpu_cur, q_tok_cur_c, dev)
+                _tm_att_c = tok_manifold_for_index(models, idx)
+                if _tm_att_c is not None and getattr(idx, "has_tok_store", False) and q_tok_cur_c is not None:
+                    _tm_att_c.attach_to_q_gpu(q_gpu_cur, q_tok_cur_c, dev)
 
             if 'reflections' in qdata_0:
                 reflected = qdata_0['reflections']
@@ -3443,6 +3623,8 @@ def search(
                             if use_dense_prefilter and use_joint_channel:
                                 save_d["win_pooled"] = qdata["win_pooled"]
                                 save_d["win_frame_conf"] = qdata["win_frame_conf"]
+                                if qdata.get("win_mid_pooled") is not None:
+                                    save_d["win_mid_pooled"] = qdata["win_mid_pooled"]
                             if qdata.get("q_3di_prof") is not None:
                                 save_d["q_3di_prof"] = qdata["q_3di_prof"]
                             if qdata.get("_q_tok_p3") is not None:
@@ -3470,13 +3652,14 @@ def search(
                                     "win_q_idx": zf["win_q_idx"], "win_q_off": zf["win_q_off"],
                                     "win_q_len": zf["win_q_len"],
                                     "win_pooled": zf["win_pooled"] if "win_pooled" in zf.files else np.empty((0, 3, 1), dtype=np.float32),
+                                    "win_mid_pooled": zf["win_mid_pooled"] if "win_mid_pooled" in zf.files else None,
                                     "win_frame_conf": zf["win_frame_conf"] if "win_frame_conf" in zf.files else np.empty((0, 3), dtype=np.float32),
                                     "win_fold_nt_len": zf["win_fold_nt_len"] if "win_fold_nt_len" in zf.files else None,
                                 }
                                 qaj = zf["q_alpha_joint"]
                                 qap = zf["q_alpha_pref"] if "q_alpha_pref" in zf.files else qaj
                                 qbi = zf["q_bias"]
-                                _tm_ld = getattr(models, "tok_manifold", None)
+                                _tm_ld = tok_manifold_for_index(models, idx)
                                 if _tm_ld is not None and "q_z_i8" in zf.files:
                                     _cc_ld = max(0.1, float(getattr(models, "c_cal", 0.6826)))
                                     qd["_q_tok_p3"] = {
@@ -3573,13 +3756,19 @@ def search(
                                         else:
                                             di_b, ds_b = blk.dense_topk_windows(qdata["win_pooled"][vw], min(blk.n_targets, k_dn_g), device=dev, return_scores=True, fold_manifold=getattr(models, "fold_manifold", None))
                                             pf_d["di"] = di_b; pf_d["ds"] = ds_b
+                                            _fmm_mc = getattr(models, "fold_manifold_mid", None)
+                                            _mv_mc = blk.get_mid_view(_fmm_mc) if (_fmm_mc is not None and hasattr(blk, "get_mid_view")) else None
+                                            _wmp_mc = qdata.get("win_mid_pooled")
+                                            if _mv_mc is not None and _wmp_mc is not None and len(_wmp_mc) == len(qdata["win_pooled"]):
+                                                mi_b, ms_b = _fmm_mc.dense_topk_windows_whitened(_wmp_mc[vw], _mv_mc, min(blk.n_targets, k_dn_g), device=dev, return_scores=True)
+                                                pf_d["mi"] = mi_b; pf_d["ms"] = ms_b
                                     np.savez(td / f"pf_{prefix}_{bi:04d}_{ci:06d}.npz", **pf_d)
                                     del qdata, q_alpha_joint, q_alpha_pref, q_alpha_zero, q_bias, pf_d
                                 blk.release_transient()
                                 del t_gpu_b, csr_g_b
                             # Merge per-chunk global top-K + optional prev_surv!
                             for ci in chunk_ids:
-                                sparse, dense = BlockTopK(k_sp_g), BlockTopK(k_dn_g)
+                                sparse, dense, dense_mid_mc = BlockTopK(k_sp_g), BlockTopK(k_dn_g), BlockTopK(k_dn_g)
                                 nb_sparse_mc = BlockTopK(k_dn_g)
                                 sw_by_bi = {}
                                 for bi in range(len(idx.blocks)):
@@ -3587,6 +3776,7 @@ def search(
                                     with np.load(pfp) as pz:
                                         if "ct" in pz.files: sparse.add(bi, pz["ct"], pz["cs"])
                                         if "di" in pz.files: dense.add(bi, pz["di"], pz["ds"])
+                                        if "mi" in pz.files: dense_mid_mc.add(bi, pz["mi"], pz["ms"])
                                         if "nbi" in pz.files: nb_sparse_mc.add(bi, pz["nbi"], pz["nbs"])
                                         if "sw_w" in pz.files:
                                             sw_by_bi[bi] = pfp
@@ -3594,6 +3784,7 @@ def search(
                                         pfp.unlink(missing_ok=True)
                                 g_sp_b, g_sp_t = sparse.result()
                                 g_dn_b, g_dn_t = dense.result()
+                                g_dnm_mc_b, g_dnm_mc_t = dense_mid_mc.result()
                                 g_nbmc_b, g_nbmc_t = nb_sparse_mc.result()
                                 qd_mc = None
                                 if g_sp_t.size > 0 and g_sp_t.shape[1] > k_sp_init and np.any(g_sp_t[:, k_sp_init - 1] >= 0):
@@ -3641,7 +3832,8 @@ def search(
                                             _ev_s = clamped_exp_evalue(_bnf_mc * cal_e.K0 * _ae_s, (cal_e.lam0 * _inv_s) * _se_s)
                                             if use_joint_channel:
                                                 _aj_s = _calc_bx_areas_for_pairs(_q_s, _t_s, qd_mc, _ha_s, _blk_s, idx, cal_j.K0, cal_j.h_entropy)
-                                                _lj_mc = cal_j.lam0 * (models.tok_manifold.gapped_lam_scale if (getattr(idx, 'has_tok_store', False) and getattr(models, 'tok_manifold', None) is not None) else 1.0)
+                                                _tm_sat_mc = tok_manifold_for_index(models, idx)
+                                                _lj_mc = cal_j.lam0 * (_tm_sat_mc.gapped_lam_scale if (getattr(idx, 'has_tok_store', False) and _tm_sat_mc is not None) else 1.0)
                                                 _ev_s = np.minimum(_ev_s, clamped_exp_evalue(_bnf_mc * cal_j.K0 * _aj_s, (_lj_mc * _inv_s) * _sj_s))
                                             out_n[_sel] = _ev_s <= _thr_mc
                                             _blk_s.release_transient()
@@ -3675,11 +3867,17 @@ def search(
                                         sw_by_bi[bi].unlink(missing_ok=True)
                                         if len(_sw_w) > 0:
                                             pw_l.append(_sw_w); pt_l.append(_sw_t)
-                                    elif g_dn_b.size > 0:
-                                        m_dn = (g_dn_b == bi) & (g_dn_t >= 0)
-                                        if m_dn.any():
-                                            wi_d, _ = np.nonzero(m_dn)
-                                            pw_l.append(vw[wi_d].astype(np.int32)); pt_l.append(g_dn_t[m_dn].astype(np.int32))
+                                    else:
+                                        if g_dn_b.size > 0:
+                                            m_dn = (g_dn_b == bi) & (g_dn_t >= 0)
+                                            if m_dn.any():
+                                                wi_d, _ = np.nonzero(m_dn)
+                                                pw_l.append(vw[wi_d].astype(np.int32)); pt_l.append(g_dn_t[m_dn].astype(np.int32))
+                                        if g_dnm_mc_b.size > 0:
+                                            m_dnm_mc = (g_dnm_mc_b == bi) & (g_dnm_mc_t >= 0)
+                                            if m_dnm_mc.any():
+                                                wi_dm_mc, _ = np.nonzero(m_dnm_mc)
+                                                pw_l.append(vw[wi_dm_mc].astype(np.int32)); pt_l.append(g_dnm_mc_t[m_dnm_mc].astype(np.int32))
                                     if g_nbmc_b.size > 0:
                                         m_nbmc = (g_nbmc_b == bi) & (g_nbmc_t >= 0)
                                         if m_nbmc.any():
@@ -3886,6 +4084,7 @@ def search(
                                         "q_bias": qb_a, "win_q_idx": qd_a["win_q_idx"],
                                         "win_q_off": qd_a["win_q_off"], "win_q_len": qd_a["win_q_len"],
                                         "win_pooled": qd_a["win_pooled"], "win_frame_conf": qd_a["win_frame_conf"],
+                                        **({"win_mid_pooled": qd_a["win_mid_pooled"]} if qd_a.get("win_mid_pooled") is not None else {}),
                                         **({"win_fold_nt_len": qd_a["win_fold_nt_len"]} if qd_a.get("win_fold_nt_len") is not None else {}),
                                         "q_3di_prof": qd_a["q_3di_prof"],
                                         **({"q_z_i8": qd_a["_q_tok_p3"]["q_z_i8"], "q_phi_u8": qd_a["_q_tok_p3"]["q_phi_u8"], "q_tok_bias_u8": qd_a["_q_tok_p3"]["q_tok_bias_u8"]} if qd_a.get("_q_tok_p3") is not None else {}),

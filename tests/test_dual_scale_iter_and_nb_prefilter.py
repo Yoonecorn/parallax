@@ -287,7 +287,7 @@ def test_v110_extraction_fixes_uint32_gather_repmask_multilocus_and_blastx_coher
     z0_n = z0 / max(1e-8, float(np.linalg.norm(z0)))
     anti_codes = [int(np.argmin(cb[s] @ z0_n[s*16:(s+1)*16])) for s in range(4)]
     c_pos = np.int32(0)
-    c_neg = np.int32((anti_codes[0]) | (anti_codes[1] << 8) | (anti_codes[2] << 16) | (anti_codes[3] << 24))
+    c_neg = np.uint32((anti_codes[0]) | (anti_codes[1] << 8) | (anti_codes[2] << 16) | (anti_codes[3] << 24)).view(np.int32)
     z_q_zero = np.zeros((L, 64), dtype=np.int8)
     pools_anti = [(
         np.array([0], dtype=np.int32), np.array([1], dtype=np.uint8), np.array([0], dtype=np.uint8),

@@ -22,7 +22,27 @@ pip install parallax-align
 
 ---
 
-## What's New in v1.2.0
+## What's New in v1.3.0
+
+- **Unified Dual-Depth (Midpoint L12 + Final L24) Gotoh Token & Fold Manifold:** Extracts ProstT5 midpoint Layer-12 representations alongside final Layer-24 states in a single encoder pass, fusing both depths into a 64-D Gotoh residue token manifold (`univ_tok_dual_v3.npz`, 0 extra bytes/residue in `t_tok_pq4`) and a companion midpoint fold manifold (`univ_pq_fr_mid12_v1.npz`, +64 B/target in `t_pq_mid.npy`) via a Nyholt spectral effective-rank law (zero C++/CUDA changes, `ABI 21/9/12` unchanged, zero new tuning knobs, 100% zero-rebuild compatibility with v1.0–v1.2 `.pxdb` indexes).
+- **Unanimous 12/12 SF AUC1 & 12/12 F1@1e-3 Sweep + 16 More *Sulfolobus* Archaeal CDS:** On official back-to-back paired H100 evaluation (`score_parallax.py v1.1`) against v1.2.0, Strict Family-Disjoint <=30% SeqID (`n = 2`) sweeps 6/6 on both SF AUC1 (0.50597 → **0.51502**, +0.91 pp) and F1@1e-3 (0.68083 → **0.68621**, +0.54 pp) with flat decoys (4 == 4; `n = 1` decoys drop 5 → 4). Standard Open (`n = 2`) sweeps 6/6 on both SF AUC1 (0.55108 → **0.56883**, +1.77 pp; `cath40_fs5` +2.99 pp, `cath40_300bp` +2.21 pp) and F1@1e-3 (0.86457 → **0.87245**, +0.79 pp). On *Sulfolobus* 2,317 real archaeal CDS × 558k Swiss-Prot (`blastx -n 2`), discovery climbs from 1,739 to **1755 / 2,317** at `E <= 1e-3` (+16 CDS) and 1,596 to **1614** at `E <= 1e-5` (+18 CDS).
+- **Honest Tradeoffs:** Standard Open decoys@1e-3 move 8 → 9 (`cath40_full` 2 → 3; Disjoint `n = 2` stays 4 == 4 and `n = 1` drops 5 → 4), Class-1 `null_rev_sprot_2000.fna` moves 1 → 2 at `E <= 1e-3` (0 == 0 at `E <= 1e-5`, within Poisson expectation 2.0 across 2,000 queries), Disjoint `n = 1` `cath40_fs5` SF dips −0.15 pp (+0.82 pp at `n = 2`), and higher remote-homology recall increases wrong-fold@1e-3 (226 → 281 Disjoint, 472 → 600 Standard). Dual-depth projection and midpoint PQ-64 lookup add wall time on 10k × 558k `blastp -n 2` (81.54 → 96.77 s worker, 1.19x; 89.23 → 101.82 s CLI, 1.14x), *Sulfolobus* CLI (88.40 → 102.44 s), and the 12 SCOPe40/CATH40 tasks (+18%–+50%). Peak in-proc alloc VRAM on 10k × 558k rises +59.3 MB (3008.7 → 3067.9 MB; CLI `nvidia-smi` peak VRAM 3121 → 3417 MiB / 3.34 GiB on 10k and 3447 → 3555 MiB / 3.47 GiB on *Sulfolobus*; CLI host `VmHWM` 9231.0 → 10011.1 MB on 10k and 8918.6 → 10023.1 MB on *Sulfolobus*). Newly built `.pxdb` indexes grow +34.1 MiB on 558k Swiss-Prot (2,191.7 → 2,225.8 MiB, +64 B/target, 0 B/res), and bundled manifold data adds +1.53 MiB to wheel size.
+- **Full Verification & All 5/5 Null Classes:** Legacy v1.2.0 `.pxdb` zero-rebuild parity bit-exact (`scope40_bp` SF 0.65939 == 0.65939), `makedb --resume` byte-exact, Class-2 zero symdiff across all 9 invariances (including `-e 1e-3` vs `-e 10` over 8,087 pairs and `cath40_fs5` `revcomp` over 1,041 pairs), Class-3 zero flips across 5 seeds, Class-4 1k-to-100k role-swap 0/0 (`q@1e-1` cut 37 → 10) and 2/0, Class-5 zero hits across 6 sizes up to 1,117,322 IID targets; 520 passed, 1 skipped L40S GPU pytest (0 `nvcc` warnings) and 9/9 single-file revert mutants killed under `-W error`.
+
+| Benchmark (Paired H100, `score_parallax.py v1.1`) | v1.2.0 | v1.3.0 | Delta |
+|---|---:|---:|---:|
+| Disjoint <=30% Mean6 SF AUC1 (`n = 2`) | 0.50597 | 0.51502 | +0.91 pp (6/6) |
+| Disjoint <=30% Mean6 F1@1e-3 (`n = 2`) | 0.68083 | 0.68621 | +0.54 pp (6/6) |
+| Disjoint <=30% Mean6 SF AUC1 (`n = 1`) | 0.47659 | 0.48351 | +0.69 pp (dec 5 -> 4) |
+| Standard Open Mean6 SF AUC1 (`n = 2`) | 0.55108 | 0.56883 | +1.77 pp (6/6) |
+| Standard Open Mean6 F1@1e-3 (`n = 2`) | 0.86457 | 0.87245 | +0.79 pp (6/6) |
+| Standard Open CATH40 5% fs SF AUC1 (`n = 2`) | 0.56494 | 0.59479 | +2.99 pp |
+| Standard Open CATH40 300bp SF AUC1 (`n = 2`) | 0.52386 | 0.54599 | +2.21 pp |
+| Sulfolobus CDS × 558k `blastx -n 2` (`E <= 1e-3`) | 1739 | 1755 | +16 CDS (+18 @1e-5) |
+| 10k × 558k `blastp -n 2` CLI Peak VRAM (MiB) | 3121 | 3417 | +296 MiB (3.34 GiB) |
+| Sulfolobus CDS × 558k `blastx -n 2` CLI Peak VRAM (MiB) | 3447 | 3555 | +108 MiB (3.47 GiB) |
+
+### Highlights from v1.2.0
 
 - **Tri-Scale Fold-Manifold Propagation + Dual-Boundary Trans-Frame Coding Stitcher:** Adds pure-Python Pass-2 1,024-D spherical resultant fold-manifold propagation (matching v1.1.0's 64-D token coherence-damping law in canonical 128-bit target-digest order) and an intrinsic, reverse-complement-symmetric dual-boundary 3-state Viterbi trans-frame coding stitcher in query encoding (zero C++/CUDA changes, zero new tuning knobs, zero target-database access).
 - **Breaks 0.506 Strict Family-Disjoint SF AUC1 & +6.04 pp / +8.76 pp Frameshift Leap:** On official paired H100 evaluation (`score_parallax.py v1.1`) against the identical v1.1.0/v1.1.1 GPU baseline, Strict Family-Disjoint <=30% SeqID (`n = 2`) Mean6 SF AUC1 rises from 0.49456 to **0.50597** (+1.14 pp) and Mean6 F1@1e-3 rises from 0.66622 to **0.68083** (+1.46 pp), led by a **+6.04 pp** SF AUC1 and **+8.76 pp** F1@1e-3 leap on 5%-frameshifted `cath40_fs5` (0.41237 → **0.50000**). Standard Open (`n = 2`) sweeps 6/6 suites (0.54110 → **0.55108**, +1.00 pp; `cath40_150bp` +2.90 pp, `cath40_fs5` +2.16 pp) while cutting total Standard wrong-fold hits from 473 to **472** and keeping total decoys flat (4 == 4 Disjoint, 8 == 8 Standard).
@@ -489,7 +509,7 @@ pip install parallax-align
 
 # Optional: download prebuilt Swiss-Prot 2026_04 index (skip 23-min GPU indexing!)
 parallax download-db --list
-parallax download-db swissprot           # 761 MB full ProstT5 index (works for BOTH default & --fast)
+parallax download-db swissprot           # 1.65 GiB download (2.2 GiB extracted, 576,073 UniProtKB/Swiss-Prot 2026_04 proteins; works for BOTH default & --fast)
 parallax download-db swissprot --fast    # 117 MB compact sequence-only index (for --fast CPU mode)
 ```
 
@@ -567,7 +587,7 @@ hits = parallax.search("reads.fna", idx, out_tsv="hits.tsv", genetic_code=1)
   author  = {Tarashansky, Alexander},
   title   = {PARALLAX: Zero-Tuning Structural-Evolutionary Sequence Alignment},
   year    = {2026},
-  version = {1.2.0},
+  version = {1.3.0},
   url     = {https://github.com/openevidence/parallax},
   license = {MIT}
 }

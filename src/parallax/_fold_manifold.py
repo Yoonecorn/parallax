@@ -359,7 +359,8 @@ class UniversalFoldManifold:
     """CPU & GPU compatible Universal PQ-64 Fisher-Rao Midpoint + 3-Channel Corroboration engine."""
 
     def __init__(self, npz_path: str | Path, expected_sha256: str = "", expected_dim: int = 0):
-        z = np.load(npz_path, allow_pickle=False)
+        self.npz_path = Path(npz_path)
+        z = np.load(self.npz_path, allow_pickle=False)
         stored_sha = str(z["model_sha256"].item()) if "model_sha256" in z.files else ""
         stored_dim = int(z["hidden_size"].item()) if "hidden_size" in z.files else int(z["mu_raw"].shape[0])
         if expected_sha256 and stored_sha and stored_sha != expected_sha256:
@@ -377,6 +378,11 @@ class UniversalFoldManifold:
         self.mu_rev_cos = float(z["mu_rev_cos"].item())
         self.sigma_rev = float(z["sigma_rev"].item())
         self.nu_mle = float(z["nu_mle"].item())
+        self.stouffer_denom = float(z["stouffer_denom"].item()) if "stouffer_denom" in z.files else math.sqrt(2.0)
+        self.mu_stouffer = float(z["mu_stouffer"].item()) if "mu_stouffer" in z.files else 0.0
+        self.sd_stouffer = float(z["sd_stouffer"].item()) if "sd_stouffer" in z.files else 1.0
+        self.nu_joint = float(z["nu_joint"].item()) if "nu_joint" in z.files else self.nu_mle
+        self.log_meff_nyholt = float(z["log_meff_nyholt"].item()) if "log_meff_nyholt" in z.files else math.log(1.5)
         for req_k in ("lam_c_bp", "K_c_bp", "lam_c_bx", "K_c_bx", "m_eff_3ch_bp", "m_eff_3ch_bx"):
             if req_k not in z.files:
                 raise ValueError(f"Fold whitener npz missing required key: {req_k}")
@@ -888,6 +894,12 @@ class UniversalFoldManifold:
         if res is None:
             return np.zeros(P, dtype=np.float64)
         dev, dt, bg = res
+        if q_fold_conf is not None:
+            _qfc_a = np.asarray(q_fold_conf, dtype=np.float64)
+            q_fold_conf = np.where(np.isfinite(_qfc_a), _qfc_a, 0.0)
+        if sub_info is not None and len(sub_info.get('sub_conf', ())):
+            _scf_a = np.asarray(sub_info['sub_conf'], dtype=np.float64)
+            sub_info = {**sub_info, 'sub_conf': np.where(np.isfinite(_scf_a), _scf_a, 0.0)}
         _hts = bool(getattr(blk, 'has_tok_store', False))
         if _hts:
             q_fold_conf = _zero_center_query_fold_conf(q_fold_conf, c_cal, True)
@@ -914,7 +926,9 @@ class UniversalFoldManifold:
         tl = np.maximum(1.0, (t_offsets[pair_t + 1] - t_offsets[pair_t]).astype(np.float64))
         rho = np.sqrt(np.minimum(ql, tl) / np.maximum(ql, tl))
         if q_fold_conf is not None and len(q_fold_conf) > 0:
-            phi = np.minimum(1.0, np.maximum(0.0, q_fold_conf[pair_q].astype(np.float64)) / max(0.1, float(c_cal)))
+            qfc_v = np.asarray(q_fold_conf[pair_q], dtype=np.float64)
+            qfc_v = np.where(np.isfinite(qfc_v), qfc_v, 0.0)
+            phi = np.minimum(1.0, np.maximum(0.0, qfc_v) / max(0.1, float(c_cal)))
             rho = rho * phi
         z = (cos_all.astype(np.float64) - self.mu_rev_cos) / max(1e-8, self.sigma_rev)
         b_full = rho * student_t_neg_log_surv2(z, self.nu_mle)
@@ -953,7 +967,7 @@ class UniversalFoldManifold:
                 wl = np.maximum(1.0, sub_len[sub_slots])
                 tl_rep = tl[rep_p]
                 rho_sw = np.sqrt(np.minimum(wl, tl_rep) / np.maximum(wl, tl_rep))
-                phi_sw = np.minimum(1.0, np.maximum(0.0, sub_cf[sub_slots]) / max(0.1, float(c_cal)))
+                scf_v = sub_cf[sub_slots]; phi_sw = np.minimum(1.0, np.maximum(0.0, np.where(np.isfinite(scf_v), scf_v, 0.0)) / max(0.1, float(c_cal)))
                 z_sw = (cos_sw.astype(np.float64) - self.mu_rev_cos) / max(1e-8, self.sigma_rev)
                 b_sw = (rho_sw * phi_sw) * student_t_neg_log_surv2(z_sw, self.nu_mle)
                 # Exact union-bound multiplicity charge across full + n_sub windows (zero tuning constants)
@@ -963,6 +977,209 @@ class UniversalFoldManifold:
                 np.maximum.at(b_full, rep_p, b_sw)
         tg = blk.get_target_fold_gate(c_cal) if getattr(blk, 'has_tok_store', False) else None
         return (b_full * tg[pair_t]) if tg is not None else b_full
+
+    def dual_b_max(self, fm_mid: UniversalFoldManifold | None) -> float:
+        if fm_mid is None:
+            return self.b_max
+        z_top_max = (1.0 - self.mu_rev_cos) / max(1e-8, self.sigma_rev)
+        z_mid_max = (1.0 - fm_mid.mu_rev_cos) / max(1e-8, fm_mid.sigma_rev)
+        z_st_max = (((z_top_max + z_mid_max) / fm_mid.stouffer_denom) - fm_mid.mu_stouffer) / max(1e-6, fm_mid.sd_stouffer)
+        b_st_max = float(student_t_neg_log_surv2(np.array([z_st_max], dtype=np.float64), fm_mid.nu_joint)[0]) - fm_mid.log_meff_nyholt
+        return max(self.b_max, b_st_max)
+
+    def _pair_z_scores(
+        self, q_raw_2d: np.ndarray, blk_obj, pair_q_idx: np.ndarray, pair_t_idx: np.ndarray,
+        device: str | torch.device = "cuda",
+    ) -> tuple[np.ndarray, np.ndarray] | None:
+        res_b = self._get_blk(blk_obj, device)
+        if res_b is None:
+            return None
+        P = len(pair_q_idx)
+        if P == 0:
+            return np.empty(0, dtype=np.float64), np.empty(0, dtype=bool)
+        dev_b, dt_b, bg_b = res_b
+        wq, val_q = self.whiten_queries(q_raw_2d, dev_b)
+        vq_np = val_q.cpu().numpy()[pair_q_idx]
+        from ._host_arrays import fast_unique_int32_inverse
+        ut, inv_t = fast_unique_int32_inverse(
+            np.ascontiguousarray(pair_t_idx, dtype=np.int32), max_val_hint=len(bg_b["tpq_u8"]),
+        )
+        ut_t = torch.from_numpy(ut).to(dev_b, dtype=torch.int64)
+        tile = 32768
+        P_CHUNK = 32768
+        bins = inv_t // tile
+        order = np.argsort(bins, kind="stable")
+        stops = np.cumsum(np.bincount(bins))
+        cos_all = np.empty(P, dtype=np.float32)
+        left = 0
+        for b_i, right in enumerate(stops):
+            if right <= left:
+                continue
+            pairs = order[left:right]
+            start = b_i * tile
+            rows = ut_t[start : start + tile]
+            codes = bg_b["tpq_u8"].index_select(0, rows).long()
+            xb = bg_b["cb_flat"][(codes + bg_b["m_off"]).reshape(-1)].reshape(len(rows), self.dim)
+            wt_tile = self._apply_w_torch(xb, dt_b).mul_(bg_b["inv_r_T"].index_select(0, rows).unsqueeze(1))
+            del codes, xb
+            p_q_sub = pair_q_idx[pairs]
+            inv_sub = inv_t[pairs] - start
+            for ps in range(0, len(pairs), P_CHUNK):
+                pe = min(len(pairs), ps + P_CHUNK)
+                pq_t = torch.from_numpy(p_q_sub[ps:pe]).to(dev_b, dtype=torch.int64)
+                it_t = torch.from_numpy(inv_sub[ps:pe]).to(dev_b, dtype=torch.int64)
+                c_v = (wq.index_select(0, pq_t) * wt_tile.index_select(0, it_t)).sum(dim=1).clamp(-1.0, 1.0)
+                cos_all[pairs[ps:pe]] = c_v.cpu().numpy()
+                del pq_t, it_t, c_v
+            del wt_tile
+            left = right
+        return (cos_all.astype(np.float64) - self.mu_rev_cos) / max(1e-8, self.sigma_rev), vq_np
+
+    def _pair_z_scores_3f(
+        self, win_raw_3f: np.ndarray, blk_obj, pair_win_idx: np.ndarray, pair_t_idx: np.ndarray,
+        device: str | torch.device = "cuda",
+    ) -> tuple[np.ndarray, np.ndarray] | None:
+        """Single-tile 3-frame whitened z-scores: decodes each 32k target PQ tile once for all 3 frames."""
+        res_b = self._get_blk(blk_obj, device)
+        if res_b is None:
+            return None
+        P = len(pair_win_idx)
+        if P == 0:
+            return np.empty((0, 3), dtype=np.float64), np.empty((0, 3), dtype=bool)
+        dev_b, dt_b, bg_b = res_b
+        W, F3, D = win_raw_3f.shape
+        wq_flat, val_flat = self.whiten_queries(win_raw_3f.reshape(W * F3, D), dev_b)
+        wq_3f = wq_flat.view(W, F3, D)
+        vq_np = val_flat.view(W, F3).cpu().numpy()[pair_win_idx]
+        from ._host_arrays import fast_unique_int32_inverse
+        ut, inv_t = fast_unique_int32_inverse(
+            np.ascontiguousarray(pair_t_idx, dtype=np.int32), max_val_hint=len(bg_b["tpq_u8"]),
+        )
+        ut_t = torch.from_numpy(ut).to(dev_b, dtype=torch.int64)
+        tile = 32768
+        P_CHUNK = 32768
+        bins = inv_t // tile
+        order = np.argsort(bins, kind="stable")
+        stops = np.cumsum(np.bincount(bins))
+        cos_all = np.empty((P, F3), dtype=np.float32)
+        left = 0
+        for b_i, right in enumerate(stops):
+            if right <= left:
+                continue
+            pairs = order[left:right]
+            start = b_i * tile
+            rows = ut_t[start : start + tile]
+            codes = bg_b["tpq_u8"].index_select(0, rows).long()
+            xb = bg_b["cb_flat"][(codes + bg_b["m_off"]).reshape(-1)].reshape(len(rows), self.dim)
+            wt_tile = self._apply_w_torch(xb, dt_b).mul_(bg_b["inv_r_T"].index_select(0, rows).unsqueeze(1))
+            del codes, xb
+            p_w_sub = pair_win_idx[pairs]
+            inv_sub = inv_t[pairs] - start
+            for ps in range(0, len(pairs), P_CHUNK):
+                pe = min(len(pairs), ps + P_CHUNK)
+                pw_t = torch.from_numpy(p_w_sub[ps:pe]).to(dev_b, dtype=torch.int64)
+                it_t = torch.from_numpy(inv_sub[ps:pe]).to(dev_b, dtype=torch.int64)
+                c_v = (wq_3f.index_select(0, pw_t) * wt_tile.index_select(0, it_t).unsqueeze(1)).sum(dim=-1).clamp(-1.0, 1.0)
+                cos_all[pairs[ps:pe]] = c_v.cpu().numpy()
+                del pw_t, it_t, c_v
+            del wt_tile
+            left = right
+        return (cos_all.astype(np.float64) - self.mu_rev_cos) / max(1e-8, self.sigma_rev), vq_np
+
+    def compute_dual_pair_b_nats_blastp(
+        self, pair_q: np.ndarray, pair_t: np.ndarray, pair_q_aa_len: np.ndarray,
+        t_offsets: np.ndarray, q_pooled_raw: np.ndarray | None, blk,
+        q_mid_pooled_raw: np.ndarray | None = None, fm_mid: UniversalFoldManifold | None = None,
+        q_fold_conf: np.ndarray | None = None, c_cal: float = 0.6901,
+        sub_info: dict | None = None, device: str | torch.device = "cuda",
+    ) -> np.ndarray:
+        b_top = self.compute_pair_b_nats_blastp(
+            pair_q, pair_t, pair_q_aa_len, t_offsets, q_pooled_raw, blk,
+            q_fold_conf=q_fold_conf, c_cal=c_cal, sub_info=sub_info, device=device,
+        )
+        b_top = np.where(np.isfinite(b_top), b_top, 0.0)
+        if fm_mid is None or q_mid_pooled_raw is None or len(pair_q) == 0 or q_pooled_raw is None:
+            return b_top
+        mid_view = blk.get_mid_view(fm_mid) if hasattr(blk, "get_mid_view") else None
+        if mid_view is None:
+            return b_top
+        zt_res = self._pair_z_scores(q_pooled_raw, blk, pair_q, pair_t, device=device)
+        zm_res = fm_mid._pair_z_scores(q_mid_pooled_raw, mid_view, pair_q, pair_t, device=device)
+        if zt_res is None or zm_res is None:
+            return b_top
+        z_top, v_top = zt_res
+        z_mid, v_mid = zm_res
+        both_ok = v_top & v_mid & np.isfinite(z_top) & np.isfinite(z_mid)
+        if not np.any(both_ok):
+            return b_top
+        z_sum = np.where(both_ok, z_top + z_mid, 0.0)
+        z_st = np.where(both_ok, ((z_sum / fm_mid.stouffer_denom) - fm_mid.mu_stouffer) / max(1e-6, fm_mid.sd_stouffer), 0.0)
+        ql = np.maximum(1.0, pair_q_aa_len.astype(np.float64))
+        tl = np.maximum(1.0, (t_offsets[pair_t + 1] - t_offsets[pair_t]).astype(np.float64))
+        rho = np.sqrt(np.minimum(ql, tl) / np.maximum(ql, tl))
+        _hts = bool(getattr(blk, "has_tok_store", False))
+        qfc = _zero_center_query_fold_conf(q_fold_conf, c_cal, True) if _hts else q_fold_conf
+        if qfc is not None and len(qfc) > 0:
+            qfc_v = np.asarray(qfc[pair_q], dtype=np.float64)
+            qfc_v = np.where(np.isfinite(qfc_v), qfc_v, 0.0)
+            rho = rho * np.minimum(1.0, np.maximum(0.0, qfc_v) / max(0.1, float(c_cal)))
+        tg = blk.get_target_fold_gate(c_cal) if _hts else None
+        if tg is not None:
+            rho = rho * tg[pair_t]
+        b_st = np.where(both_ok, rho * student_t_neg_log_surv2(z_st, fm_mid.nu_joint), 0.0)
+        b_st = np.where(np.isfinite(b_st), b_st, 0.0)
+        return np.maximum(b_top, np.maximum(0.0, b_st - fm_mid.log_meff_nyholt))
+
+    def compute_dual_pair_b_nats_blastx(
+        self, pair_wid: np.ndarray, pair_t: np.ndarray, pair_win_nt_len: np.ndarray,
+        t_offsets: np.ndarray, win_emb_raw: np.ndarray | None,
+        win_frame_conf: np.ndarray | None, c_cal: float, blk,
+        win_mid_emb_raw: np.ndarray | None = None, fm_mid: UniversalFoldManifold | None = None,
+        device: str | torch.device = "cuda",
+    ) -> np.ndarray:
+        b_top = self.compute_pair_b_nats_blastx(
+            pair_wid, pair_t, pair_win_nt_len, t_offsets, win_emb_raw,
+            win_frame_conf, c_cal, blk, device=device,
+        )
+        b_top = np.where(np.isfinite(b_top), b_top, 0.0)
+        if fm_mid is None or win_mid_emb_raw is None or len(pair_wid) == 0 or win_emb_raw is None or win_emb_raw.size == 0 or win_mid_emb_raw.size == 0:
+            return b_top
+        mid_view = blk.get_mid_view(fm_mid) if hasattr(blk, "get_mid_view") else None
+        if mid_view is None:
+            return b_top
+        W, F3, D = win_emb_raw.shape
+        if F3 != 3 or win_mid_emb_raw.shape != (W, F3, D):
+            return b_top
+        zt_r = self._pair_z_scores_3f(win_emb_raw, blk, pair_wid, pair_t, device=device)
+        zm_r = fm_mid._pair_z_scores_3f(win_mid_emb_raw, mid_view, pair_wid, pair_t, device=device)
+        if zt_r is None or zm_r is None:
+            return b_top
+        zt_3f, vt_3f = zt_r
+        zm_3f, vm_3f = zm_r
+        ok_3f = vt_3f & vm_3f & np.isfinite(zt_3f) & np.isfinite(zm_3f)
+        if not np.any(ok_3f):
+            return b_top
+        _hts = bool(getattr(blk, "has_tok_store", False))
+        wfc = _zero_center_query_fold_conf(win_frame_conf, c_cal, True) if (_hts and win_frame_conf is not None) else win_frame_conf
+        ql = np.maximum(1.0, pair_win_nt_len.astype(np.float64) / 3.0)
+        tl = np.maximum(1.0, (t_offsets[pair_t + 1] - t_offsets[pair_t]).astype(np.float64))
+        rho_base = np.sqrt(np.minimum(ql, tl) / np.maximum(ql, tl))
+        tg = blk.get_target_fold_gate(c_cal) if _hts else None
+        if tg is not None:
+            rho_base = rho_base * tg[pair_t]
+        z_sum_3f = np.where(ok_3f, zt_3f + zm_3f, 0.0)
+        z_st_3f = np.where(ok_3f, ((z_sum_3f / fm_mid.stouffer_denom) - fm_mid.mu_stouffer) / max(1e-6, fm_mid.sd_stouffer), 0.0)
+        surv_3f = np.where(ok_3f, student_t_neg_log_surv2(z_st_3f.reshape(-1), fm_mid.nu_joint).reshape(len(pair_wid), 3), 0.0)
+        if wfc is not None:
+            wfc_p = np.asarray(wfc[pair_wid], dtype=np.float64)
+            wfc_p = np.where(np.isfinite(wfc_p), wfc_p, 0.0)
+            phi_3f = np.minimum(1.0, np.maximum(0.0, wfc_p) / max(0.1, float(c_cal)))
+        else:
+            phi_3f = 1.0
+        bst_3f = np.where(ok_3f, rho_base[:, None] * phi_3f * surv_3f, 0.0)
+        bst_3f = np.where(np.isfinite(bst_3f), bst_3f, 0.0)
+        best_bst = np.max(bst_3f, axis=1)
+        return np.maximum(b_top, np.maximum(0.0, best_bst - fm_mid.log_meff_nyholt))
 
     def compute_pair_b_nats_blastx(
         self, pair_wid: np.ndarray, pair_t: np.ndarray, pair_win_nt_len: np.ndarray,
@@ -977,6 +1194,9 @@ class UniversalFoldManifold:
         if res is None:
             return np.zeros(P, dtype=np.float64)
         dev, dt, bg = res
+        if win_frame_conf is not None:
+            _wfc_a = np.asarray(win_frame_conf, dtype=np.float64)
+            win_frame_conf = np.where(np.isfinite(_wfc_a), _wfc_a, 0.0)
         if getattr(blk, 'has_tok_store', False):
             win_frame_conf = _zero_center_query_fold_conf(win_frame_conf, c_cal, True)
         W = len(win_emb_raw)
@@ -1008,7 +1228,8 @@ class UniversalFoldManifold:
         tl = np.maximum(1.0, (t_offsets[pair_t + 1] - t_offsets[pair_t]).astype(np.float64))
         rho = np.sqrt(np.minimum(ql, tl) / np.maximum(ql, tl))
         if win_frame_conf is not None and len(win_frame_conf) == W:
-            c_win_best = win_frame_conf[pair_wid, best_f].astype(np.float64)
+            c_win_best = np.asarray(win_frame_conf[pair_wid, best_f], dtype=np.float64)
+            c_win_best = np.where(np.isfinite(c_win_best), c_win_best, 0.0)
             phi = np.minimum(1.0, np.maximum(0.0, c_win_best) / max(0.1, float(c_cal)))
             rho = rho * phi
         z = (cos_all.astype(np.float64) - self.mu_rev_cos) / max(1e-8, self.sigma_rev)
@@ -1029,7 +1250,9 @@ def _zero_center_query_fold_conf(cf_arr: np.ndarray | None, c_cal: float, has_to
     cc = max(0.1, float(c_cal))
     denom = max(0.05, cc - c0)
     arr = np.asarray(cf_arr)
-    scaled = cc * np.clip((arr.astype(np.float64) - c0) / denom, 0.0, 1.0)
+    arr_f = arr.astype(np.float64)
+    arr_f = np.where(np.isfinite(arr_f), arr_f, 0.0)
+    scaled = cc * np.clip((arr_f - c0) / denom, 0.0, 1.0)
     return np.ascontiguousarray(scaled.astype(arr.dtype if np.issubdtype(arr.dtype, np.floating) else np.float64))
 
 

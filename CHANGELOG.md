@@ -1,5 +1,20 @@
 # Changelog
 
+## [1.3.0] - 2026-12-27
+
+### Added & Improved (Pure Python, Zero C++/CUDA Changes, Zero New Tuning Knobs)
+- **Unified Dual-Depth (Midpoint L12 + Final L24) Gotoh Token & Fold Manifold (`_tok_manifold.py`, `_fold_manifold.py`, `esm3di.py`, `engine.py`, `modes.py`, `_iterative.py`, `_execution.py`, `_index_reuse.py`, `_relative.py`):**
+  - Extracts ProstT5 midpoint Layer-12 hidden states alongside final Layer-24 states in a single encoder pass, fusing both depths into a 64-D Gotoh residue token manifold (`univ_tok_dual_v3.npz`, 0 extra bytes/residue in `t_tok_pq4`) and a companion midpoint 64-subspace fold manifold (`univ_pq_fr_mid12_v1.npz`, +64 B/target in `t_pq_mid.npy`) calibrated with a Nyholt spectral effective-rank law (`scripts/fit_univ_dual_depth_v13.py`, zero-overlap filtered training set, 0 new empirical constants).
+  - Preserves 100% zero-rebuild compatibility with legacy v1.0–v1.2 `.pxdb` indexes (`scope40_bp` SF = 0.65939, bit-exact to v1.2.0) and byte-exact `makedb --resume` parity.
+- **Unanimous 12/12 Superfamily AUC1 & 12/12 F1@1e-3 Sweep (Official Paired H100, `score_parallax.py v1.1`, vs. v1.2.0):**
+  - Strict Family-Disjoint <=30% SeqID (`n = 2`, 6/6 SF & 6/6 F1 wins): Mean6 SF AUC1 0.50597 -> **0.51502** (+0.91 pp), Mean6 F1@1e-3 0.68083 -> **0.68621** (+0.54 pp), total decoys flat (**4 == 4**); `n = 1` Mean6 SF 0.47659 -> **0.48351** (+0.69 pp) with fewer decoys (**5 -> 4**).
+  - Standard Open (`n = 2`, 6/6 SF & 6/6 F1 wins): Mean6 SF AUC1 0.55108 -> **0.56883** (+1.77 pp; `cath40_fs5` +2.99 pp, `cath40_300bp` +2.21 pp, `cath40_150bp` +1.61 pp), Mean6 F1@1e-3 0.86457 -> **0.87245** (+0.79 pp).
+  - *Sulfolobus* 2,317 Real Archaeal CDS × 558k Swiss-Prot (`blastx -n 2`): 1739 -> **1755 / 2,317** at `E <= 1e-3` (+16 CDS) and 1596 -> **1614** at `E <= 1e-5` (+18 CDS); 10k × 558k Swiss-Prot `blastp -n 2` recall holds at 9,981 == 9,981 (`1e-3`) and 9,969 == 9,969 (`1e-5`).
+  - Role-swap stress test (`1k realQ -> 100k revT`) holds **0 / 0** at `1e-3` / `1e-5` while slashing `q@1e-1` from 37 to **10**; Class-5 structureless IID null holds **0 / 0** across 6 sizes up to 1,117,322 targets.
+- **Honest Tradeoffs:**
+  - *Decoys, wrong-fold & borderline null:* Standard Open decoys@1e-3 move 8 -> 9 (`cath40_full` 2 -> 3; Disjoint `n=2` stays 4 == 4 and Disjoint `n=1` improves 5 -> 4), Class-1 `null_rev_sprot_2000.fna` moves 1 -> 2 at `E <= 1e-3` (0 == 0 at `E <= 1e-5`, within Poisson expectation 2.0 across 2,000 queries; `dinuc`, `lowcomp`, `polyg20`, `rev_sprot.faa`, and `hg38` are identical), Disjoint `n = 1` `cath40_fs5` SF dips -0.15 pp (while `n = 2` gains +0.82 pp), and higher remote-homology recall increases wrong-fold@1e-3 (226 -> 281 Disjoint `n = 2`, 472 -> 600 Standard `n = 2`).
+  - *Runtime, memory, index & package footprint:* Dual-depth projection and midpoint PQ-64 lookup add wall time on 10k × 558k `blastp -n 2` (81.54 -> 96.77 s worker, 1.19x; 89.23 -> 101.82 s one-shot CLI, 1.14x), *Sulfolobus* CDS × 558k (80.32 -> 93.46 s worker; 88.40 -> 102.44 s CLI), and the 12 SCOPe40/CATH40 tasks (+18%..+50% wall). In-process 10k × 558k peak alloc VRAM rises +59.3 MB (3008.7 -> 3067.9 MB; CLI `nvidia-smi` VRAM 3121 -> 3417 MiB / 3.34 GiB on 10k `blastp` and 3447 -> 3555 MiB / 3.47 GiB on *Sulfolobus*; CLI host `VmHWM` 9231.0 -> 10011.1 MB on 10k and 8918.6 -> 10023.1 MB on *Sulfolobus*). Newly built `.pxdb` indexes grow by +64 B/target (+34.1 MiB on 558k Swiss-Prot: 2,191.7 -> 2,225.8 MiB, 0 B/res), and bundled manifold data adds +1.53 MiB to wheel size.
+
 ## [1.2.0] - 2026-12-27
 
 ### Added & Improved (Pure Python, Zero C++/CUDA Changes, Zero New Tuning Knobs)

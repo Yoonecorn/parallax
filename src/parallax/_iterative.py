@@ -100,25 +100,22 @@ def _retrieve_locus_fm_barycenters(
     return _retrieve_seed_columns(starts, flat["b"], flat["t"], flat["w"], idx, models, blk_digs)
 
 
-def _retrieve_seed_columns(starts, blocks, targets, weights, idx, models, blk_digs):
-    """Whiten each (block, target) once and reduce in the original seed order."""
-    fm = getattr(models, "fold_manifold", None)
-    if len(starts) < 2 or fm is None or not all(fm.supports_block(b) for b in idx.blocks):
+def _retrieve_seed_columns_for_manifold(starts, blocks, targets, weights, blks_list, n_targets_tot, fm, dev, blk_digs):
+    if len(starts) < 2 or fm is None or not blks_list or not all(b is not None and fm.supports_block(b) for b in blks_list):
         return None
     M = len(starts) - 1
-    dev = models.device if str(getattr(models, "device", "cpu")).startswith("cuda") else "cpu"
     weights = np.ascontiguousarray(weights, dtype=np.float64)
-    if len(idx.blocks) == 1 and np.all(blocks == 0) and targets.dtype == np.int32:
+    if len(blks_list) == 1 and np.all(blocks == 0) and targets.dtype == np.int32:
         from ._host_arrays import fast_unique_int32_inverse
         ids, inverse = fast_unique_int32_inverse(targets)
-        mats = [fm.whiten_targets_by_idx(idx.blocks[0], ids, device=dev)]
+        mats = [fm.whiten_targets_by_idx(blks_list[0], ids, device=dev)]
     else:
         rank = np.lexsort((targets, blocks))
         b, t = blocks[rank], targets[rank]
         new = np.r_[True, (b[1:] != b[:-1]) | (t[1:] != t[:-1])][:len(rank)]
         inverse = np.empty(len(rank), dtype=np.int64)
         inverse[rank] = np.cumsum(new, dtype=np.int64) - 1
-        mats = [fm.whiten_targets_by_idx(idx.blocks[bi], t[new & (b == bi)], device=dev)
+        mats = [fm.whiten_targets_by_idx(blks_list[bi], t[new & (b == bi)], device=dev)
                 for bi in np.unique(b)]
     bary_wq = np.zeros((M, fm.dim), dtype=np.float32)
     if mats:
@@ -140,11 +137,11 @@ def _retrieve_seed_columns(starts, blocks, targets, weights, idx, models, blk_di
                 bary_wq[i] = (acc / nrm).astype(np.float32)
         del sums
     from .engine import SPARSE_TOP_K
-    k_bary = min(int(idx.n_targets), 2 * int(SPARSE_TOP_K))
+    k_bary = min(int(n_targets_tot), 2 * int(SPARSE_TOP_K))
     if k_bary <= 0:
         return None
-    if len(idx.blocks) == 1:
-        blk = idx.blocks[0]
+    if len(blks_list) == 1:
+        blk = blks_list[0]
         if blk.n_targets <= 0:
             return np.full((M, 0), -1, dtype=np.int32), np.full((M, 0), -1, dtype=np.int32)
         di_b, ds_b = fm.dense_topk_whitened(
@@ -152,7 +149,7 @@ def _retrieve_seed_columns(starts, blocks, targets, weights, idx, models, blk_di
         )
         return _merge_digest_tiebreak_topk([di_b], [ds_b], k_bary, blk_digs)
     best = BlockTopK(k_bary, digests=blk_digs)
-    for bi, blk in enumerate(idx.blocks):
+    for bi, blk in enumerate(blks_list):
         if blk.n_targets <= 0:
             continue
         di_b, ds_b = fm.dense_topk_whitened(
@@ -160,8 +157,36 @@ def _retrieve_seed_columns(starts, blocks, targets, weights, idx, models, blk_di
         )
         best.add(bi, di_b, ds_b)
         del di_b, ds_b
-        blk.release_transient()
+        if hasattr(blk, "release_transient"):
+            blk.release_transient()
     return best.result()
+
+
+def _retrieve_seed_columns(starts, blocks, targets, weights, idx, models, blk_digs):
+    """Whiten each (block, target) once and retrieve Dual-Depth (L24 U L12) seed barycenters."""
+    fm = getattr(models, "fold_manifold", None)
+    if fm is None or len(starts) < 2:
+        return None
+    n_tot = int(getattr(idx, "n_targets", sum(int(getattr(b, "n_targets", 0)) for b in idx.blocks)))
+    dev = models.device if str(getattr(models, "device", "cpu")).startswith("cuda") else "cpu"
+    res_top = _retrieve_seed_columns_for_manifold(
+        starts, blocks, targets, weights, idx.blocks, n_tot, fm, dev, blk_digs,
+    )
+    if res_top is None:
+        return None
+    fmm = getattr(models, "fold_manifold_mid", None)
+    if fmm is not None:
+        mid_blks = [b.get_mid_view(fmm) if hasattr(b, "get_mid_view") else None for b in idx.blocks]
+        if mid_blks and all(mb is not None for mb in mid_blks):
+            res_mid = _retrieve_seed_columns_for_manifold(
+                starts, blocks, targets, weights, mid_blks, n_tot, fmm, dev, blk_digs,
+            )
+            if res_mid is not None and res_mid[0].size > 0:
+                return (
+                    np.concatenate([res_top[0], res_mid[0]], axis=1),
+                    np.concatenate([res_top[1], res_mid[1]], axis=1),
+                )
+    return res_top
 
 
 def default_inclusion_evalue(total_aa: int | float, total_targets: int = 1) -> float:
@@ -1165,6 +1190,7 @@ def build_blastp_round_profiles_columnar(
     q_tok_p3: dict | None = None,
     q_tok_orig: dict | None = None,
     q_pooled_orig: np.ndarray | None = None,
+    q_mid_pooled_orig: np.ndarray | None = None,
 ) -> dict | None:
     """OpenMP C++ accelerated, per-locus isolated blastp Pass-2 profile builder (excluding seed targets from Pass-2 DP!)."""
     Nq = len(q_names_all)
@@ -1274,7 +1300,7 @@ def build_blastp_round_profiles_columnar(
     out_3di = np.empty(tot_act, dtype=np.uint8)
     out_prof = np.empty((tot_act, 20), dtype=np.int8)
     out_conf = np.empty(tot_act, dtype=np.float32)
-    _tm_bp_r = getattr(models, "tok_manifold", None)
+    _tm_bp_r = models.tok_manifold_for_index(idx) if hasattr(models, "tok_manifold_for_index") else getattr(models, "tok_manifold", None)
     _cc_bp_r = max(0.1, float(getattr(models, "c_cal", None) or 0.72))
     q_tok_base = q_tok_orig if q_tok_orig is not None else q_tok_p3
     out_z = np.empty((tot_act, 64), dtype=np.int8) if (q_tok_base is not None and _tm_bp_r is not None) else None
@@ -1413,13 +1439,21 @@ def build_blastp_round_profiles_columnar(
         act_aa_tmp = np.concatenate([q_aa_orig[s_offsets_orig[qi]:s_offsets_orig[qi + 1]] for qi in active.tolist()])
         act_tok_out = _tm_bp_r.build_query_buffers(act_off, act_aa_tmp, out_tok_conf, out_z, _cc_bp_r, q_stride=1)
     act_pooled_out = None
+    act_mid_pooled_out = None
     act_fold_aa_len = None
     act_fold_conf = None
     _fm_bp_r = getattr(models, "fold_manifold", None)
+    _fmm_bp_r = getattr(models, "fold_manifold_mid", None)
+    _mid_blks_bp = [b.get_mid_view(_fmm_bp_r) if hasattr(b, "get_mid_view") else None for b in idx.blocks] if _fmm_bp_r is not None else []
+    _has_mid_bp = bool(_fmm_bp_r is not None and q_mid_pooled_orig is not None and len(q_mid_pooled_orig) == Nq and _mid_blks_bp and all(mb is not None for mb in _mid_blks_bp))
     if _fm_bp_r is not None and q_pooled_orig is not None and len(q_pooled_orig) == Nq and Na > 0:
+        class _MidIdxProxy:
+            blocks = _mid_blks_bp
+        _mid_idx_bp = _MidIdxProxy() if _has_mid_bp else None
         _mu_rev_bp = float(_tm_bp_r.mu_conf_rev) if _tm_bp_r is not None else 0.454634
         _sel_map = {int(q_s): tk_s for q_s, tk_s in selected}
         _ap_l: list[np.ndarray] = []
+        _amp_l: list[np.ndarray] = []
         _al_l: list[int] = []
         _ac_l: list[float] = []
         for qi_p in active.tolist():
@@ -1438,7 +1472,14 @@ def build_blastp_round_profiles_columnar(
             _ap_l.append(vp_new)
             _al_l.append(int(round(lp_new)))
             _ac_l.append(cp_new)
+            if _mid_idx_bp is not None:
+                vmp_new, _, _ = _spherical_fold_barycenter(
+                    q_mid_pooled_orig[qi_p], lq_p, qc_p, srecs_p, _mid_idx_bp, _fmm_bp_r, _cc_bp_r, _mu_rev_bp,
+                )
+                _amp_l.append(vmp_new)
         act_pooled_out = np.stack(_ap_l, axis=0)
+        if _amp_l:
+            act_mid_pooled_out = np.stack(_amp_l, axis=0)
         act_fold_aa_len = np.asarray(_al_l, dtype=np.int32)
         act_fold_conf = np.asarray(_ac_l, dtype=np.float32)
 
@@ -1446,7 +1487,7 @@ def build_blastp_round_profiles_columnar(
         "refined_q": active.tolist(), "self_dig_by_ai": own, "loci_by_ai": loci,
         "act_off": act_off, "act_lens": act_lens, "act_3di": out_3di,
         "act_prof": out_prof, "act_conf": out_conf, "act_tok": act_tok_out,
-        "act_pooled": act_pooled_out, "act_fold_aa_len": act_fold_aa_len, "act_fold_conf": act_fold_conf,
+        "act_pooled": act_pooled_out, "act_mid_pooled": act_mid_pooled_out, "act_fold_aa_len": act_fold_aa_len, "act_fold_conf": act_fold_conf,
         "prev_surv_by_bi": prev_surv_by_bi, "skip_keys_by_bi": skip,
     }
 
@@ -1784,7 +1825,7 @@ def build_blastx_round_profiles(
     act_upd_mask = np.zeros(tot_act_nt, dtype=np.uint8)
     q_tok_0 = qdata_orig.get("_q_tok_p3")
     q_tok_tb = q_tok_cur if q_tok_cur is not None else q_tok_0
-    _tm_bx_r = getattr(models, "tok_manifold", None) if q_tok_0 is not None else None
+    _tm_bx_r = (models.tok_manifold_for_index(idx) if hasattr(models, "tok_manifold_for_index") else getattr(models, "tok_manifold", None)) if q_tok_0 is not None else None
     act_z_i8 = np.zeros((tot_act_nt, 64), dtype=np.int8) if q_tok_0 is not None else None
     act_tok_conf_flat = np.empty(tot_act_nt, dtype=np.float32) if q_tok_0 is not None else None
     act_tok_enc_mask = np.empty(tot_act_nt, dtype=np.uint8) if q_tok_0 is not None else None
@@ -1889,6 +1930,7 @@ def build_blastx_round_profiles(
                     **_rep_tok_kw,
                 )
                 rep_z_list = _rep_tok_out.get("z_i8") if _use_tm_rep else None
+                rep_mid_pool_r = _rep_tok_out.get("mid_pooled") if (_use_tm_rep and _want_rep_pool) else None
                 if lazy_loaded:
                     models.runner = None
                     del runner
@@ -1901,7 +1943,8 @@ def build_blastx_round_profiles(
                     if float(np.mean(cf_new)) <= cf_bar:
                         continue
                     _rp_vec = rep_pool_r[k_r] if (_want_rep_pool and rep_pool_r is not None) else None
-                    accepted_rep.append((ai_f, qi_f, sb_f, kept_ids_f, st_qpos, s3_r[k_r], cf_new, prof_r[k_r], rep_z_list[k_r] if rep_z_list is not None else None, _rp_vec))
+                    _rmp_vec = rep_mid_pool_r[k_r] if (rep_mid_pool_r is not None) else None
+                    accepted_rep.append((ai_f, qi_f, sb_f, kept_ids_f, st_qpos, s3_r[k_r], cf_new, prof_r[k_r], rep_z_list[k_r] if rep_z_list is not None else None, _rp_vec, _rmp_vec))
 
                 if accepted_rep:
                     if not base_copied:
@@ -1922,10 +1965,10 @@ def build_blastx_round_profiles(
                     dirty_osis: set[int] = set()
                     retrace_ai_his: set[tuple[int, int]] = set()
                     if '_rep_win_by_osi' not in locals():
-                        _rep_win_by_osi: dict[int, list[tuple[int, int, np.ndarray, float]]] = {}
-                    for ai_f, qi_f, sb_f, kept_ids_f, st_qpos, s3_k, cf_k, pr_k, z_k, rp_vec_k in accepted_rep:
+                        _rep_win_by_osi: dict[int, list[tuple[int, int, np.ndarray, np.ndarray | None, float]]] = {}
+                    for ai_f, qi_f, sb_f, kept_ids_f, st_qpos, s3_k, cf_k, pr_k, z_k, rp_vec_k, rmp_vec_k in accepted_rep:
                         if rp_vec_k is not None and len(st_qpos) > 0:
-                            _rep_win_by_osi.setdefault((qi_f << 1) | sb_f, []).append((int(st_qpos[0]), int(st_qpos[-1]) + 3, rp_vec_k, float(np.mean(cf_k))))
+                            _rep_win_by_osi.setdefault((qi_f << 1) | sb_f, []).append((int(st_qpos[0]), int(st_qpos[-1]) + 3, rp_vec_k, rmp_vec_k, float(np.mean(cf_k))))
                         osi_f = (qi_f << 1) | sb_f
                         nsi_f = (ai_f << 1) | sb_f
                         ss0_f = int(s_off_0[osi_f])
@@ -2001,7 +2044,7 @@ def build_blastx_round_profiles(
             for nsi_r, rp_pos in wave_rep_pos.items():
                 bx_rep_mask[int(s_off_act[nsi_r]) + rp_pos] = 1
         bx_tok_ctx = {
-            "tm": getattr(models, "tok_manifold", None),
+            "tm": _tm_bx_r,
             "c_cal": _cc_r,
             "q_z_orig": (q_tok_rep["q_z_i8"] if q_tok_rep is not None else (q_tok_0["q_z_i8"] if q_tok_0 is not None else None)),
             "q_tok_enc_orig": q_enc_base,
@@ -2056,11 +2099,19 @@ def build_blastx_round_profiles(
     act_win_off: list[int] = []
     act_win_len: list[int] = []
     act_win_pool_list: list[np.ndarray] = []
+    act_win_mid_pool_list: list[np.ndarray] = []
     act_win_fconf_list: list[np.ndarray] = []
     act_win_fold_nt_len: list[int] = []
     loci_by_ai: list[list[dict]] = []
     self_digs_by_ai: list[set[tuple[int, int]]] = []
     _fm_bx_r = getattr(models, "fold_manifold", None)
+    _fmm_bx_r = getattr(models, "fold_manifold_mid", None)
+    _mid_blks_bx = [b.get_mid_view(_fmm_bx_r) if hasattr(b, "get_mid_view") else None for b in idx.blocks] if _fmm_bx_r is not None else []
+    _wmp_0 = qdata_orig.get("win_mid_pooled")
+    _has_mid_bx = bool(_fmm_bx_r is not None and _wmp_0 is not None and len(_wmp_0) == len(qdata_orig.get("win_pooled", ())) and _mid_blks_bx and all(mb is not None for mb in _mid_blks_bx))
+    class _MidIdxBxProxy:
+        blocks = _mid_blks_bx
+    _mid_idx_bx = _MidIdxBxProxy() if _has_mid_bx else None
     _mu_rev_bx = float(_tm_bx_r.mu_conf_rev) if _tm_bx_r is not None else 0.454634
     _rwo_by_osi = locals().get("_rep_win_by_osi", {})
 
@@ -2089,11 +2140,14 @@ def build_blastx_round_profiles(
                     has_wf0 = len(qdata_orig.get("win_frame_conf", ())) > wi_orig
                     if has_wp0:
                         wp_cur = qdata_orig["win_pooled"][wi_orig].copy()
+                        wmp_cur = _wmp_0[wi_orig].copy() if _has_mid_bx else None
                         wf_cur = qdata_orig["win_frame_conf"][wi_orig].copy() if has_wf0 else np.zeros(3, dtype=np.float32)
                         dom_f = int(np.argmax(wf_cur))
-                        for r_lo, r_hi, rp_v, rp_cf in _rwo_by_osi.get(osi, ()):
+                        for r_lo, r_hi, rp_v, rmp_v, rp_cf in _rwo_by_osi.get(osi, ()):
                             if min(wo + wl, r_hi) > max(wo, r_lo) and rp_cf > float(wf_cur[dom_f]):
                                 wp_cur[dom_f] = rp_v
+                                if wmp_cur is not None and rmp_v is not None:
+                                    wmp_cur[dom_f] = rmp_v
                                 wf_cur[dom_f] = rp_cf
                         if _fm_bx_r is not None:
                             srecs_w = []
@@ -2106,14 +2160,23 @@ def build_blastx_round_profiles(
                                             _smooth_seed_weight(float(s_it_w[4]["evalue"]), inclusion_evalue),
                                         ))
                             if srecs_w:
+                                cf_dom0 = float(wf_cur[dom_f])
                                 v_w, l_aa_w, c_w = _spherical_fold_barycenter(
-                                    wp_cur[dom_f], wl / 3.0, float(wf_cur[dom_f]),
+                                    wp_cur[dom_f], wl / 3.0, cf_dom0,
                                     srecs_w, idx, _fm_bx_r, _cc_r, _mu_rev_bx,
                                 )
                                 wp_cur[dom_f] = v_w
+                                if wmp_cur is not None and _mid_idx_bx is not None:
+                                    vm_w, _, _ = _spherical_fold_barycenter(
+                                        wmp_cur[dom_f], wl / 3.0, cf_dom0,
+                                        srecs_w, _mid_idx_bx, _fmm_bx_r, _cc_r, _mu_rev_bx,
+                                    )
+                                    wmp_cur[dom_f] = vm_w
                                 wf_cur[dom_f] = c_w
                                 eff_wlen = max(wl, int(round(3.0 * l_aa_w)))
                         act_win_pool_list.append(wp_cur)
+                        if wmp_cur is not None:
+                            act_win_mid_pool_list.append(wmp_cur)
                         if has_wf0:
                             act_win_fconf_list.append(wf_cur)
                     elif has_wf0:
@@ -2143,6 +2206,7 @@ def build_blastx_round_profiles(
         "win_q_off": np.array(act_win_off, dtype=np.int32),
         "win_q_len": np.array(act_win_len, dtype=np.int32),
         "win_pooled": np.stack(act_win_pool_list, axis=0) if act_win_pool_list else np.empty((0, 3, 1), dtype=np.float32),
+        "win_mid_pooled": np.stack(act_win_mid_pool_list, axis=0) if act_win_mid_pool_list else None,
         "win_frame_conf": np.stack(act_win_fconf_list, axis=0) if act_win_fconf_list else np.empty((0, 3), dtype=np.float32),
         "win_fold_nt_len": np.asarray(act_win_fold_nt_len, dtype=np.int32),
     }
