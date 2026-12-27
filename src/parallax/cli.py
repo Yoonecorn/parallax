@@ -208,7 +208,7 @@ def main(argv: list[str] | None = None):
     p_bp.add_argument("-k", "--max-target-seqs", type=int, default=500)
     p_bp.add_argument("-n", "--num-iterations", type=int, choices=[1, 2], default=2, help="Number of aligned-footprint 3Di profile iterations: 1 (single-pass) or 2 (default)")
     p_bp.add_argument("--outfmt", default=None)
-    p_bp.add_argument("--chunk-aa", type=int, default=DEFAULT_CHUNK_NT // 3)
+    p_bp.add_argument("--chunk-aa", type=int, default=None)
     p_bp.add_argument("--threads", type=_positive_int, default=None)
     p_bp.add_argument("--model-dir", default=None)
     p_bp.add_argument("--device", default="auto")
@@ -348,7 +348,8 @@ def _run(args, is_light):
             blastp(
                 args.query, args.db, out_tsv=args.out, model_dir=args.model_dir, device=args.device,
                 evalue=args.evalue, max_target_seqs=args.max_target_seqs, outfmt=args.outfmt,
-                chunk_aa=args.chunk_aa, num_iterations=args.num_iterations, return_hits=False, quiet=args.quiet,
+                chunk_aa=DEFAULT_CHUNK_NT // 3 if args.chunk_aa is None else args.chunk_aa,
+                num_iterations=args.num_iterations, return_hits=False, quiet=args.quiet,
             )
     elif args.cmd == "tblastn":
         if args.fast:

@@ -3,7 +3,7 @@
 - Imports strictly Python stdlib + numpy + ctypes (zero torch, transformers, or numba).
 - Reuses `t_aa.npy` directly from any full ProstT5 `.pxdb` index with zero rebuild, or builds
   lightweight `aa_only` `.pxdb` indexes (~1.08 B/res, ~220 MB for Swiss-Prot in seconds).
-- Portable native engine (sequence ABI v11; no external model weights).
+- Portable native engine (sequence ABI v12; no external model weights).
   Sequence inputs nominate placements, never labels. A first alignment pass
   infers a search representative; every final trace uses the original letters.
 - Bounded query chunks, overlapping DNA windows, and global target ranking
@@ -34,7 +34,7 @@ import numpy as np
 
 from .tables import AA_BG_PROBS, BLOSUM62_NATS, get_codon_table
 
-SEQCPU_ABI_VERSION = 11
+SEQCPU_ABI_VERSION = 12
 FAST_CAL_METHOD = "sequence_b62_joint_renewal"
 FAST_GO = 11
 FAST_GE = 1
@@ -120,12 +120,40 @@ def _derive_r11_zero_llr_seed_score() -> int:
     return math.ceil(7 * math.log(alt / null) / _UNGAPPED_LAMBDA)
 
 
-# Seven projective lines, with one common leading residue.
-FAST_N_SHAPES = 7
-FAST_DIAG_WIN = 48  # retained for callers of the earlier two-hit ABI
-FAST_XDROP = 16
-FAST_TOP_K = 128  # previous fixed reserve, for callers that explicitly request it
+# Complete Fano projective plane PG(2, q) over GF(q) (q = 2 -> 4-tuple exact keys + 12 R11 context nibbles in uint64):
+_PROJECTIVE_ORDER_Q = 2
+_PROJECTIVE_KEY_ARITY = _PROJECTIVE_ORDER_Q + 2
+FAST_N_SHAPES = _PROJECTIVE_ORDER_Q * _PROJECTIVE_ORDER_Q + _PROJECTIVE_ORDER_Q + 1
+# Exact lossless internal projective-seed drawdown bound (-b_min) * ((b + 1) - k):
+FAST_XDROP = int(-np.min(np.rint(BLOSUM62_NATS.astype(float) / HALFBIT_TO_NAT))) * ((FAST_N_SHAPES + 1) - _PROJECTIVE_KEY_ARITY)
+# Exact maximum affine gap length an unseeded flank (< FAST_MIN_UNGAP + FAST_XDROP) can bridge net-positively:
+FAST_UNSEEDED_BAND = max(1, (int(FAST_MIN_UNGAP) + int(FAST_XDROP) - 1 - int(FAST_GO)) // int(FAST_GE))
+# Retained solely for legacy explicit-band / two-hit ABI callers (unused by default search):
+FAST_DIAG_WIN = 48
 FAST_HALF_BAND = 48
+
+
+def _envelope_band_geometry(
+    pqp: np.ndarray, ptp: np.ndarray, dmin: np.ndarray, dmax: np.ndarray,
+    ql_full: np.ndarray, tl_full: np.ndarray, q_stride: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Recenter each nominated pair on the valid in-grid midpoint of its seed-diagonal envelope [dmin, dmax]."""
+    d0 = np.minimum(dmin, dmax).astype(np.int64)
+    d1 = np.maximum(dmin, dmax).astype(np.int64)
+    span_d = d1 - d0
+    d_mid = d0 + (span_d // 2)
+    phase = pqp.astype(np.int64) % int(q_stride)
+    pos_m = d_mid >= 0
+    aq_pos = np.minimum(np.maximum(0, ql_full.astype(np.int64) - 1), phase)
+    at_pos = np.minimum(np.maximum(0, tl_full.astype(np.int64) - 1), d_mid)
+    aq_neg = np.minimum(np.maximum(0, ql_full.astype(np.int64) - 1), (-d_mid) * int(q_stride) + phase)
+    at_neg = np.zeros_like(d_mid)
+    single_m = span_d == 0
+    aq_out = np.where(single_m, pqp.astype(np.int64), np.where(pos_m, aq_pos, aq_neg)).astype(np.int32)
+    at_out = np.where(single_m, ptp.astype(np.int64), np.where(pos_m, at_pos, at_neg)).astype(np.int32)
+    phase_pad = 1 if int(q_stride) == 3 else 0
+    bands = (int(FAST_UNSEEDED_BAND) + ((span_d + 1) // 2) + phase_pad).astype(np.int32)
+    return aq_out, at_out, bands
 
 # Long-contig overlapping windowing & bounded streaming chunks (matches default engine.py)
 FAST_WIN_NT = 12_000
@@ -220,31 +248,60 @@ def _load_seqcpu_lib():
         lib.fast_cpu_sw_b62_batch_stop.argtypes = [_L, _P, _P, _P, _P, _P, _P, _I, _P, _P, _I, _I, _I, _I, _I, _I, _P, _P]
         lib.fast_cpu_sw_b62_batch_stop.restype = None
         _D = ctypes.c_double
+        class _OptTailFn:
+            def __init__(self, fn, n_opt: int):
+                self._fn = fn
+                self._n_full = len(fn.argtypes)
+                self._n_base = self._n_full - n_opt
+                self.argtypes = fn.argtypes
+                self.restype = fn.restype
+            def __call__(self, *args):
+                if len(args) == self._n_base:
+                    return self._fn(*args, *([None] * (self._n_full - self._n_base)))
+                return self._fn(*args)
+
         lib.fast_cpu_local_alignment.argtypes = [
-            _L, _P, _P, _P, _P, _P, _P, _I, _P, _P, _I, _I, _I, _I, _I, _P, _P, _P, _P, _P,
+            _L, _P, _P, _P, _P, _P, _P, _I, _P, _P, _I, _I, _I, _I, _I, _P, _P, _P, _P, _P, _P, _P, _P,
         ]
-        lib.fast_cpu_local_alignment.argtypes += [_P, _P]
         lib.fast_cpu_local_alignment.restype = None
+        lib.fast_cpu_local_alignment = _OptTailFn(lib.fast_cpu_local_alignment, 1)
         lib.fast_cpu_tie_codes.argtypes = [_L, _P, _P, _P]
         lib.fast_cpu_tie_codes.restype = None
+        # This sorting accelerator adds no new arguments to ABI 11.
+        if hasattr(lib, "fast_cpu_fingerprint_order"):
+            lib.fast_cpu_fingerprint_order.argtypes = [_L, _P, _P]
+            lib.fast_cpu_fingerprint_order.restype = None
         lib.fast_cpu_prefilter_evidence.argtypes = [
             _L, _P, _P, _I, _L, _P, _P, _I, _I, _I, _I, _I, _P, _P, _P, _D, _P, _D, _P, _P, _P, _P, _P,
+            _D, _P, _L, _P, _P, _P, _P,
         ]
-        lib.fast_cpu_prefilter_evidence.argtypes += [_D, _P, _L, _P, _P]
         lib.fast_cpu_prefilter_evidence.restype = _L
-        lib.fast_cpu_merge_anchors.argtypes = [_L, _I, _P] + [_P] * 17
+        lib.fast_cpu_prefilter_evidence = _OptTailFn(lib.fast_cpu_prefilter_evidence, 2)
+        class _OptMergeFn:
+            def __init__(self, fn):
+                self._fn = fn; self.argtypes = fn.argtypes; self.restype = fn.restype
+            def __call__(self, *args):
+                if len(args) == 20:
+                    return self._fn(*args, None, None, None, None, None, None, 1)
+                if len(args) == 26:
+                    return self._fn(*args, 1)
+                return self._fn(*args)
+        lib.fast_cpu_merge_anchors.argtypes = [_L, _I, _P] + [_P] * 23 + [_I]
         lib.fast_cpu_merge_anchors.restype = None
+        lib.fast_cpu_merge_anchors = _OptMergeFn(lib.fast_cpu_merge_anchors)
         lib.fast_cpu_gather_targets.argtypes = [_L, _L, _P, _P, _P, _P, _P]
         lib.fast_cpu_gather_targets.restype = None
         lib.fast_cpu_projection_posterior.argtypes = [
-            _L, _P, _P, _P, _P, _P, _P, _I, _P, _P, _I, _I, _I, _I, _I, _P, _P, _P, _P,
+            _L, _P, _P, _P, _P, _P, _P, _I, _P, _P, _I, _I, _I, _I, _I, _P, _P, _P, _P, _P,
         ]
         lib.fast_cpu_projection_posterior.restype = None
+        lib.fast_cpu_projection_posterior = _OptTailFn(lib.fast_cpu_projection_posterior, 1)
         lib.fast_cpu_peer_delta.argtypes = [
             _L, _P, _P, _P, _P, _P, _P, _I, _P, _P, _I, _I, _I, _I, _I, _P, _P, _P,
+            _P, _P, _P, _P, _P, _P,
         ]
-        lib.fast_cpu_peer_delta.argtypes += [_P, _P, _P, _P, _P]
         lib.fast_cpu_peer_delta.restype = None
+        lib.fast_cpu_peer_delta = _OptTailFn(lib.fast_cpu_peer_delta, 1)
         lib.fast_cpu_interval_likelihood.argtypes = [
             _L, _P, _P, _P, _P, _P, _P, _I, _P, _L, _P, ctypes.c_double, _P, _P, _P,
         ]
@@ -877,17 +934,26 @@ def _resolve_ties(lib, blocks, code, lengths, order):
         previous[a:b] = np.arange(b - a, dtype=np.int32)
     # Include only non-singleton hash buckets. Limit the working set by
     # the number of residues gathered, rather than the global atlas size.
-    ranked = np.flatnonzero(np.r_[False, same] | np.r_[same, False])
-    mass = np.cumsum(lengths[order[ranked]], dtype=np.int64)
+    # Preserve complete hash groups, but schedule their comparisons by first
+    # physical occurrence. Hash order would fault unrelated pages of every
+    # block for every tile. Within a tile restore global rank order before
+    # comparing the actual bytes; a hash match is not proof of equality.
+    ranked = np.flatnonzero(np.r_[False, same] | np.r_[same, False]).astype(np.int32)
+    start = np.flatnonzero(np.r_[True, ~same[ranked[1:] - 1]])
+    physical = order[ranked].astype(np.int32)
+    visit = np.argsort(np.minimum.reduceat(physical, start))
+    mass = np.cumsum(np.add.reduceat(lengths[physical], start)[visit], dtype=np.int64)
+    sizes = np.diff(np.r_[start, len(ranked)])[visit]
+    begin = ranked[start[visit]]
+    del ranked, physical, start, visit, same
     first = 0
-    while first < len(ranked):
+    while first < len(mass):
         high = (mass[first - 1] if first else 0) + FAST_DEFAULT_CHUNK_NT
-        last = max(first + 1, int(np.searchsorted(mass, high, side='right')))
-        while last < len(ranked) and same[ranked[last] - 1]:
-            last += 1
-        ranks = ranked[first:last]
-        # The comparison code expects local rows, and cyclic predecessors
-        # relative to each physical block. Translate both directions exactly.
+        last = max(first + 1, int(np.searchsorted(mass, high, side="right")))
+        widths = sizes[first:last]
+        offsets = np.cumsum(widths)
+        ranks = np.repeat(begin[first:last] - (offsets - widths), widths) + np.arange(offsets[-1])
+        ranks.sort()
         ids = np.sort(order[ranks].astype(np.int32))
         # IDs are in file order. Stable sorting here (only the non-singleton
         # codes) restores global stable order even for identical labels.
@@ -941,7 +1007,12 @@ def _catalog(idx, lib):
         first = last
     if first != size:
         raise ValueError('Sequence index target count does not match manifest')
-    order = np.argsort(code).astype(np.int64, copy=False)
+    order_codes = getattr(lib, "fast_cpu_fingerprint_order", None)
+    if order_codes is None:
+        order = np.argsort(code, kind="stable").astype(np.int64, copy=False)
+    else:
+        order = np.empty(size, np.int64)
+        order_codes(size, _ptr(code), _ptr(order))
     idx._copies, idx._previous = _resolve_ties(lib, blocks, code, lengths, order)
     tie = np.empty(size, np.uint32)
     tie[order] = np.arange(size, dtype=np.uint32)
@@ -1003,7 +1074,7 @@ def _candidate_rows(
     if not size:
         return None
     pref_k = min(size, int(pref_k))
-    capacity = max(ns * pref_k, row_budget or FAST_DEFAULT_CHUNK_NT)
+    capacity = int(row_budget or FAST_DEFAULT_CHUNK_NT)
     lengths, blocks, _, tie, values, multiplicity, _ = _catalog(idx, lib)
     # A placement with this minimum score is observed at one coordinate
     # on a Poisson number of targets. Count the distinct coordinate once.
@@ -1065,6 +1136,8 @@ def _candidate_rows(
             np.empty(capacity, np.int32),
             np.empty(capacity, np.int32),
             np.empty(ns, np.int32),
+            np.empty(capacity, np.int32),
+            np.empty(capacity, np.int32),
         )
 
     def merge(x, y):
@@ -1073,11 +1146,17 @@ def _candidate_rows(
         if y is None:
             return x
         dst = storage(len(x[0]) + len(y[0]))
-        lib.fast_cpu_merge_anchors(ns, pref_k, _ptr(tie), *map(_ptr, x + y + dst), boundary, reserve)
-        n = int(dst[-1].sum())
+        lib.fast_cpu_merge_anchors(
+            ns, pref_k, _ptr(tie),
+            *map(_ptr, x[:5] + y[:5] + dst[:5]),
+            boundary, reserve,
+            *map(_ptr, x[5:] + y[5:] + dst[5:]),
+            int(stride),
+        )
+        n = int(dst[4].sum())
         if row_budget is not None and n > capacity:
             raise _DenseBatch
-        return (*(u[:n] for u in dst[:-1]), dst[-1])
+        return (*(u[:n] for u in dst[:4]), dst[4], dst[5][:n], dst[6][:n])
 
     def scan(letters, assoc, first, stop):
         rows = None
@@ -1095,8 +1174,9 @@ def _candidate_rows(
                     ns, _ptr(qo), _ptr(letters), stride, b - a, _ptr(off), _ptr(aa),
                     first, stop, int(min_ungap), int(xdrop), k, _ptr(tie[a:b]),
                     _ptr(rem), _ptr(eligible), lam_u, _ptr(assoc) if assoc is not None else None,
-                    survival, *map(_ptr, row), penalty, boundary, slots, reserve,
+                    survival, *map(_ptr, row[:5]), penalty, boundary, slots, reserve,
                     _ptr(idx._previous[a:b]) if idx._previous is not None else None,
+                    _ptr(row[5]), _ptr(row[6]),
                 )
                 if 0 <= n <= slots:
                     break
@@ -1106,7 +1186,7 @@ def _candidate_rows(
             blocks.drop(block)
             if n:
                 row[0][:n] += a
-                rows = merge(rows, (*(u[:n] for u in row[:-1]), row[-1]))
+                rows = merge(rows, (*(u[:n] for u in row[:4]), row[4], row[5][:n], row[6][:n]))
         return rows
 
     # The first line is observed directly. Infer a search representative
@@ -1119,7 +1199,7 @@ def _candidate_rows(
         # queries, not an evolutionary panel, and cannot inform one another.
         if observed is None or subject_lengths is not None:
             return qa, None
-        pt, sc, x, y, counts = observed
+        pt, sc, x, y, counts, dm0, dm1 = observed
         pq = np.repeat(np.arange(ns, dtype=np.int32), counts)
         first_obs = np.repeat(np.cumsum(counts, dtype=np.int64) - counts, counts)
         in_obs_panel = np.arange(len(pt), dtype=np.int64) - first_obs < panel_k[pq]
@@ -1132,12 +1212,17 @@ def _candidate_rows(
         # At most one observation per source per query, even for opposite
         # orientations and overlaps. The native profile also collapses exact
         # sequence duplicates. Weights represent excess over the unit null.
-        pos = sel[np.lexsort((-eta[sel], pt[sel], group[sel]))]
-        first = np.r_[True, (np.diff(pt[pos]) != 0) | (np.diff(group[pos]) != 0)]
-        sel = np.sort(pos[first])
+        # Nominations are already unique per strand and target. Only
+        # multiple strands of one input can nominate the same molecule twice.
+        if not np.all(strand_to_q[:-1] < strand_to_q[1:]):
+            pos = sel[np.lexsort((-eta[sel], pt[sel], group[sel]))]
+            first = np.r_[True, (np.diff(pt[pos]) != 0) | (np.diff(group[pos]) != 0)]
+            sel = np.sort(pos[first])
         starts = np.r_[0, np.cumsum(np.bincount(pq[sel], minlength=ns), dtype=np.int64)]
         t, off, aa, _ = blocks.gather(lib, lengths, pt[sel])
-        qp, tp = x[sel], y[sel]
+        ql_s = (qo[pq[sel] + 1] - qo[pq[sel]]).astype(np.int32)
+        tl_s = (off[t + 1] - off[t]).astype(np.int32)
+        qp, tp, b_sel = _envelope_band_geometry(x[sel], y[sel], dm0[sel], dm1[sel], ql_s, tl_s, stride)
         wt = -_expm1(-eta[sel])
         proposed, evidence = qa.copy(), np.zeros(len(qa), np.float64)
         mat = _ancestry_model()
@@ -1152,7 +1237,7 @@ def _candidate_rows(
             stride,
             _ptr(off),
             _ptr(aa),
-            FAST_HALF_BAND,
+            FAST_UNSEEDED_BAND,
             FAST_GO,
             FAST_GE,
             FAST_FS,
@@ -1161,6 +1246,7 @@ def _candidate_rows(
             _ptr(wt),
             _ptr(proposed),
             _ptr(evidence),
+            _ptr(b_sel),
         )
         return proposed, evidence
 
@@ -1340,6 +1426,9 @@ def _rank_evidence(
     on other user queries when a subject is searched against a query index.
     """
     n, ns = len(pq), len(qo) - 1
+    # The nomination step emits at most one anchor per strand and target.
+    # A one-to-one strand map therefore needs no competition sort.
+    unique = np.all(strand_to_q[:-1] < strand_to_q[1:])
     qi = strand_to_q[pq]
     ratio = _solve_b62_mgf_ratio_cpp(pq, pt, po, pl, qo, qa, to, ta, stride == 1)
     eff = lam * ratio.astype(np.float64) / tau
@@ -1376,10 +1465,11 @@ def _rank_evidence(
         if len(donors):
             # One nominated site per target per original sequence: overlap
             # and the two readings of one molecule are not independent peers.
-            z = np.lexsort((-eta[donors], pt[donors], qi[donors]))
-            pos = donors[z]
-            distinct = np.r_[True, (np.diff(qi[pos]) != 0) | (np.diff(pt[pos]) != 0)]
-            donors = pos[distinct]
+            if not unique:
+                z = np.lexsort((-eta[donors], pt[donors], qi[donors]))
+                pos = donors[z]
+                distinct = np.r_[True, (np.diff(qi[pos]) != 0) | (np.diff(pt[pos]) != 0)]
+                donors = pos[distinct]
             reverse(donors, np.zeros(len(donors), np.int32))
             excess = np.zeros(n, np.float64)
             excess[donors] = np.maximum(0.0, eta[donors] - loss[donors])
@@ -1401,7 +1491,7 @@ def _rank_evidence(
                     stride,
                     _ptr(to),
                     _ptr(ta),
-                    FAST_HALF_BAND,
+                    FAST_UNSEEDED_BAND,
                     FAST_GO,
                     FAST_GE,
                     FAST_FS,
@@ -1414,6 +1504,7 @@ def _rank_evidence(
                     _ptr(aligned),
                     _ptr(memo[0]) if memo else None,
                     _ptr(memo[1]) if memo else None,
+                    _ptr(memo[2]) if (memo and len(memo) >= 3) else None,
                 )
                 # The two nulls explain the same observation, one with
                 # each endpoint unrelated. Equal prior probability means
@@ -1458,11 +1549,13 @@ def _rank_evidence(
         return eligible, np.empty(0), np.empty(0), 0
     # Multiple placements of one target compete after, not before, both
     # reverse correction and the profile. Advance in upper-bound order.
-    ue, ub = score(eligible, upper[eligible])
-    ii = np.lexsort((-ub, ue, pt[eligible], qi[eligible]))
-    order = eligible[ii]
-    groups = np.r_[True, (np.diff(qi[order]) != 0) | (np.diff(pt[order]) != 0)]
-    if groups.all():
+    if not unique:
+        ue, ub = score(eligible, upper[eligible])
+        ii = np.lexsort((-ub, ue, pt[eligible], qi[eligible]))
+        order = eligible[ii]
+        groups = np.r_[True, (np.diff(qi[order]) != 0) | (np.diff(pt[order]) != 0)]
+        unique = groups.all()
+    if unique:
         ev, bs = evaluate(eligible, np.full(len(eligible), evalue))
         use = ev <= evalue
         return eligible[use], ev[use], bs[use], int(np.sum(use))
@@ -1636,7 +1729,7 @@ def _nominate(
         panel = np.maximum(1, np.diff(q_offsets)).astype(np.int32) if is_prot else np.full(Ns, -1, np.int32)
         pref_k = 1
     else:
-        count = FAST_TOP_K if top_k is None else int(top_k)
+        count = int(idx.total_targets) if top_k is None else int(top_k)
         pref_k = max(1, count) if subject_lengths is None else max(count, int(max_target_seqs))
         panel = np.full(Ns, min(idx.total_targets, max(0, count)), dtype=np.int32)
     candidates = _candidate_rows(
@@ -1658,50 +1751,70 @@ def _nominate(
     )
     if candidates is None:
         return None
-    out_t, out_s, out_qp, out_tp, out_c = candidates
+    if len(candidates) == 7:
+        out_t, out_s, out_qp, out_tp, out_c, out_dmin, out_dmax = candidates
+    else:
+        out_t, out_s, out_qp, out_tp, out_c = candidates
+        d_anc = out_tp - (out_qp // int(q_stride))
+        out_dmin, out_dmax = d_anc, d_anc
     del candidates
     n_cand = len(out_t)
 
-    # First panel per strand is the only source of training observations.
-    # Beyond that panel scan() admitted all significant seed excursions.
     pt, pqp, ptp = out_t[:n_cand], out_qp[:n_cand], out_tp[:n_cand]
+    dmin_c, dmax_c = out_dmin[:n_cand], out_dmax[:n_cand]
     pq = np.repeat(np.arange(Ns, dtype=np.int32), out_c)
     first = np.repeat(np.cumsum(out_c, dtype=np.int64) - out_c, out_c)
     donor_ok = np.arange(n_cand, dtype=np.int64) - first < panel[pq]
-    return pq, pt, pqp, ptp, donor_ok
+    return pq, pt, pqp, ptp, donor_ok, dmin_c, dmax_c
 
 
 def _materialize(idx, lib, proposed):
-    pq, pt, qp, tp, donor = proposed
+    if len(proposed) == 7:
+        pq, pt, qp, tp, donor, dmin, dmax = proposed
+    else:
+        pq, pt, qp, tp, donor = proposed
+        dmin = dmax = None
     lengths, blocks, _, tie, _, _, _ = _catalog(idx, lib)
     pt, off, aa, ids = blocks.gather(lib, lengths, pt)
     labels = blocks.take(lib, ids)
     if ids is not None:
         tie = tie[ids]
+    if dmin is not None and dmax is not None:
+        return pq, pt, qp, tp, off, aa, labels, tie, donor, dmin, dmax
     return pq, pt, qp, tp, off, aa, labels, tie, donor
 
 
-def _align_nominations(lib, query, nominated, band=FAST_HALF_BAND, memo=None) -> _AlignmentRows:
+def _align_nominations(lib, query, nominated, band: int | None = None, memo=None) -> _AlignmentRows:
     """Trace each nomination once for both the local null and the output."""
     q_offsets, q_aa_flat, q_stride = query.q_offsets, query.q_aa_flat, query.q_stride
-    if len(nominated) == 9:
+    dmin = dmax = None
+    if len(nominated) == 11:
+        pq, pt, pqp, ptp, t_offsets, t_aa, t_names, target_order, donor_ok, dmin, dmax = nominated
+    elif len(nominated) == 9:
         pq, pt, pqp, ptp, t_offsets, t_aa, t_names, target_order, donor_ok = nominated
     else:
         pq, pt, pqp, ptp, t_offsets, t_aa, t_names, target_order = nominated
         donor_ok = None
     ql_full = (q_offsets[pq + 1] - q_offsets[pq]).astype(np.int32)
     tl_full = (t_offsets[pt + 1] - t_offsets[pt]).astype(np.int32)
-    # At a query row i the band is centred on target column
-    # ptp + floor((i - pqp) / stride). It intersects [0, Lt) precisely
-    # on this half-open query interval. Composition is estimated on
-    # that entire opportunity set, not the winning path or a fixed pad.
-    x = pqp.astype(np.int64)
-    t = ptp.astype(np.int64)
-    lo = x - (t + band) * q_stride
-    hi = x + (tl_full - t + band) * q_stride
+    pqp_orig, ptp_orig = pqp, ptp
+    phase_pad = 1 if int(q_stride) == 3 else 0
+    if band is None and dmin is not None and dmax is not None:
+        pqp, ptp, pair_bands = _envelope_band_geometry(pqp, ptp, dmin, dmax, ql_full, tl_full, q_stride)
+        c_band = FAST_UNSEEDED_BAND
+        ub_mgf = np.int64(int(FAST_UNSEEDED_BAND) + phase_pad)
+    else:
+        pair_bands = None
+        c_band = (int(FAST_UNSEEDED_BAND) + phase_pad) if band is None else int(band)
+        ub_mgf = np.maximum(ql_full // q_stride + 1, tl_full).astype(np.int64) if c_band < 0 else np.int64(c_band)
+
+    x = pqp_orig.astype(np.int64)
+    t = ptp_orig.astype(np.int64)
+    lo = x - (t + ub_mgf) * q_stride
+    hi = x + (tl_full - t + ub_mgf) * q_stride
     p_qoff = np.maximum(0, lo).astype(np.int32)
-    p_qlen = (np.minimum(ql_full, hi) - p_qoff).astype(np.int32)
-    del ql_full, x, t, lo, hi
+    p_qlen = np.maximum(0, np.minimum(ql_full, hi) - p_qoff).astype(np.int32)
+    del ql_full, pqp_orig, ptp_orig, x, t, ub_mgf, lo, hi
 
     sc_fwd = np.empty(len(pq), dtype=np.float32)
     tau = np.empty(len(pq), np.float64)
@@ -1709,12 +1822,12 @@ def _align_nominations(lib, query, nominated, band=FAST_HALF_BAND, memo=None) ->
     local_len = np.empty(len(pq), np.int32)
     aligned = np.empty((len(pq), _TRACE_FIELDS), np.int32)
     if memo is not None:
-        # Variable-length traces share a storage budget of one result tile.
-        # The last offset records the independent byte capacity.
         size = FAST_DEFAULT_CHUNK_NT * aligned.strides[0]
         offsets = np.empty(len(pq) + 1, dtype=np.int64)
         offsets[-1] = size
         memo.extend((offsets, np.empty(size, np.uint8)))
+        if pair_bands is not None:
+            memo.append(pair_bands)
     lib.fast_cpu_local_alignment(
         len(pq),
         _ptr(pq),
@@ -1726,7 +1839,7 @@ def _align_nominations(lib, query, nominated, band=FAST_HALF_BAND, memo=None) ->
         q_stride,
         _ptr(t_offsets),
         _ptr(t_aa),
-        band,
+        c_band,
         FAST_GO,
         FAST_GE,
         FAST_FS,
@@ -1738,6 +1851,7 @@ def _align_nominations(lib, query, nominated, band=FAST_HALF_BAND, memo=None) ->
         _ptr(aligned),
         _ptr(memo[0]) if memo else None,
         _ptr(memo[1]) if memo else None,
+        _ptr(pair_bands) if pair_bands is not None else None,
     )
     return _AlignmentRows(
         pq,
@@ -1769,7 +1883,11 @@ def _fold_copies(proposed, copies, strand_to_q):
     """
     if copies is None:
         return proposed, None
-    pq, pt, qp, tp, to, ta, names, order, donor = proposed
+    if len(proposed) == 11:
+        pq, pt, qp, tp, to, ta, names, order, donor, dmin, dmax = proposed
+    else:
+        pq, pt, qp, tp, to, ta, names, order, donor = proposed
+        dmin = dmax = None
     run = copies[order[pt]]
     heads = np.flatnonzero(run)
     if len(heads) == len(pt) or not len(heads) or heads[0]:
@@ -1788,7 +1906,8 @@ def _fold_copies(proposed, copies, strand_to_q):
         keep = (run > 0) | np.repeat(raw, widths)
         heads = np.flatnonzero(keep)
         widths = np.diff(np.r_[heads, len(pt)])
-    return (pq[heads], pt[heads], qp[heads], tp[heads], to, ta, names, order, donor[heads]), (pt, heads, widths)
+    folded = (pq[heads], pt[heads], qp[heads], tp[heads], to, ta, names, order, donor[heads]) + ((dmin[heads], dmax[heads]) if dmin is not None else ())
+    return folded, (pt, heads, widths)
 
 
 def _label_buffer(names):
@@ -1843,14 +1962,14 @@ def _search_chunk(
             # Bound the number of integer traceback fields, not just inputs.
             # Group complete molecules; both orientations, all their windows
             # and the entire leave-target-out profile stay in one page.
-            pq, pt, qp, tp, donor = proposed
+            pq, pt, qp, tp, donor, dmin, dmax = proposed
             begin = np.searchsorted(pq, np.searchsorted(query.strand_to_q, first))
             last = begin + FAST_DEFAULT_CHUNK_NT // _TRACE_FIELDS
             if last < len(pq):
                 stop = max(first + 1, int(query.strand_to_q[pq[last]]))
             end = np.searchsorted(pq, np.searchsorted(query.strand_to_q, stop))
             s = slice(begin, end)
-            page = _materialize(idx, lib, (pq[s], pt[s], qp[s], tp[s], donor[s])) if end > begin else None
+            page = _materialize(idx, lib, (pq[s], pt[s], qp[s], tp[s], donor[s], dmin[s], dmax[s])) if end > begin else None
         t_pref += time.perf_counter() - t_page
         hits, st = _score_page(
             recs, idx, lib, query, page, evalue, max_target_seqs, cols, cal_d,
@@ -2106,7 +2225,8 @@ def fast_search(
 
     n_q_total = n_rows = n_dp_total = n_surv_total = 0
     t_pref = t_dp = t_ev = t_tb = 0.0
-    slots = min(idx.total_targets, max(0, int(top_k or 0), int(max_target_seqs))) if _subject_lengths is not None else min(idx.total_targets, max(0, int(top_k or 0)))
+    eff_top_k = idx.total_targets if (_subject_lengths is not None and top_k is None) else int(top_k or 0)
+    slots = min(idx.total_targets, max(0, eff_top_k, int(max_target_seqs))) if _subject_lengths is not None else min(idx.total_targets, max(0, eff_top_k))
 
     def batches():
         for chunk in _iter_query_chunks(query_fasta, csize, slots, not is_prot):

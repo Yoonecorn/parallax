@@ -1,5 +1,5 @@
 // PARALLAX Sequence-Only Fast CPU Native Engine (ABI v11)
-// - Portable across Linux x86_64 (runtime CPUID AVX2 dispatch, zero global -mavx2!),
+// - Portable across Linux x86_64 (runtime AVX2 and AVX-512 dispatch, no global SIMD flags),
 //   Linux aarch64, and macOS Apple Silicon (exact bit-identical scalar fallback).
 // - Integer NCBI BLOSUM62 half-bit alignment and deterministic tie-breaking.
 // Compiled with: -O3 -fPIC -shared -fopenmp -std=c++17 -fno-fast-math -ffp-contract=off -Wall -Wextra -Werror
@@ -26,6 +26,9 @@
 #if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__)) && !defined(PARALLAX_DISABLE_RUNTIME_AVX2)
 #include <immintrin.h>
 #define PARALLAX_X86_RUNTIME_AVX2 1
+#if __has_include(<avx512vbmiintrin.h>) && __has_include(<avx512vpopcntdqintrin.h>)
+#define PARALLAX_X86_RUNTIME_AVX512 1
+#endif
 #endif
 
 using u8  = uint8_t;
@@ -210,7 +213,7 @@ static inline bool cpu_supports_avx2_runtime() {
 #endif
 }
 
-extern "C" int32_t parallax_seqcpu_abi_version() { return 11; }
+extern "C" int32_t parallax_seqcpu_abi_version() { return 12; }
 extern "C" int32_t parallax_seqcpu_has_avx2() { return cpu_supports_avx2_runtime() ? 1 : 0; }
 
 // =============================================================================
@@ -953,6 +956,16 @@ static inline i32 sw_b62_banded_buf(
     return best;
 }
 
+static inline i64 band_center(int i, int aq, int at, int step) {
+    const i64 r = (i64)i - aq;
+    return at + (r < 0 ? (r - step + 1) / step : r / step);
+}
+
+// Balance the active B rows with at most N/B restart states of K rows.
+static inline int band_block_length(int n, int k) {
+    return std::min(n, (int)std::ceil(std::sqrt((double)n * k)));
+}
+
 #if defined(PARALLAX_X86_RUNTIME_AVX2)
 // Use a 16-bit lane only when every positive state and carry fits. A
 // saturated answer is retried by the caller using the 32-bit recurrence.
@@ -964,12 +977,37 @@ static bool band_avx2_enabled(int step, int width, int go, int ge, int fs, int s
 }
 
 struct BandScratch {
+    static constexpr size_t cache_words = (size_t(1) << 20) / sizeof(i16);
     std::vector<i16> h, f;
     std::vector<u8> symbols;
 };
 
+// A symmetric 22 by 22 table has only 253 different entries. A byte
+// therefore addresses its entire lower triangle, including stop and X.
+struct CompactScores {
+    alignas(64) u8 base[64]{}, values[256]{};
+
+    template <class Scores> void pack(Scores score) {
+        for (int i = 0; i < 22; ++i) {
+            base[i] = i * (i + 1) / 2;
+            for (int j = 0; j <= i; ++j) values[base[i] + j] = (u8)score(i, j);
+        }
+    }
+#if defined(PARALLAX_X86_RUNTIME_AVX512)
+    __attribute__((target("avx512f,avx512bw,avx512vbmi"))) inline __m512i lookup(__m512i x, __m512i y) const {
+        const __m512i off = _mm512_permutexvar_epi8(_mm512_max_epu8(x, y), _mm512_load_si512(base));
+        const __m512i ix = _mm512_add_epi8(off, _mm512_min_epu8(x, y));
+        const __m512i lo = _mm512_permutex2var_epi8(_mm512_load_si512(values), ix, _mm512_load_si512(values + 64));
+        const __m512i hi =
+            _mm512_permutex2var_epi8(_mm512_load_si512(values + 128), ix, _mm512_load_si512(values + 192));
+        return _mm512_mask_blend_epi8(_mm512_movepi8_mask(ix), lo, hi);
+    }
+#endif
+};
+
 struct BandRows {
     int8_t table[22][32]{};
+    CompactScores compact;
     explicit BandRows(int stop) {
         for (int a = 0; a < 22; ++a) {
             for (int b = 0; b < 22; ++b) {
@@ -977,13 +1015,11 @@ struct BandRows {
                             : (a == 20 || b == 20) ? (int8_t)stop : (int8_t)-1;
             }
         }
+        compact.pack([this](int i, int j) { return table[i][j]; });
     }
 };
 
-static inline i64 band_center(int i, int aq, int at, int step) {
-    const i64 r = (i64)i - aq;
-    return at + (r < 0 ? (r - step + 1) / step : r / step);
-}
+
 
 // In a nonempty row, intersect the requested band with the column axis.
 // Keep centers wide: a requested edge may itself be outside int32.
@@ -1001,32 +1037,14 @@ struct BandWalk {
     int i, j = -1, need = 0;
 };
 
-static bool band_path_block(const u8* q, const u8* t, int lt, const BandRows& scores,
-                            int step, int aq, int at, int band, int go, int ge, int fs,
-                            const i16* h, size_t pitch, int lo, int start, int high,
-                            BandWalk& walk, i32* dst, Path* matched) {
-    const int reach = step == 1 ? 1 : 4;
-    const int origin = start - reach;
+// Checkpointed row storage and full wave storage supply different score
+// addresses, but use exactly the same predecessor tests and tie order.
+template <typename Fetch>
+static bool follow_band_path(const u8* q, const u8* t, const BandRows& scores, int step, int aq, int at, int band,
+                             int go, int ge, int fs, int lo, int start, BandWalk& walk, i32* dst, Path* matched,
+                             Fetch get) {
     int& i = walk.i;
     int& j = walk.j;
-    if (j < 0) {
-        // The earliest record row fixes the end. Scan it only once.
-        const i64 c = band_center(i, aq, at, step);
-        const int left = band_left(c, band), width = band_right(c, band, lt) - left;
-        int k = 0;
-        const i16* row = h + (size_t)(i - origin) * pitch;
-        while (k < width && row[k] != high) ++k;
-        if (k == width) return false;
-        j = k + left;
-        dst[1] = i; dst[3] = j; dst[9] = high;
-    }
-    auto get = [&](int r, int c) -> int {
-        if (r < lo || c < 0 || c >= lt) return 0;
-        const i64 center = band_center(r, aq, at, step);
-        const int left = band_left(center, band);
-        if (c < left || c >= band_right(center, band, lt)) return 0;
-        return h[(size_t)(r - origin) * pitch + (c - left)];
-    };
     while (i >= start && j >= 0) {
         const int v = get(i, j);
         if (walk.need) {
@@ -1067,9 +1085,34 @@ static bool band_path_block(const u8* q, const u8* t, int lt, const BandRows& sc
     return true;
 }
 
-// Balance the active B rows with at most N/B restart states of K rows.
-static inline int band_block_length(int n, int k) {
-    return std::min(n, (int)std::ceil(std::sqrt((double)n * k)));
+static bool band_path_block(const u8* q, const u8* t, int lt, const BandRows& scores, int step, int aq, int at,
+                            int band, int go, int ge, int fs, const i16* h, size_t pitch, int lo, int start,
+                            int high, BandWalk& walk, i32* dst, Path* matched) {
+    const int reach = step == 1 ? 1 : 4;
+    const int origin = start - reach;
+    int& i = walk.i;
+    int& j = walk.j;
+    if (j < 0) {
+        // The earliest record row fixes the end. Scan it only once.
+        const i64 c = band_center(i, aq, at, step);
+        const int left = band_left(c, band), width = band_right(c, band, lt) - left;
+        int k = 0;
+        const i16* row = h + (size_t)(i - origin) * pitch;
+        while (k < width && row[k] != high) ++k;
+        if (k == width) return false;
+        j = k + left;
+        dst[1] = i;
+        dst[3] = j;
+        dst[9] = high;
+    }
+    auto get = [&](int r, int c) -> int {
+        if (r < lo || c < 0 || c >= lt) return 0;
+        const i64 center = band_center(r, aq, at, step);
+        const int left = band_left(center, band);
+        if (c < left || c >= band_right(center, band, lt)) return 0;
+        return h[(size_t)(r - origin) * pitch + (c - left)];
+    };
+    return follow_band_path(q, t, scores, step, aq, at, band, go, ge, fs, lo, start, walk, dst, matched, get);
 }
 
 __attribute__((target("avx2")))
@@ -1109,7 +1152,7 @@ static int sw_band_prefix(const u8* q, int lq, const u8* t, int lt, const BandRo
     const int rows = hi - lo + 1;
     // Keep a complete small H table to avoid replaying the winning path.
     // For larger matrices keep the exact square-root checkpoint scheme.
-    const size_t cache_words = (size_t(1) << 20) / sizeof(i16);
+    const size_t cache_words = BandScratch::cache_words;
     const int tile = Trace && size_t(rows) > cache_words / pitch ? band_block_length(rows, state) : rows;
     const size_t live = (Trace ? (size_t)tile : 1) + reach;
     const size_t height = live + (size_t)((rows - 1) / tile) * state;
@@ -1255,6 +1298,115 @@ static int sw_band_prefix(const u8* q, int lq, const u8* t, int lt, const BandRo
 }
 #endif
 
+#if defined(PARALLAX_X86_RUNTIME_AVX512)
+static inline bool has_byte_permute() {
+    return __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw") &&
+           __builtin_cpu_supports("avx512vbmi");
+}
+
+// A band coordinate c = j - i + aq - at + radius has constant
+// width. A sweep s = 2*(i-lo) + c has independent cells: diagonal
+// parents live at s-2; both affine gaps use only s-1. Lane k holds
+// c=2*k+(s&1). Retain the earliest record in each lane and reduce by
+// (score, -row, -column) to restore the original endpoint order.
+__attribute__((target("avx512f,avx512bw,avx512vbmi"))) static int
+trace_wave(const u8* q, int lq, const u8* t, int lt, const BandRows& scores, int aq, int at, int band, int go,
+           int ge, BandScratch& mem, i32* dst, Path* matched) {
+    if ((unsigned)aq >= (unsigned)lq || (unsigned)at >= (unsigned)lt) return INT16_MAX;
+    const int lo = (int)std::max<i64>(0, (i64)aq - at - band);
+    const int hi = (int)std::min<i64>(lq - 1, (i64)aq + lt - 1 - at + band);
+    const int n = hi - lo + 1;
+    const i64 waves = 2LL * (n + (i64)band) - 1;
+    const i64 words = waves * 64;
+    // The row-wise kernel already checkpoints longer paths under this
+    // memory budget. A wave number must also fit in the 16-bit endpoint.
+    if ((u64)words > BandScratch::cache_words || waves > INT16_MAX) return INT16_MAX;
+    if ((i64)mem.h.size() < words) mem.h.resize(words);
+    const int j0 = lo - aq + at - band;
+    const int len = n + band + 64;
+    if ((int)mem.symbols.size() < len * 2) mem.symbols.resize(len * 2);
+    u8* qs = mem.symbols.data();
+    u8* ts = qs + len;
+    std::fill_n(qs, len * 2, (u8)255);
+    for (int i = 0; i < n; ++i) qs[i + band] = std::min<u8>(21, q[hi - i]);
+    const int start = std::max(0, -j0);
+    const int limit = (int)std::min<i64>(len, (i64)lt - j0);
+    for (int j = start; j < limit; ++j) ts[j] = std::min<u8>(21, t[j + j0]);
+    const __m512i zero = _mm512_setzero_si512();
+    const __m512i open = _mm512_set1_epi16((i16)go), extend = _mm512_set1_epi16((i16)ge);
+    const __m512i seq = _mm512_setr_epi32(0x00010000, 0x00030002, 0x00050004, 0x00070006, 0x00090008, 0x000b000a,
+                                          0x000d000c, 0x000f000e, 0x00110010, 0x00130012, 0x00150014, 0x00170016,
+                                          0x00190018, 0x001b001a, 0x001d001c, 0x001f001e);
+    const __m512i back = _mm512_add_epi16(seq, _mm512_set1_epi16(31));
+    const __m512i next = _mm512_add_epi16(seq, _mm512_set1_epi16(1));
+    __m512i h0[2]{zero, zero}, h1[2]{zero, zero}, e[2]{zero, zero}, f[2]{zero, zero};
+    __m512i hit[2]{zero, zero}, place[2]{zero, zero};
+    const u64 mask = UINT64_MAX >> (63 - band);
+    for (int s = 0; s < waves; ++s) {
+        const __m512i x = _mm512_loadu_si512(qs + n - 1 + band - (s >> 1));
+        const __m512i y = _mm512_loadu_si512(ts + ((s + 1) >> 1));
+        const __m512i high = _mm512_max_epu8(x, y);
+        const u64 live = _mm512_cmpneq_epi8_mask(high, _mm512_set1_epi8(-1)) & (mask >> (s & 1));
+        const __m512i sub = scores.compact.lookup(x, y);
+        if (s & 1) {
+            f[0] = _mm512_permutex2var_epi16(f[0], next, f[1]);
+            f[1] = _mm512_maskz_permutexvar_epi16(0x7fffffff, next, f[1]);
+        } else {
+            e[1] = _mm512_permutex2var_epi16(e[0], back, e[1]);
+            e[0] = _mm512_maskz_permutexvar_epi16(0xfffffffe, back, e[0]);
+        }
+        const __m256i halves[2]{_mm512_maskz_extracti64x4_epi64(15, sub, 0),
+                                _mm512_maskz_extracti64x4_epi64(15, sub, 1)};
+        for (int part = 0; part < 2; ++part) {
+            const __mmask32 valid = (__mmask32)(live >> (32 * part));
+            const __m512i diag = _mm512_adds_epi16(h0[part], _mm512_maskz_cvtepi8_epi16(0xffffffff, halves[part]));
+            const __m512i h = _mm512_maskz_max_epi16(valid, diag, _mm512_max_epi16(e[part], f[part]));
+            _mm512_storeu_si512(mem.h.data() + 64 * s + part * 32, h);
+            const __m512i op = _mm512_subs_epu16(h, open);
+            e[part] = _mm512_maskz_max_epi16(valid, op, _mm512_subs_epu16(e[part], extend));
+            f[part] = _mm512_maskz_max_epi16(valid, op, _mm512_subs_epu16(f[part], extend));
+            place[part] = _mm512_mask_set1_epi16(place[part], _mm512_cmpgt_epi16_mask(h, hit[part]), (i16)s);
+            hit[part] = _mm512_max_epi16(hit[part], h);
+            h0[part] = h1[part];
+            h1[part] = h;
+        }
+    }
+    i16 top[64], index[64];
+    for (int p = 0; p < 2; ++p) {
+        _mm512_storeu_si512(top + 32 * p, hit[p]);
+        _mm512_storeu_si512(index + 32 * p, place[p]);
+    }
+    int best = 0, i = 0, j = 0;
+    for (int k = 0; k <= band; ++k) {
+        const int s = index[k];
+        if (!top[k] || top[k] < best) continue;
+        const int r = lo + (s >> 1) - k;
+        const int col = j0 + ((s + 1) >> 1) + k;
+        if (top[k] > best || r < i || (r == i && col < j)) {
+            best = top[k];
+            i = r;
+            j = col;
+        }
+    }
+    if (best >= INT16_MAX) return INT16_MAX;
+    std::fill_n(dst, 10, 0);
+    if (!best) return 0;
+    dst[1] = i;
+    dst[3] = j;
+    dst[9] = best;
+    auto get = [&](int r, int col) -> int {
+        if (r < lo || col < 0) return 0;
+        const int v = (int)((i64)col - r + aq - at + band);
+        if ((unsigned)v > (unsigned)(2 * band)) return 0;
+        return mem.h[(2 * (r - lo) + v) * 64 + (v >> 1)];
+    };
+    BandWalk walk{i, j};
+    if (!follow_band_path(q, t, scores, 1, aq, at, band, go, ge, 0, lo, lo, walk, dst, matched, get) || walk.need)
+        return INT16_MAX;
+    return best;
+}
+#endif
+
 extern "C" void fast_cpu_sw_b62_banded_batch(
     i64 P, const i32* pair_q, const i32* pair_t, const i32* pair_qpos, const i32* pair_tpos,
     const i64* q_offsets, const u8* q_aa_flat, int q_stride,
@@ -1312,65 +1464,124 @@ struct TraceOne {
     const i64* t_offsets;
     const u8* t_aa_flat;
     const int q_stride, half_band, go, ge, fs, stop_pen;
-    #if defined(PARALLAX_X86_RUNTIME_AVX2)
-    const bool vectorized = band_avx2_enabled(q_stride, half_band, go, ge, fs, stop_pen);
-    const BandRows scores{vectorized ? stop_pen : 0};
-    BandScratch mem{};
-    #endif
-    std::vector<u8> tr{};
-    std::vector<i32> H_ring{}, F_ring{};
-
-    void operator()(i32 qi, i32 ti, int aqp, int atp, i32* dst, Path* matched = nullptr) {
-        const int step = q_stride;
-        const int NEG = -1000000;
-        const int BW = 2 * half_band + 1;
-        const u8* q = q_aa_flat + q_offsets[qi];
-        int Lq = (int)(q_offsets[qi + 1] - q_offsets[qi]);
-        const u8* t = t_aa_flat + t_offsets[ti];
-        int Lt = (int)(t_offsets[ti + 1] - t_offsets[ti]);
 #if defined(PARALLAX_X86_RUNTIME_AVX2)
-        if (vectorized) {
-            const int v = q_stride == 3
-                ? sw_band_prefix<true, 3>(q, Lq, t, Lt, scores, aqp, atp, half_band, go, ge, fs, mem, dst, matched)
-                : sw_band_prefix<true, 1>(q, Lq, t, Lt, scores, aqp, atp, half_band, go, ge, fs, mem, dst, matched);
+    const bool avx2_ok = band_avx2_enabled(q_stride, 0, go, ge, fs, stop_pen);
+    const BandRows scores{avx2_ok ? stop_pen : 0};
+#if defined(PARALLAX_X86_RUNTIME_AVX512)
+    // There are at most 64 live cells on each anti-diagonal; gated per-pair on cur_band < 64.
+    const bool wave_ok = avx2_ok && q_stride == 1 && has_byte_permute();
+#endif
+    BandScratch mem{};
+#endif
+    std::vector<u8> tr{};
+    std::vector<i32> H_ring{}, F_ring{}, ckpt_hf{};
+
+    void operator()(i32 qi, i32 ti, int aqp, int atp, i32* dst, Path* matched = nullptr, int pair_band = -2) {
+        const int step = q_stride;
+        const u8* q = q_aa_flat + q_offsets[qi];
+        const int Lq = (int)(q_offsets[qi + 1] - q_offsets[qi]);
+        const u8* t = t_aa_flat + t_offsets[ti];
+        const int Lt = (int)(t_offsets[ti + 1] - t_offsets[ti]);
+        if (Lq <= 0 || Lt <= 0) { std::fill_n(dst, 10, 0); return; }
+
+        int cur_band = (pair_band >= -1) ? pair_band : half_band;
+        if (cur_band < 0) cur_band = std::max(Lq / step + 1, Lt);
+
+#if defined(PARALLAX_X86_RUNTIME_AVX512)
+        if (wave_ok && cur_band >= 0 && cur_band < 64) {
+            const int v = trace_wave(q, Lq, t, Lt, scores, aqp, atp, cur_band, go, ge, mem, dst, matched);
             if (v < INT16_MAX) return;
             if (matched) matched->clear();
         }
 #endif
-        if (Lq <= 0 || Lt <= 0) { for (int z = 0; z < 10; ++z) dst[z] = 0; return; }
-        int i_lo = std::max(0, aqp - (atp + half_band) * step - step);
-        int i_hi = std::min(Lq - 1, aqp + (Lt - 1 - atp + half_band) * step + step);
-        int n_rows = i_hi - i_lo + 1;
-        if (n_rows <= 0) { for (int z = 0; z < 10; ++z) dst[z] = 0; return; }
+#if defined(PARALLAX_X86_RUNTIME_AVX2)
+        if (avx2_ok && cur_band <= (INT32_MAX - 1) / 4) {
+            const int v = step == 3
+                ? sw_band_prefix<true, 3>(q, Lq, t, Lt, scores, aqp, atp, cur_band, go, ge, fs, mem, dst, matched)
+                : sw_band_prefix<true, 1>(q, Lq, t, Lt, scores, aqp, atp, cur_band, go, ge, fs, mem, dst, matched);
+            if (v < INT16_MAX) return;
+            if (matched) matched->clear();
+        }
+#endif
+        // 32-bit scalar path (ARM64/non-AVX2 and INT16_MAX saturation on Titin L=10k..35k+)
+        // with 2-pass sqrt(n_rows) Griewank row-tile checkpointing -> O(sqrt(N) * BW) RAM.
+        const int NEG = -100000000;
+        const int BW = (int)std::min<i64>((i64)INT32_MAX / 2, 2LL * cur_band + 1LL);
+        const int i_lo = (int)std::max<i64>(0, (i64)aqp - ((i64)atp + cur_band) * step - step);
+        const int i_hi = (int)std::min<i64>(Lq - 1, (i64)aqp + ((i64)Lt - 1 - atp + cur_band) * step + step);
+        const int n_rows = i_hi - i_lo + 1;
+        if (n_rows <= 0) { std::fill_n(dst, 10, 0); return; }
 
-        size_t need_tr = (size_t)n_rows * (size_t)BW;
-        if (tr.size() < need_tr) tr.resize(need_tr, 0);
-        std::memset(tr.data(), 0, need_tr);
+        const size_t need_rf = (size_t)5 * (size_t)Lt;
+        const size_t slot_w = (size_t)std::min(Lt, BW);
+        const size_t ck_stride = 10 + (size_t)10 * slot_w;
+        if (H_ring.size() < need_rf) { H_ring.assign(need_rf, 0); F_ring.assign(need_rf, NEG); }
+        else { std::fill(H_ring.begin(), H_ring.begin() + need_rf, 0); std::fill(F_ring.begin(), F_ring.begin() + need_rf, NEG); }
 
-        i32 best = 0; int bi = i_lo, bj = 0;
-        {
-            size_t need_rf = (size_t)5 * (size_t)Lt;
-            if (H_ring.size() < need_rf) { H_ring.resize(need_rf, 0); F_ring.resize(need_rf, NEG); }
-            std::fill(H_ring.begin(), H_ring.begin() + need_rf, 0);
-            std::fill(F_ring.begin(), F_ring.begin() + need_rf, NEG);
-            int prev_jlo[5] = {0,0,0,0,0}, prev_jhi[5] = {-1,-1,-1,-1,-1};
+        const size_t dense_bytes = (size_t)n_rows * (size_t)BW;
+        const int tile_rows = (dense_bytes > (size_t(1) << 20)) ? band_block_length(n_rows, 40) : n_rows;
+        const int n_tiles = (n_rows + tile_rows - 1) / tile_rows;
+        const size_t tr_bytes = (size_t)tile_rows * (size_t)BW;
+        if (tr.size() < tr_bytes) tr.resize(tr_bytes, 0);
+        if (n_tiles > 1) {
+            const size_t ck_len = (size_t)(n_tiles - 1) * ck_stride;
+            if (ckpt_hf.size() < ck_len) ckpt_hf.resize(ck_len);
+        }
 
-            for (int i = i_lo; i <= i_hi; ++i) {
-                int diff = i - aqp;
-                int jc = atp + ((diff >= 0) ? (diff / step) : ((diff - step + 1) / step));
-                int j0_band = jc - half_band;
-                int jlo = std::max(0, j0_band);
-                int jhi = std::min(Lt - 1, jc + half_band);
-                int cur_slot = i % 5;
+        int prev_jlo[5] = {0, 0, 0, 0, 0}, prev_jhi[5] = {-1, -1, -1, -1, -1};
+        auto reset_ring = [&]() {
+            for (int s_i = 0; s_i < 5; ++s_i) {
+                if (prev_jlo[s_i] <= prev_jhi[s_i]) {
+                    i32* Hs = H_ring.data() + (size_t)s_i * (size_t)Lt;
+                    i32* Fs = F_ring.data() + (size_t)s_i * (size_t)Lt;
+                    std::fill(Hs + prev_jlo[s_i], Hs + prev_jhi[s_i] + 1, 0);
+                    std::fill(Fs + prev_jlo[s_i], Fs + prev_jhi[s_i] + 1, NEG);
+                    prev_jlo[s_i] = 0; prev_jhi[s_i] = -1;
+                }
+            }
+        };
+        auto save_ckpt = [&](i32* sv) {
+            for (int s_i = 0; s_i < 5; ++s_i) {
+                sv[2 * s_i] = prev_jlo[s_i];
+                sv[2 * s_i + 1] = prev_jhi[s_i];
+                if (prev_jlo[s_i] <= prev_jhi[s_i]) {
+                    const size_t off_s = 10 + (size_t)s_i * slot_w;
+                    const size_t cnt_s = (size_t)(prev_jhi[s_i] - prev_jlo[s_i] + 1);
+                    std::copy_n(H_ring.data() + (size_t)s_i * (size_t)Lt + prev_jlo[s_i], cnt_s, sv + off_s);
+                    std::copy_n(F_ring.data() + (size_t)s_i * (size_t)Lt + prev_jlo[s_i], cnt_s, sv + 5 * slot_w + off_s);
+                }
+            }
+        };
+        auto load_ckpt = [&](const i32* sv) {
+            reset_ring();
+            for (int s_i = 0; s_i < 5; ++s_i) {
+                prev_jlo[s_i] = sv[2 * s_i];
+                prev_jhi[s_i] = sv[2 * s_i + 1];
+                if (prev_jlo[s_i] <= prev_jhi[s_i]) {
+                    const size_t off_s = 10 + (size_t)s_i * slot_w;
+                    const size_t cnt_s = (size_t)(prev_jhi[s_i] - prev_jlo[s_i] + 1);
+                    std::copy_n(sv + off_s, cnt_s, H_ring.data() + (size_t)s_i * (size_t)Lt + prev_jlo[s_i]);
+                    std::copy_n(sv + 5 * slot_w + off_s, cnt_s, F_ring.data() + (size_t)s_i * (size_t)Lt + prev_jlo[s_i]);
+                }
+            }
+        };
+        auto run_row_range = [&](int r_start, int r_end, bool record_tr, i32& best_out, int& bi_out, int& bj_out) {
+            for (int i = r_start; i <= r_end; ++i) {
+                const i64 jc = band_center(i, aqp, atp, step);
+                const i64 j0_band = jc - cur_band;
+                const int jlo = (int)std::max<i64>(0, j0_band);
+                const int jhi = (int)std::min<i64>(Lt - 1, jc + cur_band);
+                const int cur_slot = i % 5;
                 i32* Hc = H_ring.data() + (size_t)cur_slot * (size_t)Lt;
                 i32* Fc = F_ring.data() + (size_t)cur_slot * (size_t)Lt;
                 if (prev_jlo[cur_slot] <= prev_jhi[cur_slot]) {
-                    for (int z = prev_jlo[cur_slot]; z <= prev_jhi[cur_slot]; ++z) { Hc[z] = 0; Fc[z] = NEG; }
+                    std::fill(Hc + prev_jlo[cur_slot], Hc + prev_jhi[cur_slot] + 1, 0);
+                    std::fill(Fc + prev_jlo[cur_slot], Fc + prev_jhi[cur_slot] + 1, NEG);
                 }
                 prev_jlo[cur_slot] = jlo; prev_jhi[cur_slot] = jhi;
                 if (jlo > jhi) continue;
 
-                u8 qa = q[i];
+                const u8 qa = q[i];
                 const int8_t* brow = (qa < 20) ? B62_I8[qa] : nullptr;
                 const bool q_stop = (qa == 20);
                 const bool has_step = (i - step >= i_lo);
@@ -1380,7 +1591,8 @@ struct TraceOne {
                 const i32* Fm_step = has_step ? (F_ring.data() + (size_t)((i - step) % 5) * (size_t)Lt) : nullptr;
                 const i32* Hm2 = has_m2 ? (H_ring.data() + (size_t)((i - 2) % 5) * (size_t)Lt) : nullptr;
                 const i32* Hm4 = has_m4 ? (H_ring.data() + (size_t)((i - 4) % 5) * (size_t)Lt) : nullptr;
-                u8* trow = tr.data() + (size_t)(i - i_lo) * (size_t)BW;
+                u8* trow = record_tr ? (tr.data() + (size_t)(i - r_start) * (size_t)BW) : nullptr;
+                if (trow) std::memset(trow, 0, (size_t)BW);
 
                 i32 E = NEG; u8 e_ext = 0;
                 i32 prev_h_step = (has_step && jlo > 0) ? Hm_step[jlo - 1] : 0;
@@ -1388,8 +1600,8 @@ struct TraceOne {
                 i32 prev_h4 = (has_m4 && jlo > 0) ? Hm4[jlo - 1] : 0;
 
                 for (int j = jlo; j <= jhi; ++j) {
-                    u8 ta = t[j];
-                    int sub = (brow && ta < 20) ? (int)brow[ta] : ((q_stop || ta == 20) ? stop_pen : -1);
+                    const u8 ta = t[j];
+                    const int sub = (brow && ta < 20) ? (int)brow[ta] : ((q_stop || ta == 20) ? stop_pen : -1);
                     i32 diag = prev_h_step + sub; u8 d_code = 1;
                     if (Hm2) { i32 d2 = prev_h2 + sub - fs; if (d2 > diag) { diag = d2; d_code = 2; } }
                     if (Hm4) { i32 d4 = prev_h4 + sub - fs; if (d4 > diag) { diag = d4; d_code = 3; } }
@@ -1404,8 +1616,8 @@ struct TraceOne {
                     if (E > h) { h = E; h_code = 4; }
                     if (f_val > h) { h = f_val; h_code = 5; }
                     Hc[j] = h;
-                    trow[j - j0_band] = (u8)(h_code | (e_ext << 3) | (f_ext << 4));
-                    if (h > best) { best = h; bi = i; bj = j; }
+                    if (trow) trow[(size_t)(j - j0_band)] = (u8)(h_code | (e_ext << 3) | (f_ext << 4));
+                    if (h > best_out) { best_out = h; bi_out = i; bj_out = j; }
                     i32 eo = h - go, ee = E - ge;
                     if (ee > eo) { E = ee; e_ext = 1; } else { E = eo; e_ext = 0; }
                     prev_h_step = Hm_step ? Hm_step[j] : 0;
@@ -1413,24 +1625,53 @@ struct TraceOne {
                     prev_h4 = Hm4 ? Hm4[j] : 0;
                 }
             }
+        };
+
+        i32 best = 0; int bi = i_lo, bj = 0;
+        if (n_tiles <= 1) {
+            run_row_range(i_lo, i_hi, true, best, bi, bj);
+        } else {
+            for (int ti_blk = 0; ti_blk < n_tiles; ++ti_blk) {
+                const int rs = i_lo + ti_blk * tile_rows;
+                const int re = std::min(i_hi, rs + tile_rows - 1);
+                run_row_range(rs, re, ti_blk == n_tiles - 1, best, bi, bj);
+                if (ti_blk < n_tiles - 1) save_ckpt(ckpt_hf.data() + (size_t)ti_blk * ck_stride);
+            }
         }
-        if (best <= 0) { for (int z = 0; z < 10; ++z) dst[z] = 0; return; }
+        if (best <= 0) { std::fill_n(dst, 10, 0); return; }
+
         int ci = bi, cj = bj;
         int q_start = ci, t_start = cj;
         int alen = 0, n_id = 0, n_mis = 0, n_go = 0, n_fs = 0;
         int mode = 0;
+        int cur_tile = (n_tiles <= 1) ? 0 : ((ci - i_lo) / tile_rows);
+        int tile_lo = (n_tiles <= 1) ? i_lo : (i_lo + cur_tile * tile_rows);
+        if (n_tiles > 1 && cur_tile < n_tiles - 1) {
+            if (cur_tile == 0) reset_ring();
+            else load_ckpt(ckpt_hf.data() + (size_t)(cur_tile - 1) * ck_stride);
+            i32 dm_b = 0; int dm_i = 0, dm_j = 0;
+            run_row_range(tile_lo, std::min(i_hi, tile_lo + tile_rows - 1), true, dm_b, dm_i, dm_j);
+        }
+
         while (ci >= i_lo && cj >= 0) {
-            int diff = ci - aqp;
-            int jc = atp + ((diff >= 0) ? (diff / step) : ((diff - step + 1) / step));
-            int col = cj - (jc - half_band);
+            if (n_tiles > 1 && ci < tile_lo) {
+                cur_tile = (ci - i_lo) / tile_rows;
+                tile_lo = i_lo + cur_tile * tile_rows;
+                if (cur_tile == 0) reset_ring();
+                else load_ckpt(ckpt_hf.data() + (size_t)(cur_tile - 1) * ck_stride);
+                i32 dm_b = 0; int dm_i = 0, dm_j = 0;
+                run_row_range(tile_lo, std::min(i_hi, tile_lo + tile_rows - 1), true, dm_b, dm_i, dm_j);
+            }
+            const i64 jc = band_center(ci, aqp, atp, step);
+            const i64 col = (i64)cj - (jc - cur_band);
             if (col < 0 || col >= BW) break;
-            u8 code = tr[(size_t)(ci - i_lo) * (size_t)BW + (size_t)col];
+            const u8 code = tr[(size_t)(ci - tile_lo) * (size_t)BW + (size_t)col];
             if (mode == 0) {
-                u8 hc = code & 7u;
+                const u8 hc = code & 7u;
                 if (hc == 0) break;
                 if (hc <= 3) {
                     q_start = ci; t_start = cj; alen++;
-                    u8 qa_c = q[ci], ta_c = t[cj];
+                    const u8 qa_c = q[ci], ta_c = t[cj];
                     if (matched) matched->push_back({ci, ta_c});
                     if (qa_c < 20 && ta_c < 20 && qa_c == ta_c) n_id++;
                     else n_mis++;
@@ -1442,12 +1683,12 @@ struct TraceOne {
                 else { n_go++; mode = 2; }
             } else if (mode == 1) {
                 q_start = ci; t_start = cj; alen++;
-                bool ext = ((code >> 3) & 1u) != 0;
+                const bool ext = ((code >> 3) & 1u) != 0;
                 cj -= 1;
                 if (!ext) mode = 0;
             } else {
                 q_start = ci; t_start = cj; alen++;
-                bool ext = ((code >> 4) & 1u) != 0;
+                const bool ext = ((code >> 4) & 1u) != 0;
                 ci -= step;
                 if (!ext) mode = 0;
             }
@@ -2005,6 +2246,225 @@ __attribute__((target("avx2"))) static void extend_rows(const Row* rows, size_t 
     }
 }
 #endif
+
+#if defined(PARALLAX_X86_RUNTIME_AVX512)
+// The MSB of a nibble is set exactly when XOR has four zero bits:
+// neither the MSB itself nor the carry from adding seven is set.
+// Count only the twelve unprojected letters. Popcount is per 64-bit
+// context, so no lane can borrow evidence from another seed.
+__attribute__((target("avx512f,avx512vpopcntdq"))) static inline u32 context_mask(__m512i target, __m512i keep,
+                                                                                  const u64* p) {
+    const __m512i low = _mm512_set1_epi64(0x7777777777777777ULL);
+    const __m512i words = _mm512_loadu_si512(p);
+    const __m512i x = _mm512_xor_si512(words, target);
+    const __m512i sum = _mm512_add_epi64(_mm512_and_si512(x, low), low);
+    const __m512i eq = _mm512_ternarylogic_epi64(x, sum, keep, 0x02);
+    const __m512i need = _mm512_and_si512(_mm512_maskz_srli_epi64(0xff, words, 16), _mm512_set1_epi64(15));
+    return _mm512_cmpge_epi64_mask(_mm512_popcnt_epi64(eq), need);
+}
+
+template <typename Row, typename Accept, typename Other>
+__attribute__((target("avx512f,avx512vpopcntdq"))) static void
+context_rows(const Row* rows, size_t n, const std::vector<u64>* contexts, const u64* omit, Accept accept,
+             Other other) {
+    for (size_t v = 0; v < n; ++v) {
+        const auto& row = rows[v];
+        if (mark_unknown(row.ctx)) {
+            other(row);
+            continue;
+        }
+        const __m512i target = _mm512_set1_epi64(row.ctx);
+        const __m512i keep = _mm512_set1_epi64(0x8888888888888888ULL & ~omit[row.line]);
+        const auto* words = contexts[row.line].data();
+        for (size_t i = row.lo; i < row.hi; i += 8) {
+            u32 hits = context_mask(target, keep, words + i);
+            while (hits) {
+                const size_t p = i + __builtin_ctz(hits);
+                if (p >= row.hi) break;
+                accept(row, p);
+                hits &= hits - 1;
+            }
+        }
+    }
+}
+
+struct WindowScores {
+    CompactScores compact;
+    alignas(64) u8 distance[64]{};
+    explicit WindowScores(const int8_t b62[1024]) {
+        compact.pack([&](int i, int j) { return b62[32 * i + j]; });
+        for (int i = 0; i < 32; ++i) {
+            distance[i] = 32 + i;
+            distance[32 + i] = 31 - i;
+        }
+    }
+};
+
+// A segment of sixteen signed substitutions has all prefixes in
+// [-64,176]. Adding 64 encodes every one exactly as an unsigned byte.
+// Each half performs two parallel scans; the endpoint drawdown of the
+// first raises the floor in the second. A masked suffix contributes
+// zeros, not new matches. The scalar recurrence takes over if needed.
+__attribute__((target("avx512f,avx512bw,avx512vbmi"))) static int
+walk_window(const u8* q, i64 fq, const u8* t, i64 ft, int forward, int backward, int drop, const int8_t* table,
+            const WindowScores& ws, int& through) {
+    const __m512i x = _mm512_loadu_si512(q + fq - 32);
+    const __m512i y = _mm512_min_epu8(_mm512_loadu_si512(t + ft - 32), _mm512_set1_epi8(21));
+    const __m512i z = ws.compact.lookup(x, y);
+    const u64 live = ((1ULL << std::min(32, forward)) - 1) | (((1ULL << std::min(32, backward)) - 1) << 32);
+    __m512i s = _mm512_maskz_permutexvar_epi8(live, _mm512_load_si512(ws.distance), z);
+    s = _mm512_add_epi8(s, _mm512_bslli_epi128(s, 1));
+    s = _mm512_add_epi8(s, _mm512_bslli_epi128(s, 2));
+    s = _mm512_add_epi8(s, _mm512_bslli_epi128(s, 4));
+    s = _mm512_add_epi8(s, _mm512_bslli_epi128(s, 8));
+    const __m512i bias = _mm512_set1_epi8(64);
+    s = _mm512_add_epi8(s, bias);
+    __m512i m = _mm512_max_epu8(s, bias);
+    m = _mm512_max_epu8(m, _mm512_bslli_epi128(m, 1));
+    m = _mm512_max_epu8(m, _mm512_bslli_epi128(m, 2));
+    m = _mm512_max_epu8(m, _mm512_bslli_epi128(m, 4));
+    m = _mm512_max_epu8(m, _mm512_bslli_epi128(m, 8));
+    const __m512i link = _mm512_set_epi32(0x2f2f2f2f, 0x2f2f2f2f, 0x2f2f2f2f, 0x2f2f2f2f, 0, 0, 0, 0, 0x0f0f0f0f,
+                                          0x0f0f0f0f, 0x0f0f0f0f, 0x0f0f0f0f, 0, 0, 0, 0);
+    const __m512i carry =
+        _mm512_add_epi8(bias, _mm512_maskz_permutexvar_epi8(0xffff0000ffff0000ULL, link, _mm512_sub_epi8(m, s)));
+    m = _mm512_max_epu8(m, carry);
+    const u64 fail = _mm512_cmpgt_epu8_mask(_mm512_sub_epi8(m, s), _mm512_set1_epi8((char)drop));
+    const u32 f = (u32)fail, b = (u32)(fail >> 32);
+    const int fi = __builtin_ctz(f | (1u << 31));
+    const int bi = __builtin_ctz(b | (1u << 31));
+    alignas(64) u8 sums[64], highs[64];
+    _mm512_store_si512(sums, s);
+    _mm512_store_si512(highs, m);
+    int best_f = highs[fi] - 64 + (fi >= 16 ? sums[15] - 64 : 0);
+    int best_b = highs[32 + bi] - 64 + (bi >= 16 ? sums[47] - 64 : 0);
+    const __m512i prev = _mm512_mask_mov_epi8(_mm512_bslli_epi128(m, 1), 0x10001, carry);
+    const u32 improved = (u32)_mm512_cmpgt_epu8_mask(m, prev);
+    const u32 before = (f & (0u - f)) - 1;
+    int peak = (improved & before) ? 32 - __builtin_clz(improved & before) : 0;
+    const __m512i start = _mm512_mask_permutexvar_epi8(bias, 0xffff0000, link, s);
+    const __m512i threshold = _mm512_subs_epu8(_mm512_set1_epi8((char)128), start);
+    const u32 negative = (u32)_mm512_cmplt_epu8_mask(s, threshold);
+    int stop = negative ? __builtin_ctz(negative) : forward;
+    if (!f && forward > 32) {
+        int value = sums[15] + sums[31] - 128;
+        for (int i = 32; i < forward; ++i) {
+            value += table[32 * q[fq + i] + t[ft + i]];
+            if (value > best_f) {
+                best_f = value;
+                peak = i + 1;
+            } else if (best_f - value > drop) break;
+            if (value < 0) stop = std::min(stop, i);
+        }
+    }
+    if (!b && backward > 32) {
+        int value = sums[47] + sums[63] - 128;
+        for (int i = 33; i <= backward; ++i) {
+            value += table[32 * q[fq - i] + t[ft - i]];
+            if (value > best_b) best_b = value;
+            else if (best_b - value > drop) break;
+        }
+    }
+    through = std::min(peak, stop);
+    return best_f + best_b;
+}
+// One necessary condition per key. Use each nibble as a set of four
+// residue classes and OR the sets over all postings. Colliding classes
+// can only add matches. Missing target residues supply all four bits:
+// an observed success contributes at least as much as missing evidence.
+// Hence the union count cannot be below the smallest required number of
+// successes if ANY posting passes. Never admit from this screen: gather
+// the original full contexts for every survivor and check them exactly.
+struct SparseProbe {
+    std::vector<u64> screen;
+    alignas(64) u8 key_index[64], reduce[64], pair_index[64], successor[64];
+    template <class Range> void build(const Range* ranges, const std::vector<u64>& contexts) {
+        screen.resize(keys);
+        for (u32 k = 0; k < keys; ++k) {
+            const auto v = ranges[k];
+            u64 need = 15, patterns = 0;
+            for (u32 i = v.first; i < v.second; ++i) {
+                const u64 w = contexts[i];
+                need = std::min<u64>(need, w >> 16 & 15);
+                for (int b = 0; b < 64; b += 4) patterns |= 1ull << (b + ((w >> b) & 3));
+            }
+            screen[k] = (patterns & ~(15ull << 16)) | (need << 16);
+        }
+        for (int i = 0; i < 64; ++i) {
+            const int col = i % 4;
+            // First projected tuple: p[0], p[1], p[2], p[4]. Four
+            // preceding letters belong to the full 16-letter context.
+            key_index[i] = 4 + i / 4 + (col == 0 ? 0 : lines[0][col - 1]);
+            successor[i] = (u8)(i + 1);
+            reduce[i] = (u8)(i < 20 ? AA_TO_R11_20[i] : 15);
+            pair_index[i] = (u8)((i / 8) + 2 * (i % 8));
+        }
+    }
+    template <int tile, class Range, class Probe>
+    __attribute__((target("avx512f,avx512bw,avx512vbmi,avx512vpopcntdq"))) size_t
+    probe(const u8* t, int n, int base, int last, const Range* ranges, u64 omit, Probe* out) const {
+        const int len = last - base;
+        u8 padded[tile + 32];
+        const int left = std::min(4, base);
+        const int right = (int)std::min<i64>(n - base, len + 11);
+        std::fill_n(padded, 4 - left, 21);
+        std::memcpy(padded + 4 - left, t + base - left, right + left);
+        std::fill(padded + 4 + right, padded + tile + 32, 21);
+        const __m512i indices = _mm512_load_si512(key_index);
+        const __m512i reduced = _mm512_load_si512(reduce);
+        const __m512i pairs = _mm512_load_si512(pair_index);
+        const __m512i step = _mm512_set1_epi8(8);
+        const __m512i keep = _mm512_set1_epi64(~omit);
+        const __m512i hot = _mm512_set1_epi32(0x08040201);
+        const __m512i zero = _mm512_setzero_si512();
+        size_t tail = 0;
+        for (int d = 0; d < len; d += 16) {
+            const __m512i aa =
+                _mm512_min_epu8(_mm512_maskz_loadu_epi8(UINT32_MAX, padded + d), _mm512_set1_epi8(21));
+            const __m512i parts = _mm512_permutexvar_epi8(indices, _mm512_min_epu8(aa, _mm512_set1_epi8(19)));
+            // Multiply-add adjacent letters as base-20 digits, then join
+            // the pairs as base-400 digits to form 16 independent indices.
+            const __m512i two = _mm512_maddubs_epi16(parts, _mm512_set1_epi16((1 << 8) + 20));
+            const __m512i k = _mm512_madd_epi16(two, _mm512_set1_epi32((1 << 16) + 20 * 20));
+            const __m512i r = _mm512_permutexvar_epi8(aa, reduced);
+            const __m512i next = _mm512_load_si512(successor);
+            const __m512i h =
+                _mm512_mask_mov_epi8(_mm512_permutexvar_epi8(r, hot),
+                                     _mm512_cmpeq_epi8_mask(r, _mm512_set1_epi8(15)), _mm512_set1_epi8(15));
+            const __m512i both = _mm512_or_si512(h, _mm512_slli_epi16(_mm512_permutexvar_epi8(next, h), 4));
+            const __m512i ctx[2] = {_mm512_permutexvar_epi8(pairs, both),
+                                    _mm512_permutexvar_epi8(_mm512_add_epi8(pairs, step), both)};
+            const __m256i key[2] = {_mm512_maskz_extracti64x4_epi64(15, k, 0),
+                                    _mm512_maskz_extracti64x4_epi64(15, k, 1)};
+            alignas(64) u64 words[16];
+            alignas(64) u32 ids[16];
+            u32 match = 0;
+            for (int half = 0; half < 2; ++half) {
+                const __m512i q = _mm512_mask_i32gather_epi64(zero, 255, key[half], screen.data(), 8);
+                const __m512i eq = _mm512_ternarylogic_epi64(ctx[half], q, keep, 0x80);
+                const __m512i need = _mm512_and_si512(_mm512_maskz_srli_epi64(255, q, 16), _mm512_set1_epi64(15));
+                match |= u32(_mm512_cmpge_epi64_mask(_mm512_popcnt_epi64(eq), need)) << (8 * half);
+            }
+            if (!match) continue;
+            const __m512i exact = _mm512_or_si512(r, _mm512_slli_epi16(_mm512_permutexvar_epi8(next, r), 4));
+            _mm512_store_si512(words, _mm512_permutexvar_epi8(pairs, exact));
+            _mm512_store_si512(words + 8, _mm512_permutexvar_epi8(_mm512_add_epi8(pairs, step), exact));
+            _mm512_store_si512(ids, k);
+            while (match) {
+                const int i = __builtin_ctz(match);
+                if (i >= len - d) break;
+                match &= match - 1;
+                const u64 ctxword = words[i];
+                if (mark_unknown(ctxword) & omit) continue;
+                const auto range = ranges[ids[i]];
+                if (range.first != range.second)
+                    out[tail++] = {ctxword, (u32)(base + d + i), 0, range.first, range.second};
+            }
+        }
+        return tail;
+    }
+};
+#endif
 // The six non-leading projections are two families of shifted triples.
 // A=(0,1,3): append j+7 or prepend j-2 or j-3.
 // B=(0,4,5): append j+7 or prepend j-1 or j-2.
@@ -2028,6 +2488,100 @@ struct TripleSets {
             if(has(5)) b[head]|=1ull<<s3;
         }
     }
+#if defined(PARALLAX_X86_RUNTIME_AVX512)
+    struct Layout {
+        alignas(64) u8 tri_a[64]{}, tri_b[64]{}, r11[64]{};
+        Layout() {
+            for (int i = 0; i < 64; ++i) {
+                const int j = i / 4;
+                tri_a[i] = j + (i % 4 == 0 ? 0 : i % 4 == 1 ? 1 : 3);
+                tri_b[i] = j + (i % 4 == 0 ? 0 : i % 4 == 1 ? 4 : 5);
+                r11[i] = (u8)(i < 20 ? AA_TO_R11_20[i] : 15);
+            }
+        }
+    } layout;
+    // A triple at k can start a tuple or finish one at k-1, k-2 or k-3.
+    // Shift the resulting masks to their original anchors, then probe only
+    // those positions. The three look-ahead rows cover tile boundaries.
+    template <int tile, class Range, class Probe>
+    __attribute__((target("avx512f,avx512bw,avx512vbmi"))) size_t probe_all(const u8* t, int n, int base, int last,
+                                                                            const Range* range, Probe* out) const {
+        constexpr int prefix = 4;
+        const int len = last - base;
+        u8 buf[tile + 64];
+        u8* p = buf + prefix;
+        const int back = std::min(base, prefix), ahead = std::min(len + 11, n - base);
+        std::fill(buf, p - back, 20);
+        std::memcpy(p - back, t + base - back, back + ahead);
+        for (int k = -back; k < ahead; ++k) if (p[k] > 20) p[k] = 20;
+        std::fill(p + ahead, buf + tile + 64, 20);
+        const __m512i cols_a = _mm512_load_si512(layout.tri_a);
+        const __m512i cols_b = _mm512_load_si512(layout.tri_b);
+        const __m512i reduce = _mm512_load_si512(layout.r11);
+        const __m512i zero = _mm512_setzero_si512();
+        const __m512i one = _mm512_set1_epi64(1);
+        const __m512i m1 = _mm512_set1_epi32(0x10100 + radix);
+        const __m512i m2 = _mm512_set1_epi32(0x10000 + radix);
+        const __m512i bound = _mm512_set1_epi8(20);
+        size_t tail = 0;
+        unsigned carry = 0;
+        for (int d = 0; d < len + 3; d += 16) {
+            const __m512i v = _mm512_min_epu8(_mm512_maskz_loadu_epi8(UINT32_MAX, p + d), bound);
+            const __m512i u = _mm512_madd_epi16(_mm512_maddubs_epi16(_mm512_permutexvar_epi8(cols_a, v), m1), m2);
+            const __m512i w = _mm512_madd_epi16(_mm512_maddubs_epi16(_mm512_permutexvar_epi8(cols_b, v), m1), m2);
+            const __m256i uk[2] = {_mm512_maskz_extracti64x4_epi64(15, u, 0),
+                                   _mm512_maskz_extracti64x4_epi64(15, u, 1)};
+            const __m256i wk[2] = {_mm512_maskz_extracti64x4_epi64(15, w, 0),
+                                   _mm512_maskz_extracti64x4_epi64(15, w, 1)};
+            unsigned yes = carry;
+            for (int part = 0; part < 2; ++part) {
+                const __m512i va = _mm512_mask_i32gather_epi64(zero, 255, uk[part], a.data(), 8);
+                const __m512i vb = _mm512_mask_i32gather_epi64(zero, 255, wk[part], b.data(), 8);
+                const u8* anchor = p + d + part * 8;
+                const __m512i m7 = _mm512_sllv_epi64(
+                    one, _mm512_maskz_cvtepu8_epi64(255, _mm_loadl_epi64((const __m128i*)(anchor + 7))));
+                const __m512i n1 = _mm512_sllv_epi64(
+                    _mm512_set1_epi64(1ULL << radix),
+                    _mm512_maskz_cvtepu8_epi64(255, _mm_loadl_epi64((const __m128i*)(anchor - 1))));
+                const __m512i n2 = _mm512_sllv_epi64(
+                    _mm512_set1_epi64(1ULL << radix),
+                    _mm512_maskz_cvtepu8_epi64(255, _mm_loadl_epi64((const __m128i*)(anchor - 2))));
+                const __m512i n3 = _mm512_sllv_epi64(
+                    _mm512_set1_epi64(1ULL << (2 * radix)),
+                    _mm512_maskz_cvtepu8_epi64(255, _mm_loadl_epi64((const __m128i*)(anchor - 3))));
+                const u32 append = _mm512_test_epi64_mask(m7, _mm512_or_si512(va, vb));
+                const u32 push1 = _mm512_test_epi64_mask(n1, vb);
+                const u32 push2 =
+                    _mm512_test_epi64_mask(n2, _mm512_or_si512(va, _mm512_maskz_srli_epi64(255, vb, radix)));
+                const u32 push3 = _mm512_test_epi64_mask(n3, va);
+                yes |= ((append << 3) | (push1 << 2) | (push2 << 1) | push3) << (8 * part);
+            }
+            if (!d) yes &= ~7u;
+            carry = yes >> 16;
+            yes &= 65535u;
+            while (yes) {
+                const int j = d + (int)__builtin_ctz(yes) - 3;
+                if (j >= len) break;
+                yes &= yes - 1;
+                const u8* key = p + j;
+                const __m512i x = _mm512_min_epu8(_mm512_maskz_loadu_epi8(65535, key - 4), bound);
+                const __m512i symbols = _mm512_permutexvar_epi8(x, reduce);
+                const __m128i low = _mm512_maskz_extracti32x4_epi32(15, symbols, 0);
+                const __m128i pairs = _mm_maddubs_epi16(low, _mm_set1_epi16(0x1001));
+                const u64 word = (u64)_mm_cvtsi128_si64(_mm_packus_epi16(pairs, pairs));
+                for (int sh = 1; sh < 7; ++sh) {
+                    const auto* l = lines[sh];
+                    const u32 id = key4(key, l[0], l[1], l[2]);
+                    if (id == keys) continue;
+                    const auto v = range[(sh - 1) * keys + id];
+                    out[tail] = {word, (u32)(j + base), u32(sh - 1), v.first, v.second};
+                    tail += v.first != v.second;
+                }
+            }
+        }
+        return tail;
+    }
+#endif
     template<int tile> void probe(const u8* t, int left, int len, u8* flags) const {
         u8 p[tile+7];
         int size=std::min(left,len+7);
@@ -2046,6 +2600,58 @@ struct TripleSets {
     }
 };
 } // namespace projective
+
+// First radix digit scatters (fingerprint, row) to contiguous memory;
+// the remaining digits are comparison-sorted within independent buckets.
+// Identical hashes use physical row order here. The caller compares actual
+// sequence bytes and labels before assigning any tie rank or copy group.
+extern "C" void fast_cpu_fingerprint_order(i64 n, const u64* codes, i64* order) {
+    if (n <= 0) return;
+    constexpr int radix = 256;
+    struct Item {
+        u64 key;
+        i64 row;
+    };
+    std::vector<Item> items((size_t)n);
+    int slices = 1;
+#ifdef _OPENMP
+    slices = omp_get_max_threads();
+#endif
+    std::vector<i64> count((size_t)slices * radix, 0);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+    for (int k = 0; k < slices; ++k) {
+        auto h = count.data() + k * radix;
+        for (i64 i = n * k / slices; i < n * (k + 1) / slices; ++i) ++h[codes[i] >> 56];
+    }
+    i64 start[radix + 1]{};
+    for (int b = 0; b < radix; ++b) {
+        i64 pos = start[b];
+        for (int k = 0; k < slices; ++k) {
+            auto& x = count[k * radix + b];
+            const i64 total = x;
+            x = pos;
+            pos += total;
+        }
+        start[b + 1] = pos;
+    }
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+    for (int k = 0; k < slices; ++k) {
+        auto h = count.data() + k * radix;
+        for (i64 i = n * k / slices; i < n * (k + 1) / slices; ++i) items[h[codes[i] >> 56]++] = {codes[i], i};
+    }
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 1)
+#endif
+    for (int b = 0; b < radix; ++b) {
+        std::sort(items.begin() + start[b], items.begin() + start[b + 1],
+                  [](Item x, Item y) { return x.key != y.key ? x.key < y.key : x.row < y.row; });
+        for (i64 i = start[b]; i < start[b + 1]; ++i) order[i] = items[i].row;
+    }
+}
 
 // Stable sequence fingerprints used only to order ties between equal
 // ungapped scores. Equal fingerprints are disambiguated by the caller.
@@ -2068,7 +2674,8 @@ extern "C" i64 fast_cpu_prefilter_evidence(i64 Nq, const i64* q_offsets, const u
                                             double ungapped_rate, const double* assoc, double survival,
                                             i32* out_t_idx, i16* out_scores, i32* out_qpos, i32* out_tpos,
                                             i32* out_counts, double penalty, const i32* floor, i64 capacity,
-                                            i32* panel, const i32* previous) {
+                                            i32* panel, const i32* previous,
+                                            i32* out_dmin = nullptr, i32* out_dmax = nullptr) {
     using namespace projective;
     if (Nq <= 0 || Nt <= 0 || top_k <= 0) {
         if (out_counts && Nq > 0)
@@ -2140,6 +2747,8 @@ extern "C" i64 fast_cpu_prefilter_evidence(i64 Nq, const i64* q_offsets, const u
         i16 score;
         i32 q_pos;
         i32 t_pos;
+        i32 d_min;
+        i32 d_max;
     };
     auto cmp_cand = [tie](const Cand& a, const Cand& b) {
         if (a.score != b.score)
@@ -2175,6 +2784,7 @@ extern "C" i64 fast_cpu_prefilter_evidence(i64 Nq, const i64* q_offsets, const u
     struct Law {
         double gain[20], lattice[91], expected, attainable;
         u8 gate[13][13];
+        u16 stair[92];
         int rank(double v) const { return (int)(std::lower_bound(lattice, lattice + 91, v) - lattice); }
     };
     std::vector<Law> laws(Nf);
@@ -2219,6 +2829,23 @@ extern "C" i64 fast_cpu_prefilter_evidence(i64 Nq, const i64* q_offsets, const u
         for (int m = 0; m <= 12; ++m)
             for (int h = 0; h <= 12 - m; ++h)
                 law.gate[m][h] = (u8)law.rank(l1 * h + l0 * (12 - m - h));
+        // A query's evidence boundary is a staircase. At fixed h the
+        // score does not decrease when a failure is removed. Removing
+        // a success instead cannot increase it. Thus the first passing
+        // h stays fixed or falls by one for each added missing letter.
+        // This includes the one-past-end value for an impossible match.
+        for (int rk = 0; rk <= 91; ++rk) {
+            int h = 0;
+            while (h <= 12 && law.gate[0][h] < rk) ++h;
+            u16 state = (u16)h;
+            for (int m = 1; m <= 12; ++m) {
+                if (h && (h > 13 - m || law.gate[m][h - 1] >= rk)) {
+                    --h;
+                    state |= u16(1) << (m + 3);
+                }
+            }
+            law.stair[rk] = state;
+        }
     }
     std::vector<double> prior(tot_f_aa, 0.);
     std::vector<i32> orf_span((first_shape < 0 && n_fr == 3) ? (size_t)tot_f_aa : 0u, 0);
@@ -2330,9 +2957,16 @@ extern "C" i64 fast_cpu_prefilter_evidence(i64 Nq, const i64* q_offsets, const u
     }
 
     constexpr int N_BINS = 64;
-    struct Info {
-        u32 fi, pos;
-    };
+    // Encode both coordinates in a word when possible. Otherwise use the
+    // flat address and invert the frame boundaries, also for translated data.
+    const u32 shift = bit_width_u32((u32)std::max(0, max_flen - 1));
+    const u32 posmask = (u32)((1ull << shift) - 1);
+    const bool direct_pos = shift + bit_width_u32((u32)(Nf - 1)) <= 32;
+    std::vector<u32> owner;
+    if (!direct_pos) {
+        owner.resize(tot_f_aa);
+        for (i64 i = 0; i < Nf; ++i) std::fill(owner.begin() + f_off[i], owner.begin() + f_off[i + 1], (u32)i);
+    }
     struct Probe {
         u64 ctx;
         u32 j, line;
@@ -2352,11 +2986,13 @@ extern "C" i64 fast_cpu_prefilter_evidence(i64 Nq, const i64* q_offsets, const u
     const int worst_loss = -min_b62;
     const bool cover = xdrop >= worst_loss * (longest - 4);
     struct SpanHit { i32 target = -1, diagonal = 0, through = -1; };
+    struct SeedCoord { u32 qi; i32 fp, tp; };
     struct ThrWork {
         std::vector<SpanHit> covers;
-        std::vector<i32> seen_t, best_qp, best_tp;
+        std::vector<i32> seen_t, best_qp, best_tp, min_d, max_d;
         std::vector<i16> best_s;
         std::vector<u32> touched;
+        std::vector<SeedCoord> target_seeds;
         std::vector<Probe> rows;
         std::vector<std::pair<u32, Cand>> bins[N_BINS];
     };
@@ -2367,6 +3003,8 @@ extern "C" i64 fast_cpu_prefilter_evidence(i64 Nq, const i64* q_offsets, const u
         s.best_s.resize(Nq);
         s.best_qp.resize(Nq);
         s.best_tp.resize(Nq);
+        s.min_d.resize(Nq);
+        s.max_d.resize(Nq);
     }
     std::vector<u64> qwords(tot_f_aa);
 #ifdef _OPENMP
@@ -2387,19 +3025,28 @@ extern "C" i64 fast_cpu_prefilter_evidence(i64 Nq, const i64* q_offsets, const u
 #if defined(PARALLAX_X86_RUNTIME_AVX2)
     const bool wide_probes = cpu_supports_avx2_runtime();
 #endif
+#if defined(PARALLAX_X86_RUNTIME_AVX512)
+    const WindowScores ws(b62_32);
+    const bool permute = wide_probes && has_byte_permute();
+    // When cover is valid the forced part of every seed fits within
+    // the drawdown tolerance. The vector stop thus includes that part.
+    const bool use_window = permute && cover && xdrop <= UINT8_MAX;
+    const bool count_probes =
+        wide_probes && __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512vpopcntdq");
+#endif
     // Target length opportunities are global; partitioning the same
     // index must not affect any projection, even at an exact threshold.
     const double* rem = target_starts;
-    // All requested projections address the same target. Pack their posting
-    // lists once and traverse every target only once. The score/tie maximum
-    // over a target commutes with this change in enumeration order.
+    // Build each posting list once. All projections address the same
+    // physical targets; reductions take the largest score and, at equality,
+    // the lexicographically first (query, target) anchor.
     constexpr int line_count = sizeof(lines) / sizeof(lines[0]);
     const int begin = std::clamp(std::abs(first_shape), 0, line_count);
     const bool require_expected = (first_shape > 0);
     const int finish = std::clamp(n_shapes, 1, line_count);
     using Span = std::pair<u32, u32>;
     std::vector<Span> runs((size_t)(finish - std::min(begin, finish)) * keys);
-    std::vector<Info> tables[line_count];
+    std::vector<u32> tables[line_count];
     std::vector<u64> contexts[line_count];
     u64 omit[line_count]{};
     u32 holes_by_line[line_count]{};
@@ -2453,18 +3100,29 @@ extern "C" i64 fast_cpu_prefilter_evidence(i64 Nq, const i64* q_offsets, const u
         }
         holes_by_line[line] = hole_cnt;
         hot.resize(total);
-        // The final four-lane load may read three unused words.
-        contexts[line].resize((size_t)total + 3);
+        // The final eight-lane load may read seven unused words.
+        contexts[line].resize((size_t)total + 7);
         each([&](u32 key, u32 r, u32 i, u64 ctx, double target, int valid) {
             const Law& law = laws[r];
-            u32 rk = law.rank(target), h = 0;
-            while ((int)h <= valid && law.gate[12 - valid][h] < rk) ++h;
-            const u64 tag = (u64(h) << 16) | (u64(rk & 15) << sb) | (u64(rk >> 4) << sc2);
+            const u32 code = law.stair[law.rank(target)];
+            const u32 missing = 12 - valid;
+            const u32 steps = code >> 4;
+            const u32 h = (code & 15) - (u32)__builtin_popcount(steps & ((1u << missing) - 1));
+            const u32 tail = steps >> missing;
+            const u64 tag =
+                (u64(h) << 16) | (u64(tail & 15) << sb) | (u64((tail >> 4) & 15) << sc2) | (u64(tail >> 8) << sd);
             const u32 position = ranges[key].second++;
             contexts[line][position] = (ctx & ~omit[line]) | tag;
-            hot[position] = {r, i};
+            hot[position] = direct_pos ? ((r << shift) | i) : (u32)(f_off[r] + i);
         });
     }
+#if defined(PARALLAX_X86_RUNTIME_AVX512)
+    SparseProbe direct;
+    // A single direct probe replaces the per-posting loop when the
+    // packed list occupies at most one screen word per possible key.
+    if (permute && count_probes && begin == 0 && finish == 1 && tables[0].size() <= keys)
+        direct.build(runs.data(), contexts[0]);
+#endif
     TripleSets triples;
     if (begin == 1 && finish == line_count) {
         // Cost model only: estimate empty windows under independent uniform
@@ -2482,10 +3140,16 @@ extern "C" i64 fast_cpu_prefilter_evidence(i64 Nq, const i64* q_offsets, const u
     }
     {
         constexpr i64 T_CHUNK = 32768;
-        for (i64 t_lo = 0; t_lo < Nt; t_lo += T_CHUNK) {
+        // The six remaining lines form three pairs, intersecting the
+        // direct line at 1, 2 or 4. For dense postings stream one family
+        // at a time to keep its contexts and frame offsets cache-resident.
+        // The sparse triple lookup shares a window over all six instead.
+        constexpr int group_size = (line_count - 1) / (sizeof(lines[0]) / sizeof(lines[0][0]));
+        const int part = (triples.a.empty() && begin == 1 && finish == line_count) ? group_size : line_count;
+        int pass = begin;
+        for (i64 t_lo = 0; t_lo < Nt;) {
             i64 t_hi = std::min(Nt, t_lo + T_CHUNK);
-            // One winner per query and target. Bound temporary bins even
-            // when every query matches every target in a dense family.
+            // Reuse one bounded set of bins for every projection group.
             const bool limited = previous || Nq * (t_hi - t_lo) > capacity;
             std::atomic<i64> room{capacity};
             for (auto& tw : twork)
@@ -2503,6 +3167,7 @@ extern "C" i64 fast_cpu_prefilter_evidence(i64 Nq, const i64* q_offsets, const u
                 auto& rows = tw.rows;
                 auto& touched = tw.touched;
                 std::fill(tw.seen_t.begin(), tw.seen_t.end(), -1);
+                std::fill(tw.covers.begin(), tw.covers.end(), SpanHit{});
 #ifdef _OPENMP
 #pragma omp for schedule(dynamic, 16)
 #endif
@@ -2515,6 +3180,7 @@ extern "C" i64 fast_cpu_prefilter_evidence(i64 Nq, const i64* q_offsets, const u
                     if (n < 5)
                         continue;
                     touched.clear();
+                    tw.target_seeds.clear();
                     u64 ctx = ctx_first(t, n, 15);
                     // Bound the scratch footprint also for a single very long target.
                     const int tile = 256;
@@ -2523,49 +3189,59 @@ extern "C" i64 fast_cpu_prefilter_evidence(i64 Nq, const i64* q_offsets, const u
                         size_t tail = 0;
                         if (rows.size() < (size_t)tile * line_count) rows.resize((size_t)tile * line_count);
                         u8 flags[tile];
-                        if(!triples.a.empty()) triples.probe<tile>(t+base,n-base,last-base,flags);
-                        for (int j = base; j < last; ++j) {
-                            ctx = ctx_roll(ctx, t, (i64)j + 11, n, 15);
-                            if (!triples.a.empty() && !flags[j-base]) continue;
-                            const u8* p = t + j;
-                            auto push = [&](u32 b, u32 key) {
-                                const u32 k = b * keys + key;
-                                const auto& range = runs[k];
-                                if (!contexts[b].empty()) __builtin_prefetch(contexts[b].data() + range.first);
-                                rows[tail] = {ctx, (u32)j, b, range.first, range.second};
-                                tail += (range.first != range.second);
-                            };
-                            if (begin == 1 && finish == line_count && n - j >= 8 &&
-                                !(mark_unknown(ctx) & 0x0000888888880000ULL)) {
-                                // All eight positions are canonical. Share products
-                                // across the six lines of this target window.
-                                const u32 x = p[0] * 8000;
-                                const u32 y = x + p[1] * 400;
-                                const u32 z = x + p[2] * 400;
-                                push(0, y + p[3] * 20 + p[7]);
-                                push(1, y + p[5] * 20 + p[6]);
-                                push(2, z + p[3] * 20 + p[5]);
-                                push(3, z + p[6] * 20 + p[7]);
-                                push(4, x + p[3] * 400 + p[4] * 20 + p[6]);
-                                push(5, x + p[4] * 400 + p[5] * 20 + p[7]);
-                            } else if (begin == 0 && finish == 1) {
-                                const u32 key = key4(p, 1, 2, 4);
-                                if (key != keys) push(0, key);
-                            } else {
-                                for (int sh = begin; sh < finish; ++sh) {
-                                    if (n - j <= lines[sh][2]) continue;
-                                    const u32 key = key4(p, lines[sh][0], lines[sh][1], lines[sh][2]);
-                                    if (key != keys) push(sh - begin, key);
+#if defined(PARALLAX_X86_RUNTIME_AVX512)
+                        if (permute && !triples.a.empty()) {
+                            tail = triples.probe_all<tile>(t, n, base, last, runs.data(), rows.data());
+                        } else if (!direct.screen.empty()) {
+                            tail = direct.probe<tile>(t, n, base, last, runs.data(), omit[0], rows.data());
+                        } else
+#endif
+                        {
+                            if (!triples.a.empty()) triples.probe<tile>(t + base, n - base, last - base, flags);
+                            for (int j = base; j < last; ++j) {
+                                ctx = ctx_roll(ctx, t, (i64)j + 11, n, 15);
+                                if (!triples.a.empty() && !flags[j - base]) continue;
+                                const u8* p = t + j;
+                                auto push = [&](u32 b, u32 key) {
+                                    const u32 k = b * keys + key;
+                                    const auto& range = runs[k];
+                                    if (!contexts[b].empty()) __builtin_prefetch(contexts[b].data() + range.first);
+                                    rows[tail] = {ctx, (u32)j, b, range.first, range.second};
+                                    tail += (range.first != range.second);
+                                };
+                                if (part == line_count && begin == 1 && finish == line_count && n - j >= 8 &&
+                                    !(mark_unknown(ctx) & 0x0000888888880000ULL)) {
+                                    // All eight positions are canonical. Share products
+                                    // across the six lines of this target window.
+                                    const u32 x = p[0] * 8000;
+                                    const u32 y = x + p[1] * 400;
+                                    const u32 z = x + p[2] * 400;
+                                    push(0, y + p[3] * 20 + p[7]);
+                                    push(1, y + p[5] * 20 + p[6]);
+                                    push(2, z + p[3] * 20 + p[5]);
+                                    push(3, z + p[6] * 20 + p[7]);
+                                    push(4, x + p[3] * 400 + p[4] * 20 + p[6]);
+                                    push(5, x + p[4] * 400 + p[5] * 20 + p[7]);
+                                } else if (begin == 0 && finish == 1) {
+                                    const u32 key = key4(p, 1, 2, 4);
+                                    if (key != keys) push(0, key);
+                                } else {
+                                    for (int sh = pass; sh < std::min(pass + part, finish); ++sh) {
+                                        if (n - j <= lines[sh][2]) continue;
+                                        const u32 key = key4(p, lines[sh][0], lines[sh][1], lines[sh][2]);
+                                        if (key != keys) push(sh - begin, key);
+                                    }
                                 }
                             }
                         }
                         base = last;
-                        auto accept = [&](const Probe& row, size_t k) {
+                        auto apply = [&](const Probe& row, size_t k) {
                             const u32 j = row.j;
                             const auto v = tables[row.line][k];
                             const int c = lines[begin + row.line][2];
-                            u32 fi = v.fi, qi = n_fr == 1 ? fi : fi / 3;
-                            int fp = (int)v.pos;
+                            const u32 fi = direct_pos ? v >> shift : owner[v];
+                            const u32 qi = n_fr == 1 ? fi : fi / 3;
+                            const int fp = direct_pos ? (int)(v & posmask) : (int)(v - f_off[fi]);
                             auto& memo = tw.covers[fi];
                             const int diag = fp - (int)j;
                             if (cover && memo.target == ti && memo.diagonal == diag && memo.through >= (int)j)
@@ -2575,12 +3251,27 @@ extern "C" i64 fast_cpu_prefilter_evidence(i64 Nq, const i64* q_offsets, const u
                             int end_tp;
                             memo.target = (int)ti;
                             memo.diagonal = diag;
-                            int sc = ungapped_xdrop_s1_end(
-                                p, fl, fp, t, n, j, c + 1, xdrop, b62_32, end_tp, cover ? &memo.through : nullptr);
-                            if (sc < kth_thr[qi])
+                            int sc;
+#if defined(PARALLAX_X86_RUNTIME_AVX512)
+                            const i64 q_at = f_off[fi] + fp, t_at = t_offsets[ti] + j;
+                            if (use_window && q_at >= 32 && t_at >= 32 && tot_f_aa - q_at >= 32 &&
+                                t_offsets[Nt] - t_at >= 32) {
+                                sc = walk_window(f_aa.data(), q_at, t_aa_flat, t_at, std::min(fl - fp, n - (int)j),
+                                                 std::min(fp, (int)j), xdrop, b62_32, ws, memo.through);
+                                memo.through += (int)j;
+                            } else
+#endif
+                                sc = ungapped_xdrop_s1_end(p, fl, fp, t, n, j, c + 1, xdrop, b62_32, end_tp,
+                                                           cover ? &memo.through : nullptr);
+                            if (sc < min_ungap)
                                 return;
+                            tw.target_seeds.push_back({qi, (i32)fp, (i32)j});
                             i16 s = (i16)std::min(32767, sc);
-                            if (s == kth_thr[qi] && tie[ti] > kth_tie[qi]) return;
+                            if (part >= finish - begin) {
+                                if (sc < kth_thr[qi])
+                                    return;
+                                if (s == kth_thr[qi] && tie[ti] > kth_tie[qi]) return;
+                            }
                             int qp = fp * n_fr + (int)(fi % n_fr);
                             if (tw.seen_t[qi] != ti) {
                                 tw.seen_t[qi] = (i32)ti;
@@ -2594,10 +3285,31 @@ extern "C" i64 fast_cpu_prefilter_evidence(i64 Nq, const i64* q_offsets, const u
                             tw.best_qp[qi] = qp;
                             tw.best_tp[qi] = (i32)j;
                         };
+                        // Stage the positions whose context passed, then
+                        // consume them in the same order. One tile of scratch
+                        // is enough even for unbounded posting runs: flush
+                        // before reusing a slot. The diagonal memo sees the
+                        // same anchors as in an immediate extension.
+                        struct Pending {
+                            u32 row, offset;
+                        };
+                        Pending pending[tile * line_count];
+                        size_t count = 0;
+                        auto flush = [&] {
+                            for (size_t v = 0; v < count; ++v) {
+                                const auto hit = pending[v];
+                                apply(rows[hit.row], hit.offset);
+                            }
+                            count = 0;
+                        };
+                        auto accept = [&](const Probe& row, size_t k) {
+                            __builtin_prefetch(tables[row.line].data() + k);
+                            pending[count++] = {(u32)(&row - rows.data()), (u32)k};
+                            if (count == tile * line_count) flush();
+                        };
                         auto scalar = [&](const Probe& row) {
                             const u32 line = row.line;
                             const Span range{row.lo, row.hi};
-                            const auto& hot = tables[line];
                             const auto& words = contexts[line];
                             const auto* shape = lines[begin + line];
                             const u64 mask = mark_unknown(row.ctx);
@@ -2610,23 +3322,34 @@ extern "C" i64 fast_cpu_prefilter_evidence(i64 Nq, const i64* q_offsets, const u
                                 }
                             } else {
                                 const int sb = 4 * (4 + shape[0]), sc2 = 4 * (4 + shape[1]);
+                                const int sd = 4 * (4 + shape[2]);
                                 for (u32 i = range.first; i < range.second; ++i) {
                                     const u64 word = words[i];
                                     const int eq = tally(mark_equal((word ^ row.ctx) | omit[line]));
-                                    const int missing = tally(mask | (mark_unknown(word) & ~omit[line]));
-                                    const u32 need = (u32)(((word >> sb) & 15) | (((word >> sc2) & 15) << 4));
-                                    if (laws[hot[i].fi].gate[missing][eq] >= need)
-                                        accept(row, i);
+                                    const int extra = tally(mask & ~mark_unknown(word));
+                                    const u32 steps = (u32)(((word >> sb) & 15) | (((word >> sc2) & 15) << 4) |
+                                                            (((word >> sd) & 15) << 8));
+                                    const int drop = __builtin_popcount(steps & ((1u << extra) - 1));
+                                    if (eq + drop >= (int)((word >> 16) & 15)) accept(row, i);
                                 }
                             }
                         };
+#if defined(PARALLAX_X86_RUNTIME_AVX512)
+                        if (count_probes) {
+                            context_rows(rows.data(), tail, contexts, omit, accept, scalar);
+                            flush();
+                            continue;
+                        }
+#endif
 #if defined(PARALLAX_X86_RUNTIME_AVX2)
                         if (wide_probes) {
                             extend_rows(rows.data(), tail, contexts, omit, accept, scalar);
+                            flush();
                             continue;
                         }
 #endif
                         for (size_t v = 0; v < tail; ++v) scalar(rows[v]);
+                        flush();
                     }
                     if (touched.empty()) continue;
                     i64 added = (i64)touched.size();
@@ -2637,10 +3360,27 @@ extern "C" i64 fast_cpu_prefilter_evidence(i64 Nq, const i64* q_offsets, const u
                     // The minimum tie rank dominates every copy, so pruning
                     // before expansion cannot hide an eligible physical row.
                     for (u32 qi : touched) {
+                        const i32 b_fp = tw.best_qp[qi] / n_fr;
+                        const i32 b_tp = tw.best_tp[qi];
+                        const i32 d_anc = b_tp - b_fp;
+                        tw.min_d[qi] = d_anc;
+                        tw.max_d[qi] = d_anc;
+                    }
+                    for (const auto& sh_c : tw.target_seeds) {
+                        if (tw.seen_t[sh_c.qi] != (i32)ti) continue;
+                        const i32 b_fp = tw.best_qp[sh_c.qi] / n_fr;
+                        const i32 b_tp = tw.best_tp[sh_c.qi];
+                        if ((sh_c.fp <= b_fp && sh_c.tp <= b_tp) || (sh_c.fp >= b_fp && sh_c.tp >= b_tp)) {
+                            const i32 d_sh = sh_c.tp - sh_c.fp;
+                            if (d_sh < tw.min_d[sh_c.qi]) tw.min_d[sh_c.qi] = d_sh;
+                            if (d_sh > tw.max_d[sh_c.qi]) tw.max_d[sh_c.qi] = d_sh;
+                        }
+                    }
+                    for (u32 qi : touched) {
                         auto& bin = tw.bins[qi & (N_BINS - 1)];
                         i64 j = ti;
                         do {
-                            bin.push_back({qi, {(i32)j, tw.best_s[qi], tw.best_qp[qi], tw.best_tp[qi]}});
+                            bin.push_back({qi, {(i32)j, tw.best_s[qi], tw.best_qp[qi], tw.best_tp[qi], tw.min_d[qi], tw.max_d[qi]}});
                             j = previous ? previous[j] : ti;
                         } while (j != ti);
                     }
@@ -2660,6 +3400,39 @@ extern "C" i64 fast_cpu_prefilter_evidence(i64 Nq, const i64* q_offsets, const u
                     auto& vec = global_cands[(size_t)qi];
                     const size_t split = retained[qi];
                     if (vec.size() == split) continue;
+                    if (pass > begin) {
+                        // Different projection passes can nominate the same
+                        // target. Keep its best score/first anchor AND union
+                        // colinear [d_min, d_max] seed-diagonal envelopes.
+                        auto lo = vec.begin() + split;
+                        std::sort(lo, vec.end(), [](const Cand& a, const Cand& b) {
+                            if (a.t_idx != b.t_idx) return a.t_idx < b.t_idx;
+                            if (a.score != b.score) return a.score > b.score;
+                            if (a.q_pos != b.q_pos) return a.q_pos < b.q_pos;
+                            return a.t_pos < b.t_pos;
+                        });
+                        auto dst_it = lo;
+                        for (auto it = lo; it != vec.end(); ) {
+                            Cand best = *it++;
+                            const i32 fp0 = best.q_pos / n_fr, tp0 = best.t_pos;
+                            while (it != vec.end() && it->t_idx == best.t_idx) {
+                                const Cand& src = *it++;
+                                const i32 fp1 = src.q_pos / n_fr, tp1 = src.t_pos;
+                                if ((fp1 <= fp0 && tp1 <= tp0) || (fp1 >= fp0 && tp1 >= tp0)) {
+                                    if (src.d_min < best.d_min) best.d_min = src.d_min;
+                                    if (src.d_max > best.d_max) best.d_max = src.d_max;
+                                }
+                            }
+                            *dst_it++ = best;
+                        }
+                        vec.erase(dst_it, vec.end());
+                    }
+                    if (pass + part < finish) continue;
+                    if (part < finish - begin) {
+                        vec.erase(std::remove_if(vec.begin() + split, vec.end(), [&](const Cand& c) {
+                            return c.score < kth_thr[qi] || (c.score == kth_thr[qi] && tie[c.t_idx] > kth_tie[qi]);
+                        }), vec.end());
+                    }
                     const int reserve = panel ? std::max(1, panel[qi]) : top_k;
                     if ((int)vec.size() >= reserve && (!floor || kth_thr[qi] < floor[qi])) {
                         std::nth_element(vec.begin(), vec.begin() + (reserve - 1), vec.end(), cmp_cand);
@@ -2681,7 +3454,21 @@ extern "C" i64 fast_cpu_prefilter_evidence(i64 Nq, const i64* q_offsets, const u
                     retained[qi] = vec.size();
                 }
             }
-            if (t_hi < Nt && std::accumulate(retained.begin(), retained.end(), i64(0)) > capacity) return -1;
+            if (pass + part < finish) {
+                // Prior tiles end at retained[qi]. Charge the new suffix
+                // only after merging duplicates: a single query can fill
+                // every target, but must not pay once per projection.
+                if (limited) {
+                    i64 added = 0;
+                    for (i64 qi = 0; qi < Nq; ++qi) added += global_cands[qi].size() - retained[qi];
+                    if (added > capacity) return -1;
+                }
+                pass += part;
+            } else {
+                if (t_hi < Nt && std::accumulate(retained.begin(), retained.end(), i64(0)) > capacity) return -1;
+                t_lo = t_hi;
+                pass = begin;
+            }
         }
     }
 
@@ -2703,11 +3490,15 @@ extern "C" i64 fast_cpu_prefilter_evidence(i64 Nq, const i64* q_offsets, const u
         i16* dst_s = out_scores + row_off[(size_t)qi];
         i32* dst_p = out_qpos + row_off[(size_t)qi];
         i32* dst_tp = out_tpos + row_off[(size_t)qi];
+        i32* dst_dmin = out_dmin ? (out_dmin + row_off[(size_t)qi]) : nullptr;
+        i32* dst_dmax = out_dmax ? (out_dmax + row_off[(size_t)qi]) : nullptr;
         for (int k = 0; k < cnt; ++k) {
             dst_t[k] = vec[(size_t)k].t_idx;
             dst_s[k] = vec[(size_t)k].score;
             dst_p[k] = vec[(size_t)k].q_pos;
             dst_tp[k] = vec[(size_t)k].t_pos;
+            if (dst_dmin) dst_dmin[k] = vec[(size_t)k].d_min;
+            if (dst_dmax) dst_dmax[k] = vec[(size_t)k].d_max;
         }
     }
     return row_off.back();
@@ -2866,7 +3657,8 @@ extern "C" void fast_cpu_peer_delta(i64 ns, const i64* starts, const i32* pt, co
                                     const i64* qo, const u8* qa, int stride, const i64* to, const u8* ta,
                                     int band, int go, int ge, int fs, int stop_pen, const double* model,
                                     const double* excess, double* result, const double* norm, double* update,
-                                    const i32* hits, const i64* starts_data, const u8* packed) {
+                                    const i32* hits, const i64* starts_data, const u8* packed,
+                                    const i32* bands = nullptr) {
     const double* root = model;
     const double* lr = model + 400;
     const double* pair = model + 800;
@@ -2885,7 +3677,7 @@ extern "C" void fast_cpu_peer_delta(i64 ns, const i64* starts, const i32* pt, co
             if (packed && BackwardPaths{starts_data}.visit(k, hits + 10*k, packed, consume)) return;
             i32 tmp[10]{};
             scratch.clear();
-            trace((i32)s, pt[k], qp[k], tp[k], tmp, &scratch);
+            trace((i32)s, pt[k], qp[k], tp[k], tmp, &scratch, bands ? bands[k] : band);
             for (auto p : scratch) consume(p);
         };
 #ifdef _OPENMP
@@ -3184,7 +3976,8 @@ extern "C" void fast_cpu_local_alignment(i64 n, const i32* pq, const i32* pt, co
                                          const i64* qo, const u8* qa, int stride, const i64* to, const u8* ta,
                                          int band, int go, int ge, int fs, int stop_pen, float* scores,
                                          double* dependence, i32* offset, i32* span, i32* alignments,
-                                         i64* starts_data, u8* packed) {
+                                         i64* starts_data, u8* packed,
+                                         const i32* bands = nullptr) {
     // The dependence estimate belongs to a raw interval of the input,
     // not to any one target's alignment. Record the phase counts during
     // traceback; share identical intervals only within this query.
@@ -3205,7 +3998,7 @@ extern "C" void fast_cpu_local_alignment(i64 n, const i32* pq, const i32* pt, co
             i32* dst = alignments + 10 * k;
             std::fill_n(dst, 10, 0);
             path.clear();
-            trace(s, pt[k], qp[k], tp[k], dst, &path);
+            trace(s, pt[k], qp[k], tp[k], dst, &path, bands ? bands[k] : band);
             if (starts_data && packed)
                 starts_data[k] = BackwardPaths::save(path, dst[1], packed, starts_data[n], cursor);
             offset[k] = dst[0];
@@ -3261,19 +4054,23 @@ extern "C" void fast_cpu_local_alignment(i64 n, const i32* pq, const i32* pt, co
 extern "C" void fast_cpu_merge_anchors(i64 n, int k, const u32* tie, const i32* at, const i16* as,
                                        const i32* aq, const i32* ap, const i32* ac, const i32* bt,
                                        const i16* bs, const i32* bq, const i32* bp, const i32* bc, i32* ot,
-                                       i16* os, i32* oq, i32* op, i32* oc, const i32* floor, const i32* panel) {
-    // For each row the two inputs jointly own ac[i]+bc[i] output slots.
-    // Merge first in disjoint slices; then compact each column in-place.
+                                       i16* os, i32* oq, i32* op, i32* oc, const i32* floor, const i32* panel,
+                                       const i32* admin = nullptr, const i32* admax = nullptr,
+                                       const i32* bdmin = nullptr, const i32* bdmax = nullptr,
+                                       i32* odmin = nullptr, i32* odmax = nullptr,
+                                       int q_stride = 1) {
     std::vector<i64> astart((size_t)n + 1), bstart((size_t)n + 1);
     for (i64 i = 0; i < n; ++i) {
         astart[i + 1] = astart[i] + ac[i];
         bstart[i + 1] = bstart[i] + bc[i];
     }
+    const bool has_env = (admin && admax && bdmin && bdmax && odmin && odmax);
 #ifdef _OPENMP
 #pragma omp parallel
 #endif
     {
         std::vector<i32> seen;
+        std::vector<i64> seen_pos;
 #ifdef _OPENMP
 #pragma omp for schedule(static)
 #endif
@@ -3284,21 +4081,42 @@ extern "C" void fast_cpu_merge_anchors(i64 n, int k, const u32* tie, const i32* 
             size_t buckets = 1;
             while (buckets < 2 * (size_t)(ea + eb - start)) buckets *= 2;
             seen.assign(buckets, -1);
+            if (has_env) seen_pos.assign(buckets, -1);
             i64 r = start;
             while (a < ea || b < eb) {
                 const bool first = b == eb || (a < ea && (as[a] > bs[b] || (as[a] == bs[b] && tie[at[a]] <= tie[bt[b]])));
                 const i64 j = first ? a++ : b++;
                 const i16 score = first ? as[j] : bs[j];
-                if (r - start >= (panel ? std::max(1, panel[i]) : k) && (!floor || score < floor[i])) break;
+                const bool over_cap = (r - start >= (panel ? std::max(1, panel[i]) : k) && (!floor || score < floor[i]));
                 const i32 t = first ? at[j] : bt[j];
                 size_t slot = ((u32)t * 2654435761u) & (buckets - 1);
                 while (seen[slot] != -1 && seen[slot] != t) slot = (slot + 1) & (buckets - 1);
-                if (seen[slot] == t) continue;
+                if (seen[slot] == t) {
+                    if (has_env) {
+                        const i64 prev_r = seen_pos[slot];
+                        const i32 fp0 = oq[prev_r] / std::max(1, q_stride), tp0 = op[prev_r];
+                        const i32 fp1 = (first ? aq[j] : bq[j]) / std::max(1, q_stride);
+                        const i32 tp1 = first ? ap[j] : bp[j];
+                        if ((fp1 <= fp0 && tp1 <= tp0) || (fp1 >= fp0 && tp1 >= tp0)) {
+                            const i32 d0 = first ? admin[j] : bdmin[j];
+                            const i32 d1 = first ? admax[j] : bdmax[j];
+                            if (d0 < odmin[prev_r]) odmin[prev_r] = d0;
+                            if (d1 > odmax[prev_r]) odmax[prev_r] = d1;
+                        }
+                    }
+                    continue;
+                }
+                if (over_cap) continue;
                 seen[slot] = t;
+                if (has_env) seen_pos[slot] = r;
                 ot[r] = t;
                 os[r] = score;
                 oq[r] = first ? aq[j] : bq[j];
                 op[r] = first ? ap[j] : bp[j];
+                if (has_env) {
+                    odmin[r] = first ? admin[j] : bdmin[j];
+                    odmax[r] = first ? admax[j] : bdmax[j];
+                }
                 ++r;
             }
             oc[i] = (i32)(r - start);
@@ -3308,13 +4126,15 @@ extern "C" void fast_cpu_merge_anchors(i64 n, int k, const u32* tie, const i32* 
     for (i64 i = 0; i < n; ++i) {
         const i64 src = astart[i] + bstart[i];
         auto compact = [&](auto* x) {
-            if (dest != src && oc[i])
+            if (x && dest != src && oc[i])
                 std::memmove(x + dest, x + src, (size_t)oc[i] * sizeof(*x));
         };
         compact(ot);
         compact(os);
         compact(oq);
         compact(op);
+        compact(odmin);
+        compact(odmax);
         dest += oc[i];
     }
 }
@@ -3338,7 +4158,8 @@ extern "C" void fast_cpu_projection_posterior(i64 ns, const i64* starts, const i
                                               const i32* tp, const i64* qo, const u8* qa, int stride,
                                               const i64* to, const u8* ta, int band, int go, int ge, int fs,
                                               int stop_pen, const double* model, const double* weights,
-                                              u8* surrogate, double* association) {
+                                              u8* surrogate, double* association,
+                                              const i32* bands = nullptr) {
     const double* lr = model + 400;
     const double* lpi = model + 1200;
 #ifdef _OPENMP
@@ -3368,7 +4189,7 @@ extern "C" void fast_cpu_projection_posterior(i64 ns, const i64* starts, const i
                     continue;
                 i32 dst[10]{};
                 path.clear();
-                trace((int)s, pt[k], qp[k], tp[k], dst, &path);
+                trace((int)s, pt[k], qp[k], tp[k], dst, &path, bands ? bands[k] : band);
                 if (dst[5] == (int)path.size())
                     continue;
                 for (auto p : path) {

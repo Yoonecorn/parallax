@@ -1,5 +1,23 @@
 # Changelog
 
+## [1.1.1] - 2026-12-27
+
+### Added & Improved (Pure-CPU `--fast`, `SEQCPU_ABI_VERSION = 12`, Zero GPU/CUDA Changes)
+- **Zero-Cliff Pure-CPU `--fast` Mode (Open Constants 5 -> 1):** Retires all 4 remaining `--fast` constant cliffs tracked in the open-constants audit while keeping standard BLOSUM62 affine gap/frameshift scoring-matrix penalties (11 / 1 / 11, stop -4) unchanged:
+  - Derives `FAST_N_SHAPES = 7` and `FAST_XDROP = 16` from the projective plane `PG(2, 2)` and BLOSUM62 minimum score, alongside data-derived `FAST_MIN_UNGAP = _ungapped_law()`.
+  - Deletes the legacy `FAST_TOP_K = 128` cap for swapped `fast_tblastn` (`top_k=None` reserves `int(idx.total_targets)` full indexed protein targets; direct translated search uses query effective distinct codon starts).
+  - Replaces the fixed ±48-AA band (`FAST_HALF_BAND = 48`) with per-pair N->C colinear seed-diagonal envelopes `[d_min, d_max]` plus derived unseeded flank reach `FAST_UNSEEDED_BAND = 35` and dense active-band `sqrt(n_rows)` Griewank checkpointing.
+  - Bridges real 150-domain SCOPe40 110-AA domain insertions (**2/150 -> 150/150** >=90% cov, 0.5274 -> 1.0000 mean cov, 204.46 -> 369.89 mean bits) and 330-nt retained introns (**3/150 -> 150/150** >=90% cov, 0.5321 -> 1.0000 mean cov, 230.19 -> 417.41 mean bits), while cutting paired `L = 35,000` Titin traceback RAM **4.16x** at `band = 110` (`splice150`: 8.82 -> 2.12 MB; v1.1.0 default fixed `half_band = 48` fails to bridge `splice150` at all) and **9.72x** at wide-band `band = 2,000` (138.92 -> 14.29 MB; identical score 202,527).
+- **1.52x Faster Pure-CPU 10k × 576k Swiss-Prot CLI (`--fast`, 576,073 UniProtKB/Swiss-Prot `2026_04` targets, `OMP_NUM_THREADS=8` on `c3d-standard-16`):**
+  - Combines bounded cache-resident 2-line projection streaming (with exact cross-pass `[d_min, d_max]` colinear envelope union and post-union `kth_thr`/`kth_tie` filtering for strict `Nt > 32,768` 1-pass/3-pass and 1-block/4-block bit-exact invariance), AVX-512 anti-diagonal wavefront DP (`cur_band < 64`), bidirectional 32+32-byte X-drop, native 256-bucket parallel radix fingerprint ordering (`fast_cpu_fingerprint_order`), physical-order multi-block tie tiling, and `blastp --fast` CLI `chunk_size=None` forwarding.
+  - One-shot CLI 10k × 576k Swiss-Prot `blastp --fast` speeds up **1.52x** at `E <= 1e-3` (114.60 -> 75.19 s; 9,952 == 9,952 q@1e-3, 9,934 == 9,934 q@1e-5) and **1.52x** at `E <= 10` (115.36 -> 75.90 s). Direct Python API `fast_search` (which already defaulted to `chunk_size=None`) speeds up **1.16x** (87.50 -> 75.56 s).
+  - All 12 SCOPe40/CATH40 `--fast` suites speed up **1.09x** (Standard 5.05 -> 4.65 s; Disjoint 4.79 -> 4.41 s) with 11W/0T/1L SF AUC1 (Standard Mean6 0.18009 -> 0.18046, Disjoint Mean6 0.16527 -> 0.16551) and zero added decoys (1 == 1 Standard, 0 == 0 Disjoint).
+- **Honest Tradeoffs:**
+  - *CLI vs. Direct API attribution:* One-shot CLI 10k × 576k achieves 1.52x by combining native AVX-512/streaming gains with `cli.py` default `chunk_size=None` forwarding; matched-8-thread direct Python API `fast_search` speeds up 1.16x (87.50 -> 75.56 s).
+  - *Sulfolobus CDS `blastx --fast`:* 6-frame colinear seed-diagonal envelope collection adds +1.62 s on CLI (16.51 -> 18.12 s, 0.91x) and +1.34 s on direct API (17.07 -> 18.41 s, +7.8%); derived unseeded band 48 -> 35 shifts borderline genes@1e-3 by -2 (1,436 -> 1,434; 1,397 == 1,397 at `E <= 1e-5`).
+  - *Host RSS & giant-protein traceback wall time:* Storing per-candidate `[d_min, d_max]` envelopes increases isolated peak host `VmHWM` by +170 to +179 MB on 10k × 576k CLI (813.6 -> 992.9 MB @ `E <= 1e-3`, 812.4 -> 982.6 MB @ `E <= 10`), +84 MB on *Sulfolobus* CLI (561.9 -> 645.5 MB), and +5.5 to +22.5 MB across the 12 SCOPe40/CATH40 suites (all < 1.0 GiB). Active-band Griewank checkpointing trades ~2.0x traceback wall time on giant `L = 35,000` Titin pairs (38.83 -> 77.24 ms at `band = 110`; 693.37 -> 1350.38 ms at `band = 2,000`) to cut peak traceback RAM 4.16x–9.72x.
+  - *Null & single-threshold shifts:* Class-1 `rev_sprot_2000_bx` moves 13/7 -> 16/8 (@1e-3 / @1e-5, audited homocodon reversed-repeat colinear chaining; `dinuc` 1/0, `lowcomp` 0/0, `rev_bp` 1/0, `len_grad` 1/0 -> 0/0); Class-5 structureless `iid_1k` moves 0/0 -> 1/0 at `E <= 1e-3` (single borderline pair `sq_198 -> st_618` shifting `1.02e-3 -> 9.60e-4`, Poisson expectation 0.50, 0 at `1e-5`; 5k/25k/100k all 0/0); `cath40_150bp` F1@1e-3 shifts -0.10 pp Standard / -0.11 pp Disjoint and `disjoint_fast.cath40_fs5` SF shifts -0.00002.
+
 ## [1.1.0] - 2026-12-26
 
 ### Added & Changed

@@ -27,9 +27,9 @@ def _revcomp(s: str) -> str:
 
 def test_seqcpu_abi_v10_rejects_stale_v8_and_v9_and_legacy_cal(tmp_path):
     """Guard 3: ABI v10 strictly refuses stale ABI v8/v9 libraries and legacy custom cal dicts."""
-    assert fc.SEQCPU_ABI_VERSION == 11
+    assert fc.SEQCPU_ABI_VERSION == 12
     lib = fc._load_seqcpu_lib()
-    assert int(lib.parallax_seqcpu_abi_version()) == 11
+    assert int(lib.parallax_seqcpu_abi_version()) == 12
 
     for stale_v in (8, 9):
         c_src = tmp_path / f"stale_v{stale_v}.c"
