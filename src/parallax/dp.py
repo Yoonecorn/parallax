@@ -25,7 +25,7 @@ _KA_3DI_EQ_CACHE: dict[bytes, tuple[np.ndarray, float, int]] = {}
 def derive_3di_ka_equilibrium(m3di: np.ndarray) -> tuple[np.ndarray, float, int]:
     """Solve the unique Karlin-Altschul stationary equilibrium pi0 of a 20x20 structural
     substitution matrix M via exp(lambda0 * M) @ pi0 = 1, pi0 > 0, sum(pi0) = 1.
-    Returns (pi0_f64, mu0 = pi0^T M pi0, half_w = round(2 * exp(H(pi0)))).
+    Returns (pi0_f64, mu0 = pi0^T M pi0, half_w = max(1, round(exp(H(pi0)) / H_rel(M, lam0, pi0)))).
     100% matrix-intrinsic (zero database or block dependence -> exact 1b == Nb invariance
     and zero self-cancellation on 1-protein tblastn or homogeneous coiled-coil targets).
     """
@@ -38,29 +38,32 @@ def derive_3di_ka_equilibrium(m3di: np.ndarray) -> tuple[np.ndarray, float, int]
     m64 = m_f32.astype(np.float64)
     ones = np.ones(20, dtype=np.float64)
     pi0 = None
-    if float(np.min(m64)) < 0.0 < float(np.max(np.diag(m64))):
-        # Near lambda -> 0, exp(lambda * M) -> 1 1^T is singular; scan positive-cone grid to bracket sum(p(lam)) = 1
+    lam_m64 = None
+    max_diag = float(np.max(np.diag(m64))) if bool(np.isfinite(m64).all()) else 0.0
+    if bool(np.isfinite(m64).all()) and float(np.min(m64)) < 0.0 < max_diag:
+        # Normalize M by max(diag(M)) so the positive-cone bracket is 100% invariant to M -> c*M for all c > 0!
+        m_norm = m64 / max_diag
         lo_b = None
         hi_b = None
-        for g_lam in (0.05, 0.1, 0.15, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 1.0, 1.25, 1.5, 2.0, 3.0, 4.0):
+        for g_u in (0.1, 0.25, 0.5, 0.75, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, 8.0, 12.0, 16.0, 24.0, 32.0):
             try:
-                pg = np.linalg.solve(np.exp(np.clip(g_lam * m64, -50.0, 50.0)), ones)
+                pg = np.linalg.solve(np.exp(np.clip(g_u * m_norm, -50.0, 50.0)), ones)
                 pos_g = bool(np.all(pg > 0.0))
                 s_g = float(np.sum(pg)) if pos_g else -1.0
             except np.linalg.LinAlgError:
                 pos_g = False
                 s_g = -1.0
             if pos_g and s_g > 1.0:
-                lo_b = g_lam
+                lo_b = g_u
             elif lo_b is not None and pos_g and s_g <= 1.0:
-                hi_b = g_lam
+                hi_b = g_u
                 break
         if lo_b is not None and hi_b is not None:
             lo, hi = lo_b, hi_b
             for _ in range(80):
                 mid = 0.5 * (lo + hi)
                 try:
-                    p_try = np.linalg.solve(np.exp(np.clip(mid * m64, -50.0, 50.0)), ones)
+                    p_try = np.linalg.solve(np.exp(np.clip(mid * m_norm, -50.0, 50.0)), ones)
                     if np.all(p_try > 0.0) and float(np.sum(p_try)) > 1.0:
                         lo = mid
                     else:
@@ -68,9 +71,11 @@ def derive_3di_ka_equilibrium(m3di: np.ndarray) -> tuple[np.ndarray, float, int]
                 except np.linalg.LinAlgError:
                     hi = mid
             try:
-                p_sol = np.linalg.solve(np.exp(np.clip(0.5 * (lo + hi) * m64, -50.0, 50.0)), ones)
+                lam_u = 0.5 * (lo + hi)
+                p_sol = np.linalg.solve(np.exp(np.clip(lam_u * m_norm, -50.0, 50.0)), ones)
                 if np.all(p_sol > 0.0) and abs(float(np.sum(p_sol)) - 1.0) < 1e-6:
                     pi0 = p_sol / float(np.sum(p_sol))
+                    lam_m64 = lam_u * m_norm
             except np.linalg.LinAlgError:
                 pi0 = None
 
@@ -79,8 +84,15 @@ def derive_3di_ka_equilibrium(m3di: np.ndarray) -> tuple[np.ndarray, float, int]
 
     pi0_c = np.ascontiguousarray(pi0, dtype=np.float64)
     mu0 = float(pi0_c @ m64 @ pi0_c)
+    # Zero-constant scale-invariant Karlin-Altschul characteristic window:
+    # N_eff(pi0) / H_rel(M, lam0, pi0) = round(22.6347) = 23 on MAT3DI_NATS (invariant to M -> c*M for all c > 0).
     n_eff = math.exp(-float(np.sum(pi0_c * np.log(np.maximum(1e-15, pi0_c)))))
-    half_w = max(3, int(round(2.0 * n_eff)))
+    if lam_m64 is not None:
+        q_ka = (pi0_c[:, None] * pi0_c[None, :]) * np.exp(np.clip(lam_m64, -50.0, 50.0))
+        h_rel = max(1e-12, float(np.sum(q_ka * lam_m64)))
+        half_w = max(1, int(round(n_eff / h_rel)))
+    else:
+        half_w = max(1, int(round(n_eff)))
     res = (pi0_c, mu0, half_w)
     if len(_KA_3DI_EQ_CACHE) < 16:
         _KA_3DI_EQ_CACHE[key] = res
@@ -736,6 +748,11 @@ if _cand is not None:
         if hasattr(_DUAL_LIB, "fsw3_v2_traceback_batch_hsp_cpp"):
             _DUAL_LIB.fsw3_v2_traceback_batch_hsp_cpp.argtypes = _DUAL_LIB.fsw3_v2_traceback_batch_cpp.argtypes + [ctypes.c_void_p]
             _DUAL_LIB.fsw3_v2_traceback_batch_hsp_cpp.restype = None
+        if hasattr(_DUAL_LIB, "fsw3_v2_traceback_batch_hsp_sym_cpp"):
+            _DUAL_LIB.fsw3_v2_traceback_batch_hsp_sym_cpp.argtypes = _DUAL_LIB.fsw3_v2_traceback_batch_cpp.argtypes + [
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ]
+            _DUAL_LIB.fsw3_v2_traceback_batch_hsp_sym_cpp.restype = None
         _HAS_CPP_TB = True
         _HAS_CPP_FP32 = True
         if hasattr(_DUAL_LIB, "fsw3_trace_box_columns_batch_cpp"):
@@ -756,19 +773,24 @@ if _cand is not None:
                 ctypes.c_void_p, ctypes.c_float, ctypes.c_int32, ctypes.c_int32, ctypes.c_void_p,
             ]
             _DUAL_LIB.compute_tok_self_bias_i8_w_cpp.restype = None
+        if hasattr(_DUAL_LIB, "parallax_mol_damp_and_sym_pp_cpp"):
+            _DUAL_LIB.parallax_mol_damp_and_sym_pp_cpp.argtypes = (
+                [ctypes.c_int32] + [ctypes.c_void_p] * 12 + [ctypes.c_float, ctypes.c_float] + [ctypes.c_int32] * 4
+            )
+            _DUAL_LIB.parallax_mol_damp_and_sym_pp_cpp.restype = None
         if hasattr(_DUAL_LIB, "fsw3_tok_v2_dual_score_batch_cpp"):
             _DUAL_LIB.fsw3_tok_v2_dual_score_batch_cpp.argtypes = (
-                [ctypes.c_int32] + [ctypes.c_void_p] * 26 + [ctypes.c_float] * 10 + [ctypes.c_int32] * 3 + [ctypes.c_void_p] * 2
+                [ctypes.c_int32] + [ctypes.c_void_p] * 26 + [ctypes.c_float] * 10 + [ctypes.c_int32] * 3 + [ctypes.c_void_p] * 4
             )
             _DUAL_LIB.fsw3_tok_v2_dual_score_batch_cpp.restype = None
         if hasattr(_DUAL_LIB, "fsw3_tok_v2_traceback_batch_cpp"):
             _DUAL_LIB.fsw3_tok_v2_traceback_batch_cpp.argtypes = (
-                [ctypes.c_int32] + [ctypes.c_void_p] * 28 + [ctypes.c_float] * 7 + [ctypes.c_int32, ctypes.c_void_p]
+                [ctypes.c_int32] + [ctypes.c_void_p] * 28 + [ctypes.c_float] * 7 + [ctypes.c_int32] + [ctypes.c_void_p] * 3
             )
             _DUAL_LIB.fsw3_tok_v2_traceback_batch_cpp.restype = None
         if hasattr(_DUAL_LIB, "fsw3_tok_v2_trace_box_columns_batch_cpp"):
             _DUAL_LIB.fsw3_tok_v2_trace_box_columns_batch_cpp.argtypes = (
-                [ctypes.c_int32] + [ctypes.c_void_p] * 30 + [ctypes.c_float] * 7 + [ctypes.c_int32] + [ctypes.c_void_p] * 4
+                [ctypes.c_int32] + [ctypes.c_void_p] * 30 + [ctypes.c_float] * 7 + [ctypes.c_int32] + [ctypes.c_void_p] * 6
             )
             _DUAL_LIB.fsw3_tok_v2_trace_box_columns_batch_cpp.restype = None
         if hasattr(_DUAL_LIB, "parallax_cpu_set_rvq_conf_lut"):
@@ -1025,7 +1047,21 @@ class _CudaTokV2CtxC(ctypes.Structure):
         ("kappa_over_denom", ctypes.c_float),
         ("psi_tok", ctypes.c_float),
         ("enabled", ctypes.c_int32),
+        ("q_dm_i8", ctypes.c_void_p),
+        ("q_dp_i8", ctypes.c_void_p),
     ]
+
+
+def _evo_only_tok_ctx(q_gpu: dict):
+    qdm = q_gpu.get("q_dm_i8")
+    qdp = q_gpu.get("q_dp_i8")
+    if qdm is not None and qdp is not None and qdm.numel() > 0 and qdp.numel() > 0:
+        ctx = _CudaTokV2CtxC()
+        ctx.enabled = 0
+        ctx.q_dm_i8 = qdm.data_ptr()
+        ctx.q_dp_i8 = qdp.data_ptr()
+        return ctx, ctypes.byref(ctx)
+    return None, 0
 
 
 def _plan_tok_waves(r0_np: np.ndarray, r1_np: np.ndarray, max_wave_res: int):
@@ -1175,8 +1211,9 @@ class _TokV2WaveRunner:
                     origins = torch.from_numpy(starts).to(self.dev, non_blocking=True)
                     packed['s_offsets'] = torch.empty_like(origins)
                     columns = []
-                    for name in ('q_aa','q_alpha','q_3di','q_bias','q_phi_u8','q_tok_bias_u8','q_3di_prof'):
-                        a = self._raw_query[name].reshape(-1,20 if name=='q_3di_prof' else 1)
+                    _extra_q = ('q_dm_i8', 'q_dp_i8') if ('q_dm_i8' in self._raw_query and 'q_dp_i8' in self._raw_query and self._raw_query['q_dm_i8'] is not None) else ()
+                    for name in ('q_aa','q_alpha','q_3di','q_bias','q_phi_u8','q_tok_bias_u8','q_3di_prof', *_extra_q):
+                        a = self._raw_query[name].reshape(-1, 20 if name in ('q_3di_prof','q_dm_i8','q_dp_i8') else 1)
                         packed[name] = a.new_empty((size,a.shape[1]))
                         columns.append((a, packed[name]))
                     self._query_z = self._raw_z.new_empty((size,64))
@@ -1261,6 +1298,10 @@ class _TokV2WaveRunner:
         ctx.kappa_over_denom = self._kappa
         ctx.psi_tok = self._psi
         ctx.enabled = 2 if base_qp is None else lanes
+        qdm_t = self.q_gpu.get("q_dm_i8")
+        qdp_t = self.q_gpu.get("q_dp_i8")
+        ctx.q_dm_i8 = qdm_t.data_ptr() if (qdm_t is not None and qdm_t.numel() > 0) else 0
+        ctx.q_dp_i8 = qdp_t.data_ptr() if (qdp_t is not None and qdp_t.numel() > 0) else 0
         return ctx
 
 
@@ -1311,6 +1352,10 @@ def _run_cpu_tok_v2_score(
     rvq_T = np.ascontiguousarray(rvq_cb.reshape(64, 20).T, dtype=np.float32)
     b62_T = np.ascontiguousarray(b62[:20, :20].T, dtype=np.float32)
 
+    qdm_c = np.ascontiguousarray(q_tok_p3["q_dm_i8"], dtype=np.int8) if q_tok_p3.get("q_dm_i8") is not None else None
+    qdp_c = np.ascontiguousarray(q_tok_p3["q_dp_i8"], dtype=np.int8) if q_tok_p3.get("q_dp_i8") is not None else None
+    qdm_ptr = qdm_c.ctypes.data if qdm_c is not None else 0
+    qdp_ptr = qdp_c.ctypes.data if qdp_c is not None else 0
     out_e = np.empty(P, dtype=np.float32)
     out_j = np.empty(P, dtype=np.float32) if compute_jnt else np.empty(1, dtype=np.float32)
     _DUAL_LIB.fsw3_tok_v2_dual_score_batch_cpp(
@@ -1326,6 +1371,7 @@ def _run_cpu_tok_v2_score(
         float(q_tok_p3["w_tok"]), float(q_tok_p3["kappa_over_denom"]), float(q_tok_p3["psi_tok"]),
         1 if reverse_target else 0, 1 if compute_jnt else 0, int(q_stride),
         out_e.ctypes.data, out_j.ctypes.data,
+        qdm_ptr, qdp_ptr,
     )
     return out_e, (out_j if compute_jnt else np.zeros(P, dtype=np.float32))
 
@@ -1347,13 +1393,13 @@ def fsw3_dual_score_batch_cpu(
     g_ej = float(ge if ge_j is None else ge_j)
     f_sj = float(fs if fs_j is None else fs_j)
 
-    if compute_jnt and q_3di_prof_flat is not None and q_tok_p3 is not None and t_tok_p3 is not None and _DUAL_LIB is not None and hasattr(_DUAL_LIB, "fsw3_tok_v2_dual_score_batch_cpp"):
+    if q_tok_p3 is not None and t_tok_p3 is not None and _DUAL_LIB is not None and hasattr(_DUAL_LIB, "fsw3_tok_v2_dual_score_batch_cpp") and ((compute_jnt and q_3di_prof_flat is not None) or q_tok_p3.get("q_dm_i8") is not None):
         return _run_cpu_tok_v2_score(
             pair_q_idx, pair_t_idx, pair_q_off, pair_q_len,
             q_offsets, q_aa_flat, q_alpha_flat, q_bias_flat, q_3di_prof_flat,
             t_offsets, t_aa_flat, t_3di_flat, t_rvq_flat, t_bias_flat,
             q_tok_p3, t_tok_p3, rvq_cb, b62, go, ge, fs, stop_pen, g_oj, g_ej, f_sj,
-            bool(reverse_target), True, int(q_stride),
+            bool(reverse_target), bool(compute_jnt), int(q_stride),
         )
 
     if q_stride == 1 or force_fp32:
@@ -1709,6 +1755,7 @@ def fsw3_dual_score_batch_cuda(
                   oj_g.scatter_(0, w_perm_g, oj_w)
                   del w_perm_g, pq_w, pt_w, po_w, pl_w, oe_w, oj_w
           else:
+              _evo_ctx_keep, _evo_ctx_ptr = _evo_only_tok_ctx(q_gpu)
               rc = score(
                   int(Ps), pq_s.data_ptr(), pt_s.data_ptr(), po_s.data_ptr(), pl_s.data_ptr(),
                   q_gpu["s_offsets"].data_ptr(), q_gpu["q_aa"].data_ptr(), q_gpu["q_3di"].data_ptr(),
@@ -1720,7 +1767,7 @@ def fsw3_dual_score_batch_cuda(
                   g_oj, g_ej, f_sj,
                   1 if reverse_target else 0, 1 if compute_jnt else 0, int(q_stride),
                   qp_ptr, oe_g.data_ptr(), oj_g.data_ptr(),
-                  st_ptr, 0,
+                  st_ptr, _evo_ctx_ptr,
               )
               if rc != 0:
                   raise RuntimeError(f"CUDA fsw3_dual kernel launch failed with error {rc}")
@@ -1813,13 +1860,15 @@ def fsw3_traceback_batch_fast(
         tb_ptr = t_bias_flat.ctypes.data if (t_bias_flat is not None and len(t_bias_flat) == len(t_3di_flat)) else 0
         pr_c = np.ascontiguousarray(q_3di_prof_flat, dtype=np.int8) if q_3di_prof_flat is not None else None
         pr_ptr = pr_c.ctypes.data if pr_c is not None else 0
-        if pr_c is not None and q_tok_p3 is not None and t_tok_p3 is not None and hasattr(_DUAL_LIB, "fsw3_tok_v2_traceback_batch_cpp"):
+        if (not return_hsp_counts) and q_tok_p3 is not None and t_tok_p3 is not None and hasattr(_DUAL_LIB, "fsw3_tok_v2_traceback_batch_cpp") and (pr_c is not None or q_tok_p3.get("q_dm_i8") is not None):
             tvq = np.ascontiguousarray(t_tok_p3["t_p3_vq"], dtype=np.uint8)
             tpq = np.ascontiguousarray(t_tok_p3["t_tok_pq4"].view(np.uint32), dtype=np.uint32)
             ttb = np.ascontiguousarray(t_tok_p3["t_tok_bias"], dtype=np.uint8)
             qz = np.ascontiguousarray(q_tok_p3["q_z_i8"], dtype=np.int8)
             qph = np.ascontiguousarray(q_tok_p3["q_phi_u8"], dtype=np.uint8)
             qtb = np.ascontiguousarray(q_tok_p3["q_tok_bias_u8"], dtype=np.uint8)
+            qdm_tb = np.ascontiguousarray(q_tok_p3["q_dm_i8"], dtype=np.int8) if q_tok_p3.get("q_dm_i8") is not None else None
+            qdp_tb = np.ascontiguousarray(q_tok_p3["q_dp_i8"], dtype=np.int8) if q_tok_p3.get("q_dp_i8") is not None else None
             cb_i8 = np.ascontiguousarray(q_tok_p3["cb_i8"], dtype=np.int8)
             c256 = np.ascontiguousarray(q_tok_p3["c256_f32"], dtype=np.float32)
             exp_l = np.ascontiguousarray(q_tok_p3["exp_prof_lut"], dtype=np.float32)
@@ -1837,8 +1886,33 @@ def fsw3_traceback_batch_fast(
                 float(go), float(ge), float(fs), float(stop_pen),
                 float(q_tok_p3["w_tok"]), float(q_tok_p3["kappa_over_denom"]), float(q_tok_p3["psi_tok"]),
                 int(q_stride), out_tb.ctypes.data,
+                qdm_tb.ctypes.data if qdm_tb is not None else 0,
+                qdp_tb.ctypes.data if qdp_tb is not None else 0,
             )
             return out_tb
+        if return_hsp_counts and hasattr(_DUAL_LIB, "fsw3_v2_traceback_batch_hsp_sym_cpp"):
+            out_hc = np.ones(P, dtype=np.float32)
+            qdm_h = (
+                np.ascontiguousarray(q_tok_p3["q_dm_i8"], dtype=np.int8)
+                if (q_tok_p3 is not None and q_tok_p3.get("q_dm_i8") is not None) else None
+            )
+            qdp_h = (
+                np.ascontiguousarray(q_tok_p3["q_dp_i8"], dtype=np.int8)
+                if (q_tok_p3 is not None and q_tok_p3.get("q_dp_i8") is not None) else None
+            )
+            _DUAL_LIB.fsw3_v2_traceback_batch_hsp_sym_cpp(
+                int(P), pq.ctypes.data, pt.ctypes.data, po.ctypes.data, pl.ctypes.data,
+                q_offsets.ctypes.data, q_aa_flat.ctypes.data, q_3di_flat.ctypes.data,
+                q_alpha_flat.ctypes.data, q_bias_flat.ctypes.data,
+                t_offsets.ctypes.data, t_aa_flat.ctypes.data, t_3di_flat.ctypes.data,
+                t_rvq_flat.ctypes.data, tb_ptr,
+                rvq_T.ctypes.data, b62_T.ctypes.data, m3d_c.ctypes.data,
+                float(go), float(ge), float(fs), float(stop_pen), int(q_stride),
+                pr_ptr, out_tb.ctypes.data, out_hc.ctypes.data,
+                qdm_h.ctypes.data if (qdm_h is not None and qdp_h is not None) else 0,
+                qdp_h.ctypes.data if (qdm_h is not None and qdp_h is not None) else 0,
+            )
+            return out_tb, out_hc
         if return_hsp_counts and hasattr(_DUAL_LIB, "fsw3_v2_traceback_batch_hsp_cpp"):
             out_hc = np.ones(P, dtype=np.float32)
             _DUAL_LIB.fsw3_v2_traceback_batch_hsp_cpp(
@@ -2163,6 +2237,7 @@ def _trace_rows_cuda(
               continue
 
           hc_g = None
+          _evo_tb_ctx, _evo_tb_ptr = _evo_only_tok_ctx(q_gpu)
           if return_hsp_counts and hasattr(_CUDA_LIB, "parallax_cuda_fsw3_traceback_hsp_counts"):
               bnd_buf = (torch.empty(1, dtype=torch.float32, device=dev) if use_cta else
                          torch.empty((workers, max_lq, 2), dtype=torch.float32, device=dev))
@@ -2171,13 +2246,13 @@ def _trace_rows_cuda(
               step_arena = torch.empty(workers * (((max_lq * 10 + 15) // 16) * 16), dtype=torch.uint8, device=dev)
               hc_g = torch.ones(Ps, dtype=torch.float32, device=dev)
               buffers = (bnd_buf.data_ptr(), ckpt_buf.data_ptr(), bt_buf.data_ptr())
-              extra = (step_arena.data_ptr(), hc_g.data_ptr(), st_ptr, 0)
+              extra = (step_arena.data_ptr(), hc_g.data_ptr(), st_ptr, _evo_tb_ptr)
               launch_trace = _CUDA_LIB.parallax_cuda_fsw3_traceback_hsp_counts
           elif use_walk:
               scratch = torch.empty(workers * work_bytes, dtype=torch.uint8, device=dev)
               offsets = None
               buffers = (scratch.data_ptr(), 0, 0)
-              extra = (st_ptr, 0)
+              extra = (st_ptr, _evo_tb_ptr)
               launch_trace = walk
           elif intervals is not None:
               if (not use_cta) and s_chk_strips < 24 and max_lt > s_chk_strips * 32:
@@ -2194,7 +2269,7 @@ def _trace_rows_cuda(
               scratch = torch.empty(int(starts[-1]), dtype=torch.uint8, device=dev)
               offsets = torch.from_numpy(starts).to(dev, non_blocking=True)
               buffers = (0, 0, 0)
-              extra = (scratch.data_ptr(), offsets.data_ptr(), int(len(starts) - 1), int(scratch.numel()), st_ptr, 0)
+              extra = (scratch.data_ptr(), offsets.data_ptr(), int(len(starts) - 1), int(scratch.numel()), st_ptr, _evo_tb_ptr)
               launch_trace = intervals
           else:
               bnd_buf = (torch.empty(1, dtype=torch.float32, device=dev) if use_cta else
@@ -2341,7 +2416,7 @@ def fsw3_trace_box_columns_batch_fast(
     out_qp = np.empty(tot_cap, dtype=np.int32)
     out_tp = np.empty(tot_cap, dtype=np.int32)
 
-    if qp_keep is not None and q_tok_p3 is not None and t_tok_p3 is not None and hasattr(_DUAL_LIB, "fsw3_tok_v2_trace_box_columns_batch_cpp"):
+    if q_tok_p3 is not None and t_tok_p3 is not None and hasattr(_DUAL_LIB, "fsw3_tok_v2_trace_box_columns_batch_cpp") and (qp_keep is not None or q_tok_p3.get("q_dm_i8") is not None):
         tvq = np.ascontiguousarray(t_tok_p3["t_p3_vq"], dtype=np.uint8)
         tpq = np.ascontiguousarray(t_tok_p3["t_tok_pq4"].view(np.uint32), dtype=np.uint32)
         ttb = np.ascontiguousarray(t_tok_p3["t_tok_bias"], dtype=np.uint8)
@@ -2352,6 +2427,8 @@ def fsw3_trace_box_columns_batch_fast(
         c256 = np.ascontiguousarray(q_tok_p3["c256_f32"], dtype=np.float32)
         exp_l = np.ascontiguousarray(q_tok_p3["exp_prof_lut"], dtype=np.float32)
         phi_t = np.ascontiguousarray(q_tok_p3["phi_t_lut8"], dtype=np.float32)
+        qdm_bx = np.ascontiguousarray(q_tok_p3["q_dm_i8"], dtype=np.int8) if q_tok_p3.get("q_dm_i8") is not None else None
+        qdp_bx = np.ascontiguousarray(q_tok_p3["q_dp_i8"], dtype=np.int8) if q_tok_p3.get("q_dp_i8") is not None else None
         _DUAL_LIB.fsw3_tok_v2_trace_box_columns_batch_cpp(
             int(P),
             pq.ctypes.data, pt.ctypes.data, pqo.ctypes.data, pql.ctypes.data, pto.ctypes.data, ptl.ctypes.data,
@@ -2365,6 +2442,8 @@ def fsw3_trace_box_columns_batch_fast(
             float(q_tok_p3["w_tok"]), float(q_tok_p3["kappa_over_denom"]), float(q_tok_p3["psi_tok"]),
             int(q_stride),
             col_off.ctypes.data, col_cnt.ctypes.data, out_qp.ctypes.data, out_tp.ctypes.data,
+            qdm_bx.ctypes.data if qdm_bx is not None else 0,
+            qdp_bx.ctypes.data if qdp_bx is not None else 0,
         )
         return col_off, col_cnt, out_qp, out_tp
     _DUAL_LIB.fsw3_trace_box_columns_batch_cpp(
@@ -2588,6 +2667,7 @@ def fsw3_trace_box_columns_batch_cuda(
                     if rc != 0:
                         return None
             else:
+                _evo_bx_keep, _evo_bx_ptr = _evo_only_tok_ctx(q_gpu)
                 rc = launch(
                     int(end - begin),
                     pq_g[begin:].data_ptr(), pt_g[begin:].data_ptr(), pqo_g[begin:].data_ptr(), pql_g[begin:].data_ptr(), pto_g[begin:].data_ptr(), ptl_g[begin:].data_ptr(),
@@ -2600,8 +2680,9 @@ def fsw3_trace_box_columns_batch_cuda(
                     int(n_blocks), scratch.data_ptr(), int(max_stride),
                     scratch.data_ptr() + n_blocks * 4 * max_stride * 64, int(bt_cap), cur_g[job:].data_ptr(),
                     off_g[begin:].data_ptr(), cnt_g[begin:].data_ptr(), oqp_g.data_ptr(), otp_g.data_ptr(),
-                    st_ptr, 0,
+                    st_ptr, _evo_bx_ptr,
                 )
+                del _evo_bx_keep
                 if rc != 0:
                     return None
 

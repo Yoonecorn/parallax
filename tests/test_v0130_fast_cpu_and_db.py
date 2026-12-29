@@ -1686,10 +1686,11 @@ def test_download_db_swissprot_points_to_v110_token_enabled_asset():
     assert sp["release"] == "2026_04"
     assert sp["scoring_version"] == 11
     assert sp.get("has_tok_store") is True
-    assert sp["archive_name"] == "swissprot_2026_04_v110.pxdb.tar.gz"
-    assert sp["subdir"] == "swissprot_2026_04_v110.pxdb"
-    assert sp["size_bytes"] == 1774210146
-    assert sp["url"] == "https://github.com/openevidence/parallax/releases/download/v1.1.0/swissprot_2026_04_v110.pxdb.tar.gz"
-    assert sp["sha256"] == "b3273d370b44e28b22bb7667840b6e221948f6d99402f7ba39bfe1a27f3f6e81"
+    assert sp.get("has_dual_depth_tok") is True
+    assert sp["archive_name"] == "swissprot_2026_04_v130.pxdb.tar.gz"
+    assert sp["subdir"] == "swissprot_2026_04_v130.pxdb"
+    assert sp["size_bytes"] == 1800228542
+    assert sp["url"] == "https://github.com/openevidence/parallax/releases/download/v1.3.0/swissprot_2026_04_v130.pxdb.tar.gz"
+    assert sp["sha256"] == "39d5b784c9ee038a1f55264f31d5aae5c4a9e14af9d27a563501b83beedba98d"
     # Fast aa_only registry entry stays cleanly intact on v0.13.0
     assert dbs["swissprot-fast"]["archive_name"] == "swissprot_2026_04_aa_only.pxdb.tar.gz"

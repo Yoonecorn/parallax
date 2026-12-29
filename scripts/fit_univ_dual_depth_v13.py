@@ -228,8 +228,9 @@ def kmeans_torch_det(x_np: np.ndarray, k: int, n_iter: int = 20, seed: int = 100
             xb = x[s:min(N, s + 32768)]
             d2 = c_n2.unsqueeze(0) - 2.0 * (xb @ c.T)
             lab = torch.argmin(d2, dim=1)
-            sums.index_add_(0, lab, xb)
-            cnts.index_add_(0, lab, torch.ones(len(xb), device=dev, dtype=torch.float32))
+            oh = torch.nn.functional.one_hot(lab, num_classes=k).to(torch.float32)
+            sums += oh.T @ xb
+            cnts += oh.sum(dim=0)
         non_empty = cnts > 0
         c[non_empty] = sums[non_empty] / cnts[non_empty].unsqueeze(1)
     return c.cpu().numpy().astype(np.float32)
@@ -322,6 +323,140 @@ def encode_dual_L12_L24(
     return {"pool12": p12, "pool24": p24, "h12": h12_out, "h24": h24_out}
 
 
+
+def calibrate_sym_pp_gapped_lam_only(in_tok_npz: Path, sp_seqs: list[str], out_dir: Path, models, dev: torch.device) -> dict:
+    """Calibrate Step-6 `gapped_lam_scale` on `conf >= 0.62` zero-overlap folded domains under real `t_rvq` + symmetric 20-AA PP,
+    preserving `in_tok_npz` projections & PQ codebooks bit-for-bit (`100%` zero-rebuild `.pxdb` compatibility with v1.3.0!)."""
+    from parallax import dp, engine as eng
+    from parallax._tok_manifold import UniversalTokenManifold
+    from parallax.quantize import encode_rvq_4x16_tensor
+    from parallax.tables import BLOSUM62_NATS, MAT3DI_NATS, CALIBRATED_GO, CALIBRATED_GE, CALIBRATED_GO_J, CALIBRATED_GE_J, CALIBRATED_W_3DI_MAX
+
+    t0 = time.perf_counter()
+    tm_base = UniversalTokenManifold(in_tok_npz)
+    base_lam_v13 = float(tm_base.gapped_lam_scale)
+    c_cal_v = max(0.1, float(getattr(models, "c_cal", 0.6901)))
+    tm_base.bind_evo_priors(models.aa_bg, models.b62_probs)
+    dp.set_rvq_conf_lut(eng.rvq_conf_scale_lut(c_cal_v, True))
+
+    cand_aa = [protein_to_aa_idx(s) for s in sp_seqs[:1800]]
+    _, _, cf_all, _ = models.runner.encode_aa_list(cand_aa, need_pssm=False, need_pooled=False, need_top2_conf=True)[:4]
+    cp_aa_list = [
+        a for a, cf in zip(cand_aa, cf_all)
+        if np.any(a < 20) and float(np.mean(cf[a < 20])) >= 0.62
+    ][:600]
+    n_cp = len(cp_aa_list); n_h = n_cp // 2
+    assert n_cp >= 400, f"Expected >=400 folded zero-overlap domains, got {n_cp}"
+
+    tok_d: dict = {}
+    cp_s3, _, cp_cf, _, _, cp_pr = models.runner.encode_aa_list(
+        cp_aa_list, need_pssm=False, need_pooled=False, need_3di_prof=True, need_top2_conf=True,
+        tok_manifold=tm_base, tok_out=tok_d, need_tok_query_z=True, need_tok_codes=True, tok_c_cal=c_cal_v,
+    )
+    # Also grab raw float32 pssm for target t_rvq encoding (matching engine.py:1389-1392 verbatim!)
+    _, _, _, cp_ps, _ = models.runner.encode_aa_list(cp_aa_list, need_pssm=True, need_pooled=False, need_top2_conf=False)
+
+    cp_off = np.zeros(n_cp + 1, dtype=np.int64)
+    cp_lens = np.array([len(a) for a in cp_aa_list], dtype=np.int32)
+    np.cumsum(cp_lens, out=cp_off[1:])
+    cp_aa_f = np.concatenate(cp_aa_list)
+    cp_s3_f = np.concatenate(cp_s3); cp_cf_f = np.concatenate(cp_cf)
+    cp_pr_f = np.ascontiguousarray(np.concatenate(cp_pr, axis=0), dtype=np.int8)
+    cp_ps_f = np.ascontiguousarray(np.concatenate(cp_ps, axis=0), dtype=np.float32)
+    cp_vq_f = np.concatenate(tok_d["p3_vq"])
+    cp_pq_f = np.concatenate(tok_d["tok_pq4"])
+    cp_qz_f = np.ascontiguousarray(np.concatenate(tok_d["z_i8"], axis=0), dtype=np.int8)
+    cp_dm_f = np.ascontiguousarray(np.concatenate(tok_d["q_dm_i8"], axis=0), dtype=np.int8)
+    cp_dp_f = np.ascontiguousarray(np.concatenate(tok_d["q_dp_i8"], axis=0), dtype=np.int8)
+
+    t3_c = (1 + np.clip(np.rint(cp_cf_f * 6.0).astype(np.int32), 0, 6)).astype(np.uint8)
+    cp_t3 = (cp_s3_f & np.uint8(0x1F)) | (t3_c << np.uint8(5))
+    cp_tb3 = dp.compute_target_3di_bias_u8(cp_off, cp_aa_f, cp_t3, MAT3DI_NATS)
+    cp_qb3 = dp.compute_3di_comp_bias_cpu(cp_off, cp_aa_f, cp_s3_f, MAT3DI_NATS, q_stride=1, q_3di_prof_flat=cp_pr_f)
+    w3_v = float(getattr(models, "w_3di_max", CALIBRATED_W_3DI_MAX))
+    cp_qal = ((w3_v / c_cal_v) * np.sqrt(np.clip(cp_cf_f, 0.0, 1.0))).astype(np.float32)
+    t_tb_u8 = tm_base.compute_target_tok_bias_u8(cp_off, cp_aa_f, cp_pq_f)
+
+    abg_g = torch.from_numpy(np.log(np.maximum(1e-12, models.aa_bg[:20]))).to(dev)
+    b62p_g = torch.from_numpy(models.b62_probs[:20, :20]).to(dev)
+    b62n_g = torch.from_numpy(np.ascontiguousarray(BLOSUM62_NATS[:20, :20], dtype=np.float32)).to(dev)
+    aa19_g = torch.from_numpy(np.minimum(cp_aa_f, 19).astype(np.int64)).to(dev)
+    p_evo_g = torch.softmax(torch.from_numpy(cp_ps_f).to(dev) + abg_g, dim=-1)
+    p_post_g = 0.5 * b62p_g.index_select(0, aa19_g) + 0.5 * p_evo_g
+    dm_g_all = (torch.log(p_post_g.clamp_min(1e-5)) - abg_g) - b62n_g.index_select(0, aa19_g)
+    trvq_g = encode_rvq_4x16_tensor(dm_g_all, torch.from_numpy(np.ascontiguousarray(models.rvq_cb, dtype=np.float32)).to(dev)).view(torch.int16)
+
+    qg_base = {
+        "s_offsets": torch.from_numpy(cp_off).to(dev), "q_aa": torch.from_numpy(cp_aa_f).to(dev),
+        "q_3di": torch.from_numpy(cp_s3_f).to(dev), "q_alpha": torch.from_numpy(cp_qal).to(dev),
+        "q_bias": torch.from_numpy(cp_qb3).to(dev), "q_3di_prof": torch.from_numpy(cp_pr_f).to(dev),
+    }
+    tg_cal = {
+        "t_offsets": torch.from_numpy(cp_off).to(dev), "t_aa": torch.from_numpy(cp_aa_f).to(dev),
+        "t_3di": torch.from_numpy(cp_t3).to(dev), "t_rvq": trvq_g,
+        "t_bias": torch.from_numpy(cp_tb3).to(dev), "t_p3_vq": torch.from_numpy(cp_vq_f).to(dev),
+        "t_tok_pq4": torch.from_numpy(cp_pq_f.view(np.int32)).to(dev), "t_tok_bias": torch.from_numpy(t_tb_u8).to(dev),
+    }
+    pq_ff = np.repeat(np.arange(0, n_h, dtype=np.int32), n_cp - n_h)
+    pt_ff = np.tile(np.arange(n_h, n_cp, dtype=np.int32), n_h)
+    po_ff = np.zeros(len(pq_ff), dtype=np.int32); pl_ff = cp_lens[pq_ff]
+
+    # 1. Exact v1.3.0 v2 baseline (without q_dm_i8 / q_dp_i8) with real t_rvq
+    qg_nosym = dict(qg_base)
+    tm_base.attach_to_q_gpu(qg_nosym, tm_base.build_query_buffers(cp_off, cp_aa_f, cp_cf_f, cp_qz_f, c_cal_v, q_stride=1), dev)
+    se_ff0, sj_nosym = dp.fsw3_dual_score_batch_cuda(
+        pq_ff, pt_ff, po_ff, pl_ff, qg_nosym, tg_cal, models.rvq_cb, BLOSUM62_NATS, MAT3DI_NATS,
+        CALIBRATED_GO, CALIBRATED_GE, 500.0, -500.0, False, True, q_stride=1,
+        go_j=CALIBRATED_GO_J, ge_j=CALIBRATED_GE_J, fs_j=500.0, t_offsets_cpu=cp_off,
+    )
+    _, rj_nosym = dp.fsw3_dual_score_batch_cuda(
+        pq_ff, pt_ff, po_ff, pl_ff, qg_nosym, tg_cal, models.rvq_cb, BLOSUM62_NATS, MAT3DI_NATS,
+        CALIBRATED_GO, CALIBRATED_GE, 500.0, -500.0, True, True, q_stride=1,
+        go_j=CALIBRATED_GO_J, ge_j=CALIBRATED_GE_J, fs_j=500.0, t_offsets_cpu=cp_off,
+    )
+
+    # 2. Exact v1.4.0 symmetric 20-AA PP (with q_dm_i8 / q_dp_i8) with real t_rvq
+    qg_sym = dict(qg_base)
+    tm_base.attach_to_q_gpu(
+        qg_sym,
+        tm_base.build_query_buffers(cp_off, cp_aa_f, cp_cf_f, cp_qz_f, c_cal_v, q_stride=1, q_dm_i8_flat=cp_dm_f, q_dp_i8_flat=cp_dp_f),
+        dev,
+    )
+    _, sj_sym = dp.fsw3_dual_score_batch_cuda(
+        pq_ff, pt_ff, po_ff, pl_ff, qg_sym, tg_cal, models.rvq_cb, BLOSUM62_NATS, MAT3DI_NATS,
+        CALIBRATED_GO, CALIBRATED_GE, 500.0, -500.0, False, True, q_stride=1,
+        go_j=CALIBRATED_GO_J, ge_j=CALIBRATED_GE_J, fs_j=500.0, t_offsets_cpu=cp_off,
+    )
+    _, rj_sym = dp.fsw3_dual_score_batch_cuda(
+        pq_ff, pt_ff, po_ff, pl_ff, qg_sym, tg_cal, models.rvq_cb, BLOSUM62_NATS, MAT3DI_NATS,
+        CALIBRATED_GO, CALIBRATED_GE, 500.0, -500.0, True, True, q_stride=1,
+        go_j=CALIBRATED_GO_J, ge_j=CALIBRATED_GE_J, fs_j=500.0, t_offsets_cpu=cp_off,
+    )
+
+    unrel = se_ff0 < 15.5
+    cal_jb = models.cal_joint_blastp
+    ql_u = pl_ff[unrel].astype(np.float64); tl_u = cp_lens[pt_ff[unrel]].astype(np.float64)
+    mu_u = np.maximum(0.0, (np.log(np.maximum(1e-12, cal_jb.K_rev * ql_u * tl_u)) - math.log(math.log(2.0))) / cal_jb.lam_rev)
+    q995_nosym = float(np.quantile(np.maximum(0.0, sj_nosym[unrel].astype(np.float64) - np.maximum(0.0, rj_nosym[unrel].astype(np.float64) - mu_u)), 0.995))
+    q995_sym   = float(np.quantile(np.maximum(0.0, sj_sym[unrel].astype(np.float64)   - np.maximum(0.0, rj_sym[unrel].astype(np.float64)   - mu_u)), 0.995))
+    gapped_lam_v14 = float(min(base_lam_v13, base_lam_v13 * (q995_nosym / max(1e-6, q995_sym))))
+
+    in_d = dict(np.load(in_tok_npz, allow_pickle=False))
+    in_d["gapped_lam_scale"] = np.float64(gapped_lam_v14)
+    in_d["gapped_corrob_scale"] = np.float64(gapped_lam_v14)
+    tok_out_p = out_dir / "univ_tok_dual_v3.npz"
+    np.savez_compressed(tok_out_p, **in_d)
+    log(f"Calibrated v1.4.0 univ_tok_dual_v3.npz ({tok_out_p.stat().st_size:,} B): n_cp={n_cp}, q995_v13={q995_nosym:.4f}, q995_v14={q995_sym:.4f}, gapped_lam_scale={base_lam_v13:.6f} -> {gapped_lam_v14:.6f} in {time.perf_counter()-t0:.1f}s")
+    return {
+        "n_cp_folded": n_cp,
+        "base_lam_v13": round(base_lam_v13, 6),
+        "q995_v13_nosym": round(q995_nosym, 4),
+        "q995_v14_sym": round(q995_sym, 4),
+        "gapped_lam_scale_v14": round(gapped_lam_v14, 6),
+        "tok_v3_b64": base64.b64encode(tok_out_p.read_bytes()).decode("ascii"),
+    }
+
+
 def main() -> dict:
     t0 = time.perf_counter()
     import argparse
@@ -329,6 +464,8 @@ def main() -> dict:
     ap.add_argument("--prepared-dir", type=Path, required=True)
     ap.add_argument("--disjoint-dir", type=Path, default=None)
     ap.add_argument("--clean-cache-fasta", type=Path, default=None)
+    ap.add_argument("--calibrate-gapped-lam-only", action="store_true")
+    ap.add_argument("--in-tok-npz", type=Path, default=None)
     ap.add_argument("--out-dir", type=Path, required=True)
     args = ap.parse_args()
     prep = args.prepared_dir
@@ -375,6 +512,11 @@ def main() -> dict:
     log(f"Verified {len(sp_seqs):,} zero-overlap (<29.5% SW, 0 >=15-AA substring) Swiss-Prot sequences: {overlap_audit}")
 
     models = eng.ParallaxModels(device="cuda", quiet=True)
+    if args.calibrate_gapped_lam_only:
+        assert args.in_tok_npz is not None and args.in_tok_npz.is_file()
+        cal_meta = calibrate_sym_pp_gapped_lam_only(args.in_tok_npz, sp_seqs, out_dir, models, torch.device("cuda"))
+        cal_meta["overlap_audit"] = overlap_audit
+        return cal_meta
     orig_tm = eng.load_legacy_token_manifold()
     assert orig_tm is not None and orig_tm.format_id == 'univ_tok_p3_v2', f'Expected univ_tok_p3_v2 reference, got {getattr(orig_tm, "format_id", None)}'
     fm_top = models.fold_manifold
@@ -612,12 +754,12 @@ def main() -> dict:
 
         # Step 6: Exact w_tok_star-weighted Pass-2 Q99.5 gapped_lam_scale calibration on 600 zero-overlap folded proteins!
         orig_npz = np.load(orig_tm.npz_path, allow_pickle=False)
-        cp_idx = folded_idx[:600]
+        cp_idx = list(range(min(600, len(cand_aa))))
         n_cp = len(cp_idx); n_h = n_cp // 2
         cp_aa_list = [cand_aa[i] for i in cp_idx]
         orig_f_d: dict = {}
-        cp_s3, _, cp_cf, _, _, cp_pr = models.runner.encode_aa_list(
-            cp_aa_list, need_pssm=False, need_pooled=False, need_3di_prof=True, need_top2_conf=True,
+        cp_s3, _, cp_cf, cp_ps, _, cp_pr = models.runner.encode_aa_list(
+            cp_aa_list, need_pssm=True, need_pooled=False, need_3di_prof=True, need_top2_conf=True,
             tok_manifold=orig_tm, tok_out=orig_f_d, need_tok_query_z=True, need_tok_codes=True,
         )
 
@@ -665,15 +807,17 @@ def main() -> dict:
             gapped_lam_scale=np.float64(orig_tm.gapped_lam_scale),
             gapped_corrob_scale=np.float64(orig_tm.gapped_lam_scale),
         )
-        # Temporary placeholder W_tok (1024, 64) only so stock UniversalTokenManifold loads tmp_tok_v3 for Step-6 Q99.5!
-        np.savez_compressed(tmp_tok_p, **{**tok_payload, "W_tok": np.zeros((1024, 64), dtype=np.float32)})
+        np.savez_compressed(tmp_tok_p, **tok_payload)
         tm_step6 = UniversalTokenManifold(tmp_tok_p)
+        tm_step6.bind_evo_priors(models.aa_bg, models.b62_probs)
+        dp.set_rvq_conf_lut(eng.rvq_conf_scale_lut(c_cal_v, True))
 
         cp_off = np.zeros(n_cp + 1, dtype=np.int64)
         cp_lens = np.array([len(a) for a in cp_aa_list], dtype=np.int32)
         np.cumsum(cp_lens, out=cp_off[1:])
         cp_aa_f = np.concatenate(cp_aa_list)
         cp_s3_f = np.concatenate(cp_s3); cp_cf_f = np.concatenate(cp_cf)
+        cp_ps_f = np.ascontiguousarray(np.concatenate(cp_ps, axis=0), dtype=np.float32)
         cp_pr_f = np.ascontiguousarray(np.concatenate(cp_pr, axis=0), dtype=np.int8)
         cp_vq_f = np.concatenate(orig_f_d["p3_vq"])
         t3_c = (1 + np.clip(np.rint(cp_cf_f * 6.0).astype(np.int32), 0, 6)).astype(np.uint8)
@@ -683,36 +827,67 @@ def main() -> dict:
         w3_v = float(getattr(models, "w_3di_max", CALIBRATED_W_3DI_MAX))
         cp_qal = ((w3_v / c_cal_v) * np.sqrt(np.clip(cp_cf_f, 0.0, 1.0))).astype(np.float32)
 
+        # Encode real target RVQ residuals (exact engine.py:1389-1392 formula!) + symmetric query (q_dm_i8, q_dp_i8)!
+        from parallax.quantize import encode_rvq_4x16_tensor
+        abg_g = torch.from_numpy(np.log(np.maximum(1e-12, models.aa_bg[:20]))).to(dev)
+        b62p_g = torch.from_numpy(models.b62_probs[:20, :20]).to(dev)
+        b62n_g = torch.from_numpy(np.ascontiguousarray(BLOSUM62_NATS[:20, :20], dtype=np.float32)).to(dev)
+        aa19_g = torch.from_numpy(np.minimum(cp_aa_f, 19).astype(np.int64)).to(dev)
+        ps_g_all = torch.from_numpy(cp_ps_f).to(dev)
+        p_evo_g = torch.softmax(ps_g_all + abg_g, dim=-1)
+        p_b62_g = b62p_g.index_select(0, aa19_g)
+        p_post_g = 0.5 * p_b62_g + 0.5 * p_evo_g
+        dm_g_all = (torch.log(p_post_g.clamp_min(1e-5)) - abg_g) - b62n_g.index_select(0, aa19_g)
+        dp_g_all = p_post_g - p_b62_g
+        trvq_g = encode_rvq_4x16_tensor(dm_g_all, torch.from_numpy(np.ascontiguousarray(models.rvq_cb, dtype=np.float32)).to(dev)).view(torch.int16)
+
+        lut_g = torch.from_numpy(eng.rvq_conf_scale_lut(c_cal_v, True)).to(dev)
+        cc_g = torch.from_numpy(t3_c.astype(np.int64)).to(dev)
+        val_g = (torch.from_numpy(cp_aa_f).to(dev) < 20).unsqueeze(1)
+        qdm_all = torch.round(torch.where(val_g, (32.0 * dm_g_all).nan_to_num(0.0), 0.0).clamp(-127.0, 127.0)).to(torch.int8).cpu().numpy()
+        qdp_all = torch.round(torch.where(val_g, (127.0 * dp_g_all).nan_to_num(0.0), 0.0).clamp(-127.0, 127.0)).to(torch.int8).cpu().numpy()
+
         qg_b = {"s_offsets": torch.from_numpy(cp_off).to(dev), "q_aa": torch.from_numpy(cp_aa_f).to(dev),
                 "q_3di": torch.from_numpy(cp_s3_f).to(dev), "q_alpha": torch.from_numpy(cp_qal).to(dev),
                 "q_bias": torch.from_numpy(cp_qb3).to(dev), "q_3di_prof": torch.from_numpy(cp_pr_f).to(dev)}
         tg_b = {"t_offsets": torch.from_numpy(cp_off).to(dev), "t_aa": torch.from_numpy(cp_aa_f).to(dev),
-                "t_3di": torch.from_numpy(cp_t3).to(dev), "t_rvq": torch.zeros(len(cp_aa_f), dtype=torch.int16, device=dev),
+                "t_3di": torch.from_numpy(cp_t3).to(dev), "t_rvq": trvq_g,
                 "t_bias": torch.from_numpy(cp_tb3).to(dev), "t_p3_vq": torch.from_numpy(cp_vq_f).to(dev)}
         pq_ff = np.repeat(np.arange(0, n_h, dtype=np.int32), n_cp - n_h)
         pt_ff = np.tile(np.arange(n_h, n_cp, dtype=np.int32), n_h)
         po_ff = np.zeros(len(pq_ff), dtype=np.int32); pl_ff = cp_lens[pq_ff]
-        z_rvq_cb = np.zeros((4, 16, 20), dtype=np.float32)
 
         se_ff0, _ = dp.fsw3_dual_score_batch_cuda(
-            pq_ff, pt_ff, po_ff, pl_ff, qg_b, tg_b, z_rvq_cb, BLOSUM62_NATS, MAT3DI_NATS,
+            pq_ff, pt_ff, po_ff, pl_ff, qg_b, {**tg_b, "t_rvq": torch.zeros_like(trvq_g)},
+            np.zeros((4, 16, 20), dtype=np.float32), BLOSUM62_NATS, MAT3DI_NATS,
             CALIBRATED_GO, CALIBRATED_GE, 500.0, -500.0, False, False, q_stride=1, t_offsets_cpu=cp_off,
         )
         unrel_ff = se_ff0 < 15.5
         cal_jb = models.cal_joint_blastp
 
-        def _q995(tm_o, qz_arr, tpq_arr) -> float:
+        z_rvq_zero = np.zeros((4, 16, 20), dtype=np.float32)
+        def _q995(tm_o, qz_arr, tpq_arr, use_real_rvq: bool, qdm_arr=None, qdp_arr=None) -> float:
             qg_c = dict(qg_b)
-            tm_o.attach_to_q_gpu(qg_c, tm_o.build_query_buffers(cp_off, cp_aa_f, cp_cf_f, qz_arr, c_cal_v, q_stride=1), dev)
+            tm_o.attach_to_q_gpu(
+                qg_c,
+                tm_o.build_query_buffers(cp_off, cp_aa_f, cp_cf_f, qz_arr, c_cal_v, q_stride=1, q_dm_i8_flat=qdm_arr, q_dp_i8_flat=qdp_arr),
+                dev,
+            )
             tbf = tm_o.compute_target_tok_bias_u8(cp_off, cp_aa_f, tpq_arr)
-            tg_c = {**tg_b, "t_tok_pq4": torch.from_numpy(tpq_arr.view(np.int32)).to(dev), "t_tok_bias": torch.from_numpy(tbf).to(dev)}
+            tg_c = {
+                **tg_b,
+                "t_rvq": (trvq_g if use_real_rvq else torch.zeros_like(trvq_g)),
+                "t_tok_pq4": torch.from_numpy(tpq_arr.view(np.int32)).to(dev),
+                "t_tok_bias": torch.from_numpy(tbf).to(dev),
+            }
+            rcb_use = models.rvq_cb if use_real_rvq else z_rvq_zero
             _, sj = dp.fsw3_dual_score_batch_cuda(
-                pq_ff, pt_ff, po_ff, pl_ff, qg_c, tg_c, z_rvq_cb, BLOSUM62_NATS, MAT3DI_NATS,
+                pq_ff, pt_ff, po_ff, pl_ff, qg_c, tg_c, rcb_use, BLOSUM62_NATS, MAT3DI_NATS,
                 CALIBRATED_GO, CALIBRATED_GE, 500.0, -500.0, False, True, q_stride=1,
                 go_j=CALIBRATED_GO_J, ge_j=CALIBRATED_GE_J, fs_j=500.0, t_offsets_cpu=cp_off,
             )
             _, rj = dp.fsw3_dual_score_batch_cuda(
-                pq_ff, pt_ff, po_ff, pl_ff, qg_c, tg_c, z_rvq_cb, BLOSUM62_NATS, MAT3DI_NATS,
+                pq_ff, pt_ff, po_ff, pl_ff, qg_c, tg_c, rcb_use, BLOSUM62_NATS, MAT3DI_NATS,
                 CALIBRATED_GO, CALIBRATED_GE, 500.0, -500.0, True, True, q_stride=1,
                 go_j=CALIBRATED_GO_J, ge_j=CALIBRATED_GE_J, fs_j=500.0, t_offsets_cpu=cp_off,
             )
@@ -721,10 +896,18 @@ def main() -> dict:
             net = np.maximum(0.0, sj[unrel_ff].astype(np.float64) - np.maximum(0.0, rj[unrel_ff].astype(np.float64) - mu_u))
             return float(np.quantile(net, 0.995))
 
-        q995_orig = _q995(orig_tm, np.ascontiguousarray(np.concatenate(orig_f_d["z_i8"], axis=0), dtype=np.int8), np.concatenate(orig_f_d["tok_pq4"]))
-        q995_dual = _q995(tm_step6, np.ascontiguousarray(np.concatenate(qz_dual_list, axis=0), dtype=np.int8), np.concatenate(tpq_dual_list))
-        # Exact w_tok_star-weighted Pass-2 structural score calibration (0 magic constants!):
-        gapped_lam_dual = float(min(1.0, float(orig_tm.gapped_lam_scale) * ((1.0 - w_tok_star) + w_tok_star * (q995_orig / max(1e-6, q995_dual)))))
+        qz_orig_cat = np.ascontiguousarray(np.concatenate(orig_f_d["z_i8"], axis=0), dtype=np.int8)
+        tpq_orig_cat = np.concatenate(orig_f_d["tok_pq4"])
+        qz_dual_cat = np.ascontiguousarray(np.concatenate(qz_dual_list, axis=0), dtype=np.int8)
+        tpq_dual_cat = np.concatenate(tpq_dual_list)
+
+        # Exact telescoping Q99.5 calibration: (Pass-2 MSA base) * (L12+L24 token shift) * (Symmetric 20-AA PP shift)
+        q995_orig = _q995(orig_tm, qz_orig_cat, tpq_orig_cat, False)
+        q995_tok13 = _q995(tm_step6, qz_dual_cat, tpq_dual_cat, False)
+        s_tok13 = float(orig_tm.gapped_lam_scale) * ((1.0 - w_tok_star) + w_tok_star * (q995_orig / max(1e-6, q995_tok13)))
+        q995_nosym_rvq = _q995(tm_step6, qz_dual_cat, tpq_dual_cat, True, None, None)
+        q995_dual = _q995(tm_step6, qz_dual_cat, tpq_dual_cat, True, qdm_all, qdp_all)
+        gapped_lam_dual = float(min(1.0, s_tok13 * (q995_nosym_rvq / max(1e-6, q995_dual))))
 
         tok_payload["gapped_lam_scale"] = np.float64(gapped_lam_dual)
         tok_payload["gapped_corrob_scale"] = np.float64(gapped_lam_dual)

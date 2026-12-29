@@ -8,7 +8,7 @@ import numpy as np
 from . import tables as t, dp as d, evalue as e
 
 _I, _L, _D, _P = C.c_int32, C.c_int64, C.c_double, C.c_void_p
-ARRAYS_ABI_VERSION = 10
+ARRAYS_ABI_VERSION = 11
 _EXT = ".dylib" if sys.platform == "darwin" else ".so"
 try:
     lib = C.CDLL(str(Path(__file__).parent / "_native" / f"libparallax_arrays{_EXT}"))
@@ -29,10 +29,10 @@ try:
         ("set_rvq_conf_lut_cpp", [_P]),
         ("evo_mgf_two_sided_cpp", [_L, _L, _L, _I] + [_P] * 12 + [_I] + [_P] * 4 + [_D, _D, _I, _P]),
         ("joint_mgf_two_sided_cpp", [_L, _L, _L, _I] + [_P] * 9 + [_I] + [_P] * 6 + [_I, _P, _I] + [_P] * 5 + [_D, _D, _P, _D, _I, _P]),
-        ("tau_3di_pairs_cpp", [_L, _L, _L] + [_P] * 10 + [_I, _P]),
+        ("tau_3di_pairs_cpp", [_L, _L, _L] + [_P] * 10 + [_I, _P, _P, _P]),
         ("evo_mgf_prescreen_cpp", [_L, _L, _L, _I] + [_P] * 13 + [_I] + [_P] * 4 + [_I, _P]),
         ("joint_mgf_query_precomp_cpp", [_L, _I] + [_P] * 8 + [_I, _P, _I] + [_P] * 3 + [_D, _D, _P, _I] + [_P] * 5),
-        ("joint_mgf_target_solve_cpp", [_L, _L, _I] + [_P] * 10 + [_I, _P, _I] + [_P] * 4 + [_D, _P, _D, _P]),
+        ("joint_mgf_target_solve_cpp", [_L, _L, _I] + [_P] * 10 + [_I, _P, _I] + [_P] * 4 + [_D, _P, _D, _P, _P, _P]),
         ("target_seq_digests_u64_cpp", [_L, _P, _P, _P, _P]),
         ("henikoff_3di_profiles_batch_cpp", [_I] + [_P] * 15 + [_D, _D] + [_P] * 4),
     ]:

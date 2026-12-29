@@ -1278,20 +1278,37 @@ def compute_symmetric_bartlett_tau_3di_pairs(
     pair_q_idx, pair_t_idx, pair_q_off, pair_q_len,
     q_offsets, q_3di_flat, t_offsets, t_3di_flat, is_protein: bool,
     pair_ph_mask=np.empty(0, dtype=np.int32),
+    pair_t_off=np.empty(0, dtype=np.int32),
+    pair_t_len=np.empty(0, dtype=np.int32),
 ) -> np.ndarray:
     """Exact symmetric pairwise Bartlett 3Di variance factor mirroring host_arrays.cpp line-for-line."""
     P = pair_q_idx.shape[0]
     out = np.ones(P, dtype=np.float32)
     step = 1 if is_protein else 3
     has_pm = pair_ph_mask.shape[0] == P
+    has_tspan = (pair_t_off.shape[0] == P) and (pair_t_len.shape[0] == P)
     for k in prange(P):
         si = int(pair_q_idx[k])
         ti = int(pair_t_idx[k])
         qs = int(q_offsets[si]) + int(pair_q_off[k])
         raw_l = int(pair_q_len[k])
         Lq = raw_l & 0x0FFFFFFF
-        ts = int(t_offsets[ti])
-        Lt = int(t_offsets[ti + 1]) - ts
+        ts0 = int(t_offsets[ti])
+        te0 = int(t_offsets[ti + 1])
+        if has_tspan:
+            off_k = int(pair_t_off[k])
+            if off_k < 0:
+                off_k = 0
+            ts = ts0 + off_k
+            if ts > te0:
+                ts = te0
+            len_k = int(pair_t_len[k])
+            if len_k < 0:
+                len_k = 0
+            Lt = min(te0 - ts, len_k)
+        else:
+            ts = ts0
+            Lt = te0 - ts0
         nq = (Lq + step - 1) // step if step > 1 else Lq
         n_min = min(nq, Lt)
         if n_min < 6:
@@ -1334,6 +1351,7 @@ def compute_symmetric_bartlett_tau_3di_pairs(
 def _precompute_target_joint_mgf(
     uniq_t, t_offsets, t_aa_flat, t_3di_flat, t_rvq_flat, t_bias_flat,
     rvq_cb, b62, aa_bg, bg3, al: float, lam_grid, rvq_lut,
+    ut_off=np.empty(0, dtype=np.int32), ut_len=np.empty(0, dtype=np.int32),
 ):
     U = uniq_t.shape[0]
     G = lam_grid.shape[0]
@@ -1353,10 +1371,25 @@ def _precompute_target_joint_mgf(
             bg_aa[a, g] = s
     E_Ta = np.empty((U, 20, G), dtype=np.float64)
     P_T3 = np.empty((U, 20, G), dtype=np.float64)
+    has_ut_sp = (ut_off.shape[0] == U) and (ut_len.shape[0] == U)
     for u in prange(U):
         ti = int(uniq_t[u])
-        ts = int(t_offsets[ti])
-        te = int(t_offsets[ti + 1])
+        ts0 = int(t_offsets[ti])
+        te0 = int(t_offsets[ti + 1])
+        if has_ut_sp:
+            off_u = int(ut_off[u])
+            if off_u < 0:
+                off_u = 0
+            ts = ts0 + off_u
+            if ts > te0:
+                ts = te0
+            len_u = int(ut_len[u])
+            if len_u < 0:
+                len_u = 0
+            te = min(te0, ts + len_u)
+        else:
+            ts = ts0
+            te = te0
         acc_a = np.zeros((20, G), dtype=np.float64)
         acc_3 = np.zeros((20, G), dtype=np.float64)
         n_v = 0.0
@@ -1793,6 +1826,8 @@ def solve_joint_product_mgf_ya_fast(
     rvq_cb: np.ndarray | None = None,
     w_3di: float | None = None,
     target_budget_bytes: int = 0,
+    pair_t_off: np.ndarray | None = None,
+    pair_t_len: np.ndarray | None = None,
 ) -> np.ndarray:
     """Two-sided q_3di_prof + t_rvq Product-MGF ratio combined with Newey-West symmetric Bartlett tau_3di(Q,T)."""
     P = int(pair_q_idx.shape[0])
@@ -1807,9 +1842,27 @@ def solve_joint_product_mgf_ya_fast(
     tb_arr = t_bias_flat if (t_bias_flat is not None and len(t_bias_flat) == len(t_3di_flat)) else np.empty(0, dtype=np.uint8)
     trvq_arr = t_rvq_flat if (t_rvq_flat is not None and len(t_rvq_flat) == len(t_aa_flat)) else np.empty(0, dtype=np.uint16)
     rcb_arr = rvq_cb if (rvq_cb is not None and rvq_cb.shape[0] == 4) else np.zeros((1, 16, 20), dtype=np.float32)
-    uniq_t, inv_t = np.unique(pair_t_idx, return_inverse=True)
-    uniq_t64 = np.ascontiguousarray(uniq_t, dtype=np.int64)
-    inv_t64 = np.ascontiguousarray(inv_t, dtype=np.int64)
+    has_tspan = (pair_t_off is not None and pair_t_len is not None)
+    if has_tspan:
+        toff_i64 = np.asarray(t_offsets, dtype=np.int64)
+        pt_i64 = np.asarray(pair_t_idx, dtype=np.int64)
+        t_lens_p = np.maximum(0, toff_i64[pt_i64 + 1] - toff_i64[pt_i64])
+        pto_c = np.clip(np.asarray(pair_t_off, dtype=np.int64), 0, t_lens_p).astype(np.int32)
+        ptl_c = np.clip(np.asarray(pair_t_len, dtype=np.int64), 0, t_lens_p - pto_c.astype(np.int64)).astype(np.int32)
+        ut_idx, ut_off, ut_len, inv_t64 = _unique_query_windows(pair_t_idx, pto_c, ptl_c)
+        uniq_t64 = np.ascontiguousarray(ut_idx, dtype=np.int64)
+        ut_off_arr = np.ascontiguousarray(ut_off, dtype=np.int32)
+        ut_len_arr = np.ascontiguousarray(ut_len, dtype=np.int32)
+        ut_starts64 = np.ascontiguousarray(toff_i64[uniq_t64] + ut_off_arr.astype(np.int64), dtype=np.int64)
+    else:
+        pto_c = np.empty(0, dtype=np.int32)
+        ptl_c = np.empty(0, dtype=np.int32)
+        uniq_t, inv_t = np.unique(pair_t_idx, return_inverse=True)
+        uniq_t64 = np.ascontiguousarray(uniq_t, dtype=np.int64)
+        inv_t64 = np.ascontiguousarray(inv_t, dtype=np.int64)
+        ut_off_arr = np.empty(0, dtype=np.int32)
+        ut_len_arr = np.empty(0, dtype=np.int32)
+        ut_starts64 = np.empty(0, dtype=np.int64)
     has_prof = (q_3di_prof_flat is not None) and (q_3di_prof_flat.shape[0] == q_aa_flat.shape[0])
     qp_arr = q_3di_prof_flat if has_prof else np.zeros((1, 20), dtype=np.int8)
     has_tb = len(tb_arr) == len(t_3di_flat)
@@ -1851,7 +1904,7 @@ def solve_joint_product_mgf_ya_fast(
         maps = [m for m in (_st._mapping(x) for x in (ta8, t38, trvq16, tb8)) if m is not None]
         y3 = np.empty(P, dtype=np.float32)
         tau3 = np.empty(P, dtype=np.float32)
-        b_aa = max(1, target_budget_bytes // 5) if (target_budget_bytes > 0 and maps and int(to64[-1]) > max(1, target_budget_bytes // 5)) else 0
+        b_aa = max(1, target_budget_bytes // 5) if (not has_tspan and target_budget_bytes > 0 and maps and int(to64[-1]) > max(1, target_budget_bytes // 5)) else 0
         if b_aa > 0:
             keys = to64[pair_t_idx] // b_aa
             perm = np.argsort(keys, kind="stable")
@@ -1871,13 +1924,13 @@ def solve_joint_product_mgf_ya_fast(
                     _arr_ptr(ut_s64), _arr_ptr(to64), _arr_ptr(ta8), _arr_ptr(t38),
                     _arr_ptr(trvq16), int(has_rvq), _arr_ptr(tb8), int(has_tb),
                     _arr_ptr(rcb32), _arr_ptr(b62_f64), _arr_ptr(bg64), _arr_ptr(bg3),
-                    float(al), _arr_ptr(grid64), float(lam_ref), _arr_ptr(y_sub),
+                    float(al), _arr_ptr(grid64), float(lam_ref), _arr_ptr(y_sub), 0, 0,
                 )
                 _arr_lib.tau_3di_pairs_cpp(
                     len(tk), len(uq_idx), len(ut_s64), _arr_ptr(iq_s64), _arr_ptr(it_s64),
                     _arr_ptr(uq_idx), _arr_ptr(uq_off_eff), _arr_ptr(uq_len_eff),
                     _arr_ptr(qo64), _arr_ptr(q38), _arr_ptr(ut_s64), _arr_ptr(to64), _arr_ptr(t38),
-                    int(bool(is_protein)), _arr_ptr(t_sub),
+                    int(bool(is_protein)), _arr_ptr(t_sub), 0, 0,
                 )
                 y3[tk] = y_sub
                 tau3[tk] = t_sub
@@ -1891,12 +1944,14 @@ def solve_joint_product_mgf_ya_fast(
                 _arr_ptr(trvq16), int(has_rvq), _arr_ptr(tb8), int(has_tb),
                 _arr_ptr(rcb32), _arr_ptr(b62_f64), _arr_ptr(bg64), _arr_ptr(bg3),
                 float(al), _arr_ptr(grid64), float(lam_ref), _arr_ptr(y3),
+                _arr_ptr(ut_starts64) if has_tspan else 0, _arr_ptr(ut_len_arr) if has_tspan else 0,
             )
             _arr_lib.tau_3di_pairs_cpp(
                 P, len(uq_idx), len(uniq_t64), _arr_ptr(inv_q64), _arr_ptr(inv_t64),
                 _arr_ptr(uq_idx), _arr_ptr(uq_off_eff), _arr_ptr(uq_len_eff),
                 _arr_ptr(qo64), _arr_ptr(q38), _arr_ptr(uniq_t64), _arr_ptr(to64), _arr_ptr(t38),
                 int(bool(is_protein)), _arr_ptr(tau3),
+                _arr_ptr(ut_starts64) if has_tspan else 0, _arr_ptr(ut_len_arr) if has_tspan else 0,
             )
             for m in maps:
                 _st._forget(m)
@@ -1904,6 +1959,7 @@ def solve_joint_product_mgf_ya_fast(
     E_Ta, P_T3 = _precompute_target_joint_mgf(
         uniq_t64, t_offsets, t_aa_flat, t_3di_flat, trvq_arr, tb_arr,
         rcb_arr, b62_f64, bg64, bg3, al, _LAM_GRID_JNT, _ACTIVE_MGF_RVQ_LUT,
+        ut_off_arr, ut_len_arr,
     )
     qa_f32 = np.ascontiguousarray(q_alpha_flat, dtype=np.float32) if q_alpha_flat is not None else np.empty(0, dtype=np.float32)
     uq_ph = np.zeros(len(uq_idx), dtype=np.int32)
@@ -1921,6 +1977,7 @@ def solve_joint_product_mgf_ya_fast(
     tau3 = compute_symmetric_bartlett_tau_3di_pairs(
         pair_q_idx, pair_t_idx, pair_q_off, pair_q_len,
         q_offsets, q_3di_flat, t_offsets, t_3di_flat, bool(is_protein), pair_pm,
+        pto_c, ptl_c,
     )
     return (np.minimum(1.0, y3) / np.sqrt(np.maximum(1.0, tau3))).astype(np.float32)
 
@@ -2269,15 +2326,64 @@ def solve_joint_product_mgf_ya_cuda(
     q_offsets_cpu, t_offsets_cpu,
     q_gpu: dict, t_gpu: dict, rvq_cb, b62, m3di, aa_bg_f64, bg3_f64,
     is_protein: bool = False, w_3di: float | None = None,
+    pair_t_off: np.ndarray | None = None, pair_t_len: np.ndarray | None = None,
 ) -> np.ndarray | None:
     """Exact FP64 GPU two-sided joint Product-MGF + factored Newey-West Bartlett tau_3di."""
     _init_cuda_mgf()
     if _CUDA_JNT_Q_FN is None or _CUDA_JNT_T_FN is None or q_gpu is None or t_gpu is None:
         return None
+    if pair_t_off is not None and pair_t_len is not None:
+        P_tot = len(pair_q_idx)
+        if P_tot == 0:
+            return np.empty(0, dtype=np.float32)
+        import torch
+        dev = t_gpu["t_aa"].device
+        toff64 = np.asarray(t_offsets_cpu, dtype=np.int64)
+        pt_all64 = np.asarray(pair_t_idx, dtype=np.int64)
+        tlens_all = np.maximum(0, toff64[pt_all64 + 1] - toff64[pt_all64])
+        pto_all = np.clip(np.asarray(pair_t_off, dtype=np.int64), 0, tlens_all).astype(np.int32)
+        ptl_all = np.clip(np.asarray(pair_t_len, dtype=np.int64), 0, tlens_all - pto_all.astype(np.int64)).astype(np.int32)
+        out_all = np.empty(P_tot, dtype=np.float32)
+        WAVE = 65536
+        for s0 in range(0, P_tot, WAVE):
+            s1 = min(P_tot, s0 + WAVE)
+            pq_w = pair_q_idx[s0:s1]
+            pt_w = pair_t_idx[s0:s1]
+            po_w = pair_q_off[s0:s1]
+            pl_w = pair_q_len[s0:s1]
+            pto_w = pto_all[s0:s1]
+            ptl_w = ptl_all[s0:s1]
+            bt = int(pt_w.max()).bit_length()
+            bo = int(pto_w.max()).bit_length()
+            bl = int(ptl_w.max()).bit_length()
+            if bt + bo + bl <= 63 and pt_w.min() >= 0 and pto_w.min() >= 0 and ptl_w.min() >= 0:
+                tk_g = torch.as_tensor(np.ascontiguousarray(pt_w), dtype=torch.int64, device=dev)
+                tk_g = (tk_g << bo) | torch.as_tensor(np.ascontiguousarray(pto_w), dtype=torch.int64, device=dev)
+                tk_g = (tk_g << bl) | torch.as_tensor(np.ascontiguousarray(ptl_w), dtype=torch.int64, device=dev)
+                uk_g, inv_g = torch.unique(tk_g, return_inverse=True)
+                del tk_g
+                uk_np = uk_g.cpu().numpy()
+                pt_mapped = np.ascontiguousarray(inv_g.to(torch.int32).cpu().numpy(), dtype=np.int32)
+                del uk_g, inv_g
+                ut_idx = (uk_np >> (bo + bl)).astype(np.int64)
+                ut_off = ((uk_np >> bl) & ((1 << bo) - 1)).astype(np.int64) if bo > 0 else np.zeros(len(uk_np), dtype=np.int64)
+                tl_spans = np.ascontiguousarray((uk_np & ((1 << bl) - 1)) if bl > 0 else np.zeros(len(uk_np), dtype=np.int64), dtype=np.int32)
+                ts_spans = np.ascontiguousarray(toff64[ut_idx] + ut_off, dtype=np.int64)
+            else:
+                ut_idx, ut_off, ut_len, inv_t64 = _unique_query_windows(pt_w, pto_w, ptl_w)
+                ts_spans = np.ascontiguousarray(toff64[ut_idx] + ut_off.astype(np.int64), dtype=np.int64)
+                tl_spans = np.ascontiguousarray(ut_len, dtype=np.int32)
+                pt_mapped = np.ascontiguousarray(inv_t64, dtype=np.int32)
+            out_all[s0:s1] = _replay_mgf(
+                _joint_mgf_batch, (pq_w, pt_mapped, po_w, pl_w),
+                (q_offsets_cpu, t_offsets_cpu, q_gpu, t_gpu, rvq_cb, b62, m3di, aa_bg_f64, bg3_f64,
+                 is_protein, w_3di, ts_spans, tl_spans), _CUDA_JNT_GRID,
+            )
+        return out_all
     return _replay_mgf(
         _joint_mgf_batch, (pair_q_idx, pair_t_idx, pair_q_off, pair_q_len),
         (q_offsets_cpu, t_offsets_cpu, q_gpu, t_gpu, rvq_cb, b62, m3di, aa_bg_f64, bg3_f64,
-         is_protein, w_3di), _CUDA_JNT_GRID,
+         is_protein, w_3di, None, None), _CUDA_JNT_GRID,
     )
 
 
@@ -2286,6 +2392,7 @@ def _joint_mgf_batch(
     q_offsets_cpu, t_offsets_cpu,
     q_gpu: dict, t_gpu: dict, rvq_cb, b62, m3di, aa_bg_f64, bg3_f64,
     is_protein: bool = False, w_3di: float | None = None,
+    t_starts_override: np.ndarray | None = None, t_lens_override: np.ndarray | None = None,
     *, grid_fn,
 ) -> np.ndarray:
     P = int(pair_q_idx.shape[0])
@@ -2329,12 +2436,16 @@ def _joint_mgf_batch(
     q_starts = (q_offsets_cpu[uq_idx] + uq_off).astype(np.int64)
     uniq_t = layout.targets
     UT_all = len(uniq_t)
-    t_lens_all = (t_offsets_cpu[uniq_t + 1] - t_offsets_cpu[uniq_t]).astype(np.int32)
+    if t_starts_override is not None and t_lens_override is not None:
+        t_starts_all = t_starts_override[uniq_t]
+        t_lens_all = t_lens_override[uniq_t]
+    else:
+        t_starts_all = t_offsets_cpu[uniq_t].astype(np.int64)
+        t_lens_all = (t_offsets_cpu[uniq_t + 1] - t_offsets_cpu[uniq_t]).astype(np.int32)
     max_n = int(min(int(q_nres.max()) if UQ else 1, int(t_lens_all.max()) if UT_all else 1))
     kmax = max(1, int(4.0 * ((max(1, max_n) / 100.0) ** (2.0 / 9.0))))
 
     with torch.cuda.device(dev):
-        torch.cuda.empty_cache()
         stream = torch.cuda.current_stream(dev).cuda_stream
         Eb_d = torch.from_numpy(np.ascontiguousarray(Eb)).to(dev)
         Em3_d = torch.from_numpy(np.ascontiguousarray(Em3)).to(dev)
@@ -2379,8 +2490,7 @@ def _joint_mgf_batch(
 
         for t0, ut_d, iq_d, it_d, out_d in layout:
             t1 = t0 + len(ut_d)
-            ut_sub = uniq_t[t0:t1]
-            ts_d = torch.from_numpy(np.ascontiguousarray(t_offsets_cpu[ut_sub], dtype=np.int64)).to(dev)
+            ts_d = torch.from_numpy(np.ascontiguousarray(t_starts_all[t0:t1], dtype=np.int64)).to(dev)
             tl_d = torch.from_numpy(np.ascontiguousarray(t_lens_all[t0:t1], dtype=np.int32)).to(dev)
             E_Ta_d = torch.empty((t1 - t0, G, 20), dtype=torch.float64, device=dev)
             P_T3_d = torch.empty((t1 - t0, G, 20), dtype=torch.float64, device=dev)

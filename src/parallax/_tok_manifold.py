@@ -21,7 +21,7 @@ import numpy as np
 import torch
 
 from .dp import _TCONF_SQRT_LUT, compute_tok_self_bias_i8_cpu, derive_3di_ka_equilibrium
-from .tables import MAT3DI_NATS, PROF_3DI_SCALE
+from .tables import AA_BG_PROBS, BLOSUM62_NATS, MAT3DI_NATS, PROF_3DI_SCALE
 
 _DEFAULT_NPZ = Path(__file__).resolve().parent / "_data" / "univ_tok_dual_v3.npz"
 _LEGACY_V2_NPZ = Path(__file__).resolve().parent / "_data" / "univ_tok_p3_v2.npz"
@@ -72,7 +72,16 @@ class UniversalTokenManifold:
 
         _, _, self.half_w_ka = derive_3di_ka_equilibrium(MAT3DI_NATS)
         self.exp_prof_lut = _EXP_PROF_LUT
+        self.aa_bg = np.ascontiguousarray(AA_BG_PROBS[:20], dtype=np.float32)
+        b62_p = np.exp(BLOSUM62_NATS[:20, :20].astype(np.float64)) * self.aa_bg[None, :]
+        b62_p /= b62_p.sum(axis=-1, keepdims=True)
+        self.b62_probs = np.ascontiguousarray(b62_p, dtype=np.float32)
         self._dev_cache: dict[str, dict[str, torch.Tensor]] = {}
+
+    def bind_evo_priors(self, aa_bg: np.ndarray, b62_probs: np.ndarray) -> None:
+        self.aa_bg = np.ascontiguousarray(aa_bg[:20], dtype=np.float32)
+        self.b62_probs = np.ascontiguousarray(b62_probs[:20, :20], dtype=np.float32)
+        self._dev_cache.clear()
 
     def supports_runner(self, runner) -> bool:
         return (
@@ -104,6 +113,9 @@ class UniversalTokenManifold:
                 "d_cb_i8": torch.from_numpy(self.cb_i8).to(dev).contiguous(),
                 "d_c256_f32": torch.from_numpy(self.c256_f32).to(dev).contiguous(),
                 "d_exp_prof_lut": torch.from_numpy(self.exp_prof_lut).to(dev).contiguous(),
+                "aa_bg_log": torch.from_numpy(np.log(np.maximum(1e-12, self.aa_bg))).to(dev),
+                "b62_probs": torch.from_numpy(self.b62_probs).to(dev),
+                "b62_nats": torch.from_numpy(np.ascontiguousarray(BLOSUM62_NATS[:20, :20], dtype=np.float32)).to(dev),
             }
             self._dev_cache[key] = dt
         return dt
@@ -134,6 +146,7 @@ class UniversalTokenManifold:
         need_target_codes: bool = True,
         *,
         h_mid_f: torch.Tensor | None = None,
+        pssm_f: torch.Tensor | None = None,
         c_cal: float = 0.6901,
         _scratch=None,
     ):
@@ -147,11 +160,35 @@ class UniversalTokenManifold:
         dt = self._dev_tensors(dev)
         B, L, D = h_f.shape
         N = B * L
+        want_sym_pssm = bool(need_query_z_i8 and self.is_dual_depth and pssm_f is not None)
         if N == 0:
             z_u8 = torch.empty((B, L), dtype=torch.uint8, device=dev)
             z_i32 = torch.empty((B, L), dtype=torch.int32, device=dev)
             z_i8 = torch.empty((B, L, 64), dtype=torch.int8, device=dev) if need_query_z_i8 else None
+            if want_sym_pssm:
+                z_20 = torch.empty((B, L, 20), dtype=torch.int8, device=dev)
+                return (z_u8, z_i32, z_i8, z_20, z_20) if need_target_codes else (None, None, z_i8, z_20, z_20)
             return (z_u8, z_i32, z_i8) if need_target_codes else (None, None, z_i8)
+
+        q_dm_i8 = None
+        q_dp_i8 = None
+        if want_sym_pssm:
+            p3_raw = p3_f.reshape(N, 20).float()
+            ps_raw = pssm_f.reshape(N, 20).float()
+            aa_flat_q = aa_idx_t.reshape(N)
+            valid_row = (aa_flat_q >= 0) & (aa_flat_q < 20) & torch.isfinite(p3_raw).all(dim=-1) & torch.isfinite(ps_raw).all(dim=-1)
+            aa_19 = torch.where(valid_row, aa_flat_q, torch.zeros_like(aa_flat_q)).clamp(0, 19).long()
+            ps_clean = torch.where(valid_row.unsqueeze(1), ps_raw, 0.0)
+            p_evo = torch.softmax(ps_clean + dt["aa_bg_log"], dim=-1)
+            p_b62 = dt["b62_probs"].index_select(0, aa_19)
+            p_post = 0.5 * p_b62 + 0.5 * p_evo
+            dm_q = (torch.log(p_post.clamp_min(1e-5)) - dt["aa_bg_log"]) - dt["b62_nats"].index_select(0, aa_19)
+            dp_q = p_post - p_b62
+            v_2d = valid_row.unsqueeze(1)
+            dm_sc = torch.where(v_2d, (32.0 * dm_q).nan_to_num(0.0, posinf=0.0, neginf=0.0), 0.0).clamp(-127.0, 127.0)
+            dp_sc = torch.where(v_2d, (127.0 * dp_q).nan_to_num(0.0, posinf=0.0, neginf=0.0), 0.0).clamp(-127.0, 127.0)
+            q_dm_i8 = torch.round(dm_sc).to(torch.int8).view(B, L, 20)
+            q_dp_i8 = torch.round(dp_sc).to(torch.int8).view(B, L, 20)
 
         aa_cl = aa_idx_t.reshape(N).clamp(0, 21).long()
         if _scratch is None:
@@ -183,12 +220,13 @@ class UniversalTokenManifold:
             c_fixed = math.sqrt(0.75)  # exact sqrt(48 / 64): 3 of 4 PQ4 bytes
             s_fixed = 0.5              # exact sqrt(16 / 64): 1 of 4 PQ4 bytes
             z_q = torch.cat([s_fixed * z12_u, c_fixed * z24_u], dim=1)
-            z_i8 = torch.round(z_q * 127.0).clamp(-127.0, 127.0).to(torch.int8).view(B, L, 64) if need_query_z_i8 else None
+            z_i8 = torch.round((z_q * 127.0).nan_to_num(0.0, posinf=0.0, neginf=0.0).clamp(-127.0, 127.0)).to(torch.int8).view(B, L, 64) if need_query_z_i8 else None
             if not need_target_codes:
-                return None, None, z_i8
+                return (None, None, z_i8, q_dm_i8, q_dp_i8) if want_sym_pssm else (None, None, z_i8)
             # Non-inflating window foldability damping on target PQ4 Byte 0 (100% row-local -> 1b == 4b == --resume!):
             valid_m = (aa_idx_t < 20).to(torch.float32)
-            p3_b = p3_f.reshape(B, L, 20).clamp_min(1e-9)
+            p3_b = p3_f.reshape(B, L, 20).nan_to_num(0.05, posinf=0.05, neginf=0.05).clamp_min(1e-9)
+            p3_b = p3_b / p3_b.sum(dim=-1, keepdim=True).clamp_min(1e-9)
             cf_b = (1.0 + (p3_b * torch.log(p3_b)).sum(dim=-1) / math.log(20.0)).clamp(0.0, 1.0)
             v_cnt = valid_m.sum(dim=1, keepdim=True)
             mc_b = torch.where(v_cnt > 0, (cf_b * valid_m).sum(dim=1, keepdim=True) / v_cnt.clamp_min(1.0), torch.zeros_like(v_cnt))
@@ -205,11 +243,11 @@ class UniversalTokenManifold:
             else:
                 z = proj_fn(hc, dt["W_tok"]) if proj_fn is not None else (hc @ dt["W_tok"])
                 z = z / torch.linalg.norm(z, dim=1, keepdim=True).clamp_min(1e-8)
-            z_i8 = torch.round(z * 127.0).clamp(-127.0, 127.0).to(torch.int8).view(B, L, 64) if need_query_z_i8 else None
+            z_i8 = torch.round((z * 127.0).nan_to_num(0.0, posinf=0.0, neginf=0.0).clamp(-127.0, 127.0)).to(torch.int8).view(B, L, 64) if need_query_z_i8 else None
             if not need_target_codes:
-                return None, None, z_i8
+                return (None, None, z_i8, q_dm_i8, q_dp_i8) if want_sym_pssm else (None, None, z_i8)
 
-        sp3 = torch.sqrt(p3_f.reshape(N, 20).clamp_min(0.0))
+        sp3 = torch.sqrt(p3_f.reshape(N, 20).nan_to_num(0.05, posinf=0.05, neginf=0.05).clamp_min(0.0))
         if assign is not None:
             p3_vq = assign(sp3, dt["c256_sq"].unsqueeze(0), dt["c256_n2"].unsqueeze(0)).reshape(B, L)
             pq_u8 = assign(z, dt["pq_cb"], dt["pq_cb_n2"]).to(torch.int32)
@@ -234,7 +272,7 @@ class UniversalTokenManifold:
                     pq_u32 = pq_u32 | (cm << (8 * m))
             pq_u32 = pq_u32.view(B, L)
 
-        return p3_vq, pq_u32, z_i8
+        return (p3_vq, pq_u32, z_i8, q_dm_i8, q_dp_i8) if want_sym_pssm else (p3_vq, pq_u32, z_i8)
 
     def compute_target_tok_bias_u8(
         self,
@@ -247,6 +285,12 @@ class UniversalTokenManifold:
             self.kappa_over_cb_cb, self.half_w_ka, stride=1,
         )
 
+    def wq_lut8(self, c_cal: float) -> np.ndarray:
+        c_cal_eff = max(0.1, float(c_cal))
+        lut_vals = np.clip((_TCONF_SQRT_LUT.astype(np.float64) ** 2) / c_cal_eff, 0.0, 1.0).astype(np.float32)
+        lut_vals[0] = 1.0
+        return lut_vals
+
     def build_query_buffers(
         self,
         s_offsets: np.ndarray,
@@ -256,19 +300,83 @@ class UniversalTokenManifold:
         c_cal: float,
         q_stride: int = 1,
         q_enc_mask: np.ndarray | None = None,
+        q_dm_i8_flat: np.ndarray | None = None,
+        q_dp_i8_flat: np.ndarray | None = None,
+        damp_pssm_by_mol_fold: bool = True,
+        q_dm_raw_i8_flat: np.ndarray | None = None,
+        q_dp_raw_i8_flat: np.ndarray | None = None,
     ) -> dict[str, np.ndarray | float]:
-        """Build compact `66 B/res` query token buffers (`0` pre-expanded LUTs!)."""
-        qz = np.ascontiguousarray(q_z_i8_flat, dtype=np.int8)
-        if self.is_dual_depth and len(qz) > 0 and qz.shape[1] == 64:
-            qz = self._apply_query_mol_fold_damping(s_offsets, q_aa_flat, q_conf_flat, qz, float(c_cal), int(q_stride), q_enc_mask)
-        q_phi_u8 = self.phi_u8_from_conf(q_conf_flat, c_cal, enc_mask=q_enc_mask)
+        """Build compact `66 B/res` (+ optional `40 B/res` symmetric 20-AA PP) query buffers."""
+        from .dp import _DUAL_LIB
+
+        s_off_c = np.ascontiguousarray(s_offsets, dtype=np.int64)
+        aa_c = np.ascontiguousarray(q_aa_flat, dtype=np.uint8)
+        cf_c = np.ascontiguousarray(q_conf_flat, dtype=np.float32)
+        enc_c = np.ascontiguousarray(q_enc_mask, dtype=np.uint8) if q_enc_mask is not None else None
+        qz_in = np.ascontiguousarray(q_z_i8_flat, dtype=np.int8)
+        Ns = max(0, len(s_off_c) - 1)
+        tot_r = len(aa_c)
+
+        has_pp = (q_dm_i8_flat is not None and q_dp_i8_flat is not None)
+        do_z_damp = bool(self.is_dual_depth and len(qz_in) > 0 and qz_in.shape[1] == 64)
+        do_sym_cpp = bool(has_pp and damp_pssm_by_mol_fold and tot_r > 0)
+
+        phi_mol_seq: np.ndarray | None = None
+        qdm_out: np.ndarray | None = None
+        qdp_out: np.ndarray | None = None
+        qdm_raw_save: np.ndarray | None = q_dm_raw_i8_flat
+        qdp_raw_save: np.ndarray | None = q_dp_raw_i8_flat
+
+        if (do_z_damp or do_sym_cpp) and Ns > 0 and _DUAL_LIB is not None and hasattr(_DUAL_LIB, "parallax_mol_damp_and_sym_pp_cpp"):
+            qz = np.empty_like(qz_in) if do_z_damp else qz_in
+            phi_mol_seq = np.zeros(Ns, dtype=np.float32) if do_z_damp else np.ones(Ns, dtype=np.float32)
+            wq_lut = np.ascontiguousarray(self.wq_lut8(c_cal), dtype=np.float32)
+            if do_sym_cpp:
+                dm_raw_c = np.ascontiguousarray(q_dm_i8_flat, dtype=np.int8)
+                dp_raw_c = np.ascontiguousarray(q_dp_i8_flat, dtype=np.int8)
+                qdm_raw_save = dm_raw_c
+                qdp_raw_save = dp_raw_c
+                qdm_out = np.empty((tot_r, 20), dtype=np.int8)
+                qdp_out = np.empty((tot_r, 20), dtype=np.int8)
+            else:
+                dm_raw_c = None
+                dp_raw_c = None
+            _DUAL_LIB.parallax_mol_damp_and_sym_pp_cpp(
+                int(Ns),
+                s_off_c.ctypes.data,
+                aa_c.ctypes.data,
+                cf_c.ctypes.data,
+                enc_c.ctypes.data if enc_c is not None else 0,
+                qz_in.ctypes.data if len(qz_in) > 0 else 0,
+                qz.ctypes.data if len(qz) > 0 else 0,
+                phi_mol_seq.ctypes.data,
+                dm_raw_c.ctypes.data if dm_raw_c is not None else 0,
+                dp_raw_c.ctypes.data if dp_raw_c is not None else 0,
+                qdm_out.ctypes.data if qdm_out is not None else 0,
+                qdp_out.ctypes.data if qdp_out is not None else 0,
+                wq_lut.ctypes.data,
+                float(self.mu_conf_rev),
+                float(max(0.1, float(c_cal))),
+                int(self.half_w_ka),
+                int(q_stride),
+                int(do_z_damp),
+                int(do_sym_cpp),
+            )
+        else:
+            qz = qz_in
+            if do_z_damp:
+                qz, phi_mol_seq = self._apply_query_mol_fold_damping(
+                    s_off_c, aa_c, cf_c, qz_in, float(c_cal), int(q_stride), enc_c, return_phi_mol=True,
+                )
+
+        q_phi_u8 = self.phi_u8_from_conf(cf_c, c_cal, enc_mask=enc_c)
         q_tb_u8 = compute_tok_self_bias_i8_cpu(
-            s_offsets, q_aa_flat, qz, None, self.cb_i8,
+            s_off_c, aa_c, qz, None, self.cb_i8,
             self.kappa_over_q_q, self.half_w_ka, stride=int(q_stride),
         )
-        if q_enc_mask is not None:
-            q_tb_u8 = np.where(q_enc_mask > 0, q_tb_u8, np.uint8(0))
-        return {
+        if enc_c is not None:
+            q_tb_u8 = np.where(enc_c > 0, q_tb_u8, np.uint8(0))
+        out_b: dict[str, np.ndarray | float] = {
             "q_z_i8": qz,
             "q_phi_u8": q_phi_u8,
             "q_tok_bias_u8": q_tb_u8,
@@ -280,6 +388,143 @@ class UniversalTokenManifold:
             "kappa_over_denom": float(self.kappa_over_q_cb),
             "psi_tok": float(self.psi_star),
         }
+        if has_pp:
+            if qdm_out is None or qdp_out is None:
+                qdm_in = np.ascontiguousarray(q_dm_i8_flat, dtype=np.int8)
+                qdp_in = np.ascontiguousarray(q_dp_i8_flat, dtype=np.int8)
+                if damp_pssm_by_mol_fold:
+                    qdm_raw_save = qdm_in
+                    qdp_raw_save = qdp_in
+                    if tot_r > 0:
+                        qdm_out, qdp_out = self._finalize_sym_pp_python(
+                            s_off_c, aa_c, cf_c, qdm_in, qdp_in, float(c_cal), int(q_stride), enc_c, phi_mol_seq,
+                        )
+                    else:
+                        qdm_out, qdp_out = qdm_in, qdp_in
+                else:
+                    qdm_out = qdm_in
+                    qdp_out = qdp_in
+                    inv_m = (aa_c >= 20)
+                    if enc_c is not None:
+                        inv_m = inv_m | (enc_c == 0)
+                    if np.any(inv_m):
+                        qdm_out = qdm_out.copy()
+                        qdp_out = qdp_out.copy()
+                        qdm_out[inv_m] = 0
+                        qdp_out[inv_m] = 0
+            out_b["q_dm_i8"] = qdm_out
+            out_b["q_dp_i8"] = qdp_out
+            if qdm_raw_save is not None and qdp_raw_save is not None:
+                out_b["q_dm_raw_i8"] = np.ascontiguousarray(qdm_raw_save, dtype=np.int8)
+                out_b["q_dp_raw_i8"] = np.ascontiguousarray(qdp_raw_save, dtype=np.int8)
+        return out_b
+
+    def _dedrift_query_pssm_local_window(
+        self,
+        s_offsets: np.ndarray,
+        q_aa_flat: np.ndarray,
+        qdm: np.ndarray,
+        qdp: np.ndarray,
+        q_stride: int,
+        q_enc_mask: np.ndarray | None,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Exact int64-prefix-sum symmetric leave-one-out [-half_w_ka, +half_w_ka] (excluding i) de-drifting."""
+        dm_f, dp_f = self._dedrift_query_pssm_local_window_f32(s_offsets, q_aa_flat, qdm, qdp, q_stride, q_enc_mask)
+        return (
+            np.clip(np.rint(dm_f), -127.0, 127.0).astype(np.int8),
+            np.clip(np.rint(dp_f), -127.0, 127.0).astype(np.int8),
+        )
+
+    def _dedrift_query_pssm_local_window_f32(
+        self,
+        s_offsets: np.ndarray,
+        q_aa_flat: np.ndarray,
+        qdm: np.ndarray,
+        qdp: np.ndarray,
+        q_stride: int,
+        q_enc_mask: np.ndarray | None,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        hw = max(1, int(self.half_w_ka))
+        step = 1 if int(q_stride) == 1 else 3
+        tot = len(q_aa_flat)
+        dm_out = np.zeros((tot, 20), dtype=np.float32)
+        dp_out = np.zeros((tot, 20), dtype=np.float32)
+        valid_all = (q_aa_flat < 20)
+        if q_enc_mask is not None:
+            valid_all = valid_all & (q_enc_mask > 0)
+        Ns = len(s_offsets) - 1
+        for si in range(Ns):
+            s0, s1 = int(s_offsets[si]), int(s_offsets[si + 1])
+            if s1 <= s0:
+                continue
+            n_ph = 1 if step == 1 else 3
+            for ph in range(n_ph):
+                sl = slice(s0 + ph, s1, step)
+                v_p = valid_all[sl]
+                m = len(v_p)
+                if m == 0 or not np.any(v_p):
+                    continue
+                vi64 = v_p.astype(np.int64)[:, None]
+                dmi64 = qdm[sl].astype(np.int64) * vi64
+                dpi64 = qdp[sl].astype(np.int64) * vi64
+                cs_v = np.zeros((m + 1, 1), dtype=np.int64)
+                cs_dm = np.zeros((m + 1, 20), dtype=np.int64)
+                cs_dp = np.zeros((m + 1, 20), dtype=np.int64)
+                np.cumsum(vi64, axis=0, out=cs_v[1:])
+                np.cumsum(dmi64, axis=0, out=cs_dm[1:])
+                np.cumsum(dpi64, axis=0, out=cs_dp[1:])
+                idx = np.arange(m, dtype=np.int64)
+                lo = np.maximum(0, idx - hw)
+                hi = np.minimum(m, idx + hw + 1)
+                cnt = ((cs_v[hi] - cs_v[lo]) - vi64).astype(np.float32)
+                has_nb = (cnt > 0.0) & v_p[:, None]
+                safe_cnt = np.where(cnt > 0.0, cnt, 1.0)
+                shrink = np.where(has_nb, cnt / (cnt + 1.0), 0.0)
+                nb_dm = ((cs_dm[hi] - cs_dm[lo]) - dmi64).astype(np.float32) / safe_cnt
+                nb_dp = ((cs_dp[hi] - cs_dp[lo]) - dpi64).astype(np.float32) / safe_cnt
+                dm_c = dmi64.astype(np.float32) - shrink * np.maximum(0.0, nb_dm)
+                dp_c = dpi64.astype(np.float32) - shrink * nb_dp
+                dm_out[sl] = np.where(v_p[:, None], dm_c, 0.0)
+                dp_out[sl] = np.where(v_p[:, None], dp_c, 0.0)
+        return dm_out, dp_out
+
+    def _finalize_sym_pp_python(
+        self,
+        s_offsets: np.ndarray,
+        q_aa_flat: np.ndarray,
+        q_conf_flat: np.ndarray,
+        qdm_raw: np.ndarray,
+        qdp_raw: np.ndarray,
+        c_cal: float,
+        q_stride: int,
+        q_enc_mask: np.ndarray | None,
+        phi_mol_seq: np.ndarray | None,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        dm_dd, dp_dd = self._dedrift_query_pssm_local_window_f32(s_offsets, q_aa_flat, qdm_raw, qdp_raw, q_stride, q_enc_mask)
+        tot = len(q_aa_flat)
+        valid = (q_aa_flat < 20)
+        if q_enc_mask is not None:
+            valid = valid & (q_enc_mask > 0)
+        cf = np.asarray(q_conf_flat, dtype=np.float32)
+        cf_clean = np.where(np.isfinite(cf), np.clip(cf, 0.0, 1.0), np.float32(0.0))
+        c_code = 1 + np.rint(np.clip(cf_clean * 6.0, 0.0, 6.0)).astype(np.int32)
+        wq = self.wq_lut8(c_cal)[c_code]
+        if phi_mol_seq is not None and len(phi_mol_seq) == len(s_offsets) - 1:
+            row_phi = np.repeat(phi_mol_seq.astype(np.float32), np.diff(s_offsets))
+        else:
+            row_phi = np.ones(tot, dtype=np.float32)
+        alpha_q = np.where(valid, row_phi * wq, np.float32(0.0))
+        inv_n = (1.0 / np.sqrt(1.0 + alpha_q * alpha_q)).astype(np.float32)
+        cq = (alpha_q * inv_n)[:, None]
+        ct_m1 = (inv_n - 1.0)[:, None]
+        aq_2d = alpha_q[:, None]
+        eye_qa = (np.arange(20, dtype=np.uint8)[None, :] == np.minimum(19, q_aa_flat)[:, None]).astype(np.float32)
+        dm_sc = np.where(alpha_q[:, None] > 0.0, cq * dm_dd, 0.0)
+        dp_sc = np.where(alpha_q[:, None] > 0.0, aq_2d * dp_dd + 127.0 * ct_m1 * eye_qa, 0.0)
+        return (
+            np.clip(np.rint(dm_sc), -127.0, 127.0).astype(np.int8),
+            np.clip(np.rint(dp_sc), -127.0, 127.0).astype(np.int8),
+        )
 
     def _apply_query_mol_fold_damping(
         self,
@@ -290,16 +535,8 @@ class UniversalTokenManifold:
         c_cal: float,
         q_stride: int,
         q_enc_mask: np.ndarray | None,
-    ) -> np.ndarray:
-        """Enforce non-inflating [0.5 * Phi_mol * z12_hat ; sqrt(3/4) * z24_hat] across Pass 1 and Pass 2.
-
-        Zero empirical window or length constants:
-          - `q_stride == 1` (protein): `Phi_mol` from mean finite confidence over sense residues (`aa < 20`).
-          - `q_stride == 3` (3-phase DNA strand): `Phi_mol` from peak `self.half_w_ka`-codon sliding-segment
-            mean finite confidence strictly within uninterrupted sense runs (`aa < 20`, resetting at stop or
-            ambiguous codons so unrelated short ORFs never concatenate), preserving coding foldability on
-            50-AA short reads and frameshifted exons with bit-exact `revcomp` symmetry.
-        """
+        return_phi_mol: bool = False,
+    ):
         out = np.array(qz_in, dtype=np.int8, copy=True)
         zf = out.astype(np.float32)
         zf = np.where(np.isfinite(zf), zf, np.float32(0.0))
@@ -309,6 +546,7 @@ class UniversalTokenManifold:
         c_fixed = math.sqrt(0.75)
         w_seg = max(1, int(self.half_w_ka))
         Ns = len(s_offsets) - 1
+        phi_arr = np.zeros(Ns, dtype=np.float32)
         for si in range(Ns):
             s0, s1 = int(s_offsets[si]), int(s_offsets[si + 1])
             if s1 <= s0:
@@ -331,8 +569,6 @@ class UniversalTokenManifold:
                     if not np.any(valid_p):
                         continue
                     cf_p = cf_all[sl_p]
-                    # Evaluate sliding `w_seg` peak mean strictly within uninterrupted sense runs
-                    # (`valid_p == True`), resetting at stop/ambiguous codons (`valid_p == False`).
                     pad_v = np.empty(len(valid_p) + 2, dtype=bool)
                     pad_v[0] = False
                     pad_v[1:-1] = valid_p
@@ -344,11 +580,6 @@ class UniversalTokenManifold:
                             continue
                         vals_r = cf_p[r0:r1]
                         if run_len <= w_seg:
-                            # Short uninterrupted ORFs (< half_w_ka = 23 AA) are weighted by `run_len / w_seg`?
-                            # Wait: on a 50-AA 150bp read, `run_len == 50 >= 23` -> full `w_seg`!
-                            # What if an entire query is only 15 AA (< 23 AA, total phase length `len(aa_p) < w_seg`)?
-                            # Use `w_eff = min(len(aa_p), w_seg)` so genuinely tiny < 23-AA short queries keep full mean,
-                            # while a 10-AA random micro-ORF inside a 500-codon non-coding strand divides by `w_seg = 23` (or requires `run_len` vs `w_eff`)!
                             w_eff = min(len(aa_p), w_seg)
                             if run_len <= w_eff:
                                 mc_r = float(np.sum(vals_r)) / float(max(1, w_eff))
@@ -362,6 +593,7 @@ class UniversalTokenManifold:
                         if mc_r > mc:
                             mc = mc_r
             phi_m = float(np.clip((mc - float(self.mu_conf_rev)) / denom, 0.0, 1.0))
+            phi_arr[si] = phi_m
             s_w = 0.5 * phi_m
             z12 = zf[s0:s1, :16]
             z24 = zf[s0:s1, 16:]
@@ -374,17 +606,27 @@ class UniversalTokenManifold:
                 z_new = np.concatenate([s_w * z12_u, c_fixed * z24_u], axis=1)
                 z_new = np.where(np.isfinite(z_new), z_new, 0.0)
                 out[s0:s1][has_r] = np.clip(np.rint(z_new[has_r] * 127.0), -127.0, 127.0).astype(np.int8)
-        return out
+        return (out, phi_arr) if return_phi_mol else out
 
-    def attach_to_q_gpu(self, q_gpu: dict | None, q_tok: dict | None, dev: torch.device) -> None:
+    def attach_to_q_gpu(
+        self,
+        q_gpu: dict | None,
+        q_tok: dict | None,
+        dev: torch.device,
+        *,
+        reuse_dm_dp: bool = False,
+    ) -> None:
         if q_gpu is None or q_tok is None:
             return
         dt = self._dev_tensors(dev)
-        # The alignment workspace owns the device copy. The host reference
-        # is already kept in _host_tok, including during model reloading.
         q_gpu["q_z_i8"] = torch.from_numpy(q_tok["q_z_i8"])
         q_gpu["q_phi_u8"] = torch.from_numpy(q_tok["q_phi_u8"]).to(dev, non_blocking=True)
         q_gpu["q_tok_bias_u8"] = torch.from_numpy(q_tok["q_tok_bias_u8"]).to(dev, non_blocking=True)
+        if q_tok.get("q_dm_i8") is not None and q_tok.get("q_dp_i8") is not None:
+            if not reuse_dm_dp or "q_dm_i8" not in q_gpu or q_gpu["q_dm_i8"].shape != q_tok["q_dm_i8"].shape:
+                q_gpu["q_dm_i8"] = torch.from_numpy(q_tok["q_dm_i8"]).to(dev, non_blocking=True)
+            if not reuse_dm_dp or "q_dp_i8" not in q_gpu or q_gpu["q_dp_i8"].shape != q_tok["q_dp_i8"].shape:
+                q_gpu["q_dp_i8"] = torch.from_numpy(q_tok["q_dp_i8"]).to(dev, non_blocking=True)
         q_gpu["_tok_cb_i8"] = dt["d_cb_i8"]
         q_gpu["_tok_c256_f32"] = dt["d_c256_f32"]
         q_gpu["_tok_exp_prof_lut"] = dt["d_exp_prof_lut"]

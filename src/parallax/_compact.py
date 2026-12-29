@@ -76,6 +76,13 @@ class Reflections:
             return
         fields = [(old[k], new[k]) for k in ('q_aa', 'q_3di', 'q_3di_prof')]
         fields.extend(((old_alpha, new_alpha), (old_bias, new_bias)))
+        for _tk_key in ('_q_tok_p3', 'q_tok'):
+            old_t, new_t = old.get(_tk_key), new.get(_tk_key)
+            if isinstance(old_t, dict) and isinstance(new_t, dict):
+                for tk in ('q_z_i8', 'q_phi_u8', 'q_tok_bias_u8', 'q_dm_i8', 'q_dp_i8'):
+                    if old_t.get(tk) is not None and new_t.get(tk) is not None:
+                        fields.append((old_t[tk], new_t[tk]))
+                break
         for qi, original in enumerate(src):
             for strand in (0, 1):
                 i, j = 2 * original + strand, 2 * qi + strand

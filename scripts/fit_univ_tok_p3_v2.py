@@ -295,7 +295,9 @@ def derive_mat3di_ka_root_and_eq(m3di: np.ndarray) -> tuple[float, np.ndarray, f
     var0 = float(np.sum(np.outer(pi0, pi0) * ((m64 - mu0) ** 2)))
     std0 = math.sqrt(max(1e-12, var0))
     n_eff = math.exp(-float(np.sum(pi0 * np.log(np.maximum(1e-15, pi0)))))
-    half_w = max(3, int(round(2.0 * n_eff)))
+    q_ka = np.outer(pi0, pi0) * np.exp(lam0 * m64)
+    h_rel = float(np.sum(q_ka * (lam0 * m64)))
+    half_w = max(1, int(round(n_eff / max(1e-12, h_rel))))
     return lam0, pi0, mu0, std0, half_w
 
 

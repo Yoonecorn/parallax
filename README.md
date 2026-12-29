@@ -3,7 +3,7 @@
 [![PyPI](https://img.shields.io/pypi/v/parallax-align.svg)](https://pypi.org/project/parallax-align/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/downloads/)
-[![Release](https://img.shields.io/badge/release-v1.1.0-green.svg)](https://github.com/openevidence/parallax/releases/tag/v1.1.0)
+[![Release](https://img.shields.io/badge/release-v1.4.0-green.svg)](https://github.com/openevidence/parallax/releases/tag/v1.4.0)
 [![Paper PDF (v0.2.0 preprint)](https://img.shields.io/badge/Paper_PDF-v0.2.0_preprint-b31b1b.svg)](https://github.com/openevidence/parallax/blob/main/paper/PARALLAX.pdf)
 
 **PARALLAX** is a **zero-tuning-knob** structural–evolutionary sequence aligner for **`blastx`**, **`blastp`**, **`tblastn`**, and **`tblastx`**. It writes standard 12-column BLAST tabular (`outfmt 6`) output from one default, plus an explicit zero-neural **`--fast`** CPU mode and prebuilt database downloads (`parallax download-db`).
@@ -21,6 +21,45 @@ pip install parallax-align
 ```
 
 ---
+
+## What's New in v1.4.0
+
+PARALLAX v1.4.0 replaces the remaining empirical window-length constant with an exact Karlin-Altschul relative-entropy derivation, adds aligned-HSP Joint-channel local MGF calibration and Pass-2 multi-prototype whitening, adds native zero-dependency `.pbx` (`PBX1 v1`) ingestion, and updates `parallax download-db swissprot` to serve the dual-depth Swiss-Prot index by default—all with zero extra `.pxdb` disk bytes.
+
+- **Aligned-HSP Joint-channel local MGF & Karlin-Altschul relative-entropy window:** Derives the 3Di compositional window width directly from the `MAT3DI` Karlin-Altschul equilibrium (`w_KA = 23`), evaluates per-survivor aligned-HSP Joint MGFs directly on the shared target array without copy buffers, preserves symmetric 20-AA profile-profile scores across both CPU and CUDA Channel-1 HSP tracebacks, and recalibrates demoted Joint-to-Evo survivors through the off-diagonal Hoeffding U-statistic Evo MGF.
+- **Pass-2 spherical Henikoff declumping & multi-prototype whitening:** Deduplicates and declumps homologous Pass-1 seeds on the fold hypersphere, repairs out-of-frame `blastx` windows before whitening, and adds zero-spill CUDA shared-memory packing across `S=3` systolic and Joint traceback kernels.
+- **Native `.pbx` (`PBX1 v1`) ingestion:** `parallax.read_pbx()`, `parallax.load_pbx_query_ids()`, `parallax.select_fasta_from_pbx()`, and `parallax.select_pxdb_from_pbx()` read `.pbx` containers and select query/target records directly with zero new mandatory dependencies (`parallax blastp -q input.pbx -d db.pxdb`), including strict header/CSR bounds validation and CRC verification.
+- **Dual-depth Swiss-Prot database default:** `parallax download-db swissprot` now downloads `swissprot_2026_04_v130.pxdb.tar.gz` (1.68 GiB download, ~2.2 GiB extracted) for full dual-depth accuracy out of the box while remaining backward-compatible with earlier `.pxdb` files.
+
+### Paired Verification (v1.3.2 vs v1.4.0, Same Hardware)
+
+| Benchmark (Single H100 GPU; 16-vCPU CPU for `--fast`) | v1.3.2 | v1.4.0 | Delta |
+|---|---:|---:|---:|
+| Strict Disjoint <=30% Mean6 Superfamily AUC1 (n = 2) | 0.52550 | 0.54470 | +1.92 pp (6/6 wins) |
+| Strict Disjoint <=30% Mean6 F1 @ 1e-3 (n = 2) | 0.6703 | 0.7098 | +3.95 pp (6/6 wins) |
+| Strict Disjoint <=30% cath40 150bp F1 @ 1e-3 (n = 2) | 0.1720 | 0.3282 | +15.62 pp |
+| Strict Disjoint <=30% Total Decoy Queries @ 1e-3 (n = 2) | 4 | 2 | -2 |
+| Strict Disjoint <=30% Mean6 Superfamily AUC1 (n = 1) | 0.49841 | 0.51702 | +1.86 pp (6/6 wins) |
+| Strict Disjoint <=30% Wrong-Fold Hits @ 1e-3 (n = 1) | 245 | 199 | -46 |
+| Standard Open Mean6 Superfamily AUC1 (n = 2) | 0.58175 | 0.58822 | +0.65 pp |
+| Standard Open Total Decoy Queries @ 1e-3 (n = 2) | 9 | 5 | -4 |
+| 10,000-query `blastp -n 2` vs 558,661 Swiss-Prot (E <= 1e-3) | 9,992 | 9,992 | +0 (3,415 MiB VRAM) |
+| *Sulfolobus* 2,317 CDS `blastx -n 2` vs 558,661 Swiss-Prot (E <= 1e-3) | 1,736 | 1,770 | +34 |
+| Pure-CPU `--fast` 6-Suite Mean Superfamily AUC1 (Disjoint) | 0.16238 | 0.16238 | 0.00000 (bit-identical) |
+
+**Measured runtime, memory, and Standard-tier tradeoffs (same single H100 GPU):** Pass-2 multi-prototype whitening and per-survivor Joint local MGF refinement increase GPU runtime and host memory relative to v1.3.2: on *Sulfolobus* 2,317 CDS `blastx -n 2` vs 558,661 Swiss-Prot, wall time moves from 112.59 s to 492.55 s (4.37x), peak GPU VRAM from 3,805 to 4,347 MiB, and peak host RAM from 10,081 to 11,132 MiB; on 10,000-query `blastp -n 2` vs 558,661 Swiss-Prot, wall time moves from 143.27 s to 260.09 s (1.82x), peak host RAM from 10,146 to 13,723 MiB, and peak GPU VRAM from 3,409 to 3,415 MiB (with 9,990 to 9,989 queries at E <= 1e-5 and zero extra `.pxdb` disk bytes at 2,225.8 MiB). Across the 18 SCOPe40/CATH40 GPU suites, wall times are 1.05x-2.04x of v1.3.2, and on Standard Open n = 2 total wrong-fold hits move from 584 to 639 (with `cath40_fs5` F1 moving from 0.9044 to 0.8973) while decoys fall from 9 to 5. All five GPU null classes (including 5-panel 100,000-target role-swap stress tests and 1,117,322-target IID scaling) and all five pure-CPU `--fast` null classes remain clean with zero false-discovery regressions.
+
+## Canonical `.pbx` (`PBX1 v1`) Ingestion (Zero New Dependencies)
+
+PARALLAX natively reads local `.pbx` files and HTTP(S) Range URLs without requiring any extra mandatory dependencies (`src/parallax/_pbx.py` delegates to `panbiota_atlas.PbxFile` when installed, or uses pure NumPy + stdlib `zlib` with automatic deflate-raw gene-shard fallback and full CRC-32 + bounds validation):
+
+```bash
+# Search top expressed/marker proteins from a .pbx dataset directly against a .pxdb index
+parallax blastp --fast -d swissprot_2026_04_v130.pxdb -q dataset.pbx --pbx-select auto --pbx-top-k 100 -o hits.tsv
+
+# Or filter a reference proteome FASTA using a .pbx cluster's expressed genes
+parallax blastp -d swissprot_2026_04_v130.pxdb -q proteome.fasta --pbx dataset.pbx --pbx-cluster 0 -o cluster0.tsv
+```
 
 ## What's New in v1.3.2 (Unified Aligned-HSP Evolutionary Calibration, Search-Space Parity & Linear Inverse-DF Prefiltering)
 
@@ -533,7 +572,7 @@ pip install parallax-align
 
 # Optional: download prebuilt Swiss-Prot 2026_04 index (skip 23-min GPU indexing!)
 parallax download-db --list
-parallax download-db swissprot           # 1.65 GiB download (2.2 GiB extracted, 576,073 UniProtKB/Swiss-Prot 2026_04 proteins; works for BOTH default & --fast)
+parallax download-db swissprot           # 1.68 GiB download (2.2 GiB extracted, 576,073 UniProtKB/Swiss-Prot 2026_04 proteins; works for BOTH default & --fast)
 parallax download-db swissprot --fast    # 117 MB compact sequence-only index (for --fast CPU mode)
 ```
 

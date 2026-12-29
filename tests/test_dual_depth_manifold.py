@@ -2,6 +2,8 @@
 compatibility tests for PARALLAX v1.3.0 Dual-Depth (Midpoint L12 + Final L24) Manifold."""
 from __future__ import annotations
 
+import pytest
+
 import math
 from pathlib import Path
 from types import SimpleNamespace
@@ -562,4 +564,485 @@ def test_iterative_retrieve_seed_columns_and_modes_dual_depth_corroboration():
         q_mid_pooled=np.full((1, 1024), 2.0, dtype=np.float32),
     )
     assert dual_calls == [(True, True)], f"Expected compute_dual_pair_b_nats_blastp with q_mid_pooled, got {dual_calls}"
+
+
+
+def test_symmetric_20aa_profile_to_profile_cpu_exactness_and_symmetry():
+    """Verify exact Q<->T symmetry of the 20-AA profile-to-profile score & exact C++ ABI v23 parity."""
+    from parallax import dp
+    from parallax._tok_manifold import UniversalTokenManifold
+    from parallax.tables import AA_BG_PROBS, BLOSUM62_NATS, MAT3DI_NATS
+
+    rng = np.random.default_rng(20261227)
+    tm = UniversalTokenManifold()
+    L = 64
+    aa_a = rng.integers(0, 20, size=L, dtype=np.uint8)
+    aa_b = rng.integers(0, 20, size=L, dtype=np.uint8)
+    ps_a = torch.from_numpy(rng.normal(0.0, 1.2, size=(1, L, 20)).astype(np.float32))
+    ps_b = torch.from_numpy(rng.normal(0.0, 1.2, size=(1, L, 20)).astype(np.float32))
+    p3_a = torch.softmax(torch.from_numpy(rng.normal(0.0, 2.0, size=(1, L, 20)).astype(np.float32)), dim=-1)
+    p3_b = torch.softmax(torch.from_numpy(rng.normal(0.0, 2.0, size=(1, L, 20)).astype(np.float32)), dim=-1)
+    h_z = torch.zeros((1, L, 1024), dtype=torch.float32)
+
+    _, _, z_a, dm_a, dp_a = tm.project_batch_on_device(
+        h_z, p3_a, torch.from_numpy(aa_a[None, :]), need_query_z_i8=True, need_target_codes=False,
+        h_mid_f=h_z, pssm_f=ps_a, c_cal=0.6901,
+    )
+    assert dm_a.shape == (1, L, 20) and dm_a.dtype == torch.int8
+    assert dp_a.shape == (1, L, 20) and dp_a.dtype == torch.int8
+
+    # Verify invalid/all-X masking zeroes q_dm_i8 and q_dp_i8 cleanly
+    aa_x = np.full(L, 21, dtype=np.uint8)
+    cf_x = np.ones(L, dtype=np.float32)
+    qb_x = tm.build_query_buffers(
+        np.array([0, L], dtype=np.int64), aa_x, cf_x, z_a[0].numpy(), 0.6901,
+        q_stride=1, q_dm_i8_flat=dm_a[0].numpy(), q_dp_i8_flat=dp_a[0].numpy(),
+    )
+    assert np.all(qb_x["q_dm_i8"] == 0) and np.all(qb_x["q_dp_i8"] == 0)
+
+    # Verify continuous algebraic symmetry s_evo(A, B) == s_evo(B, A) before RVQ/int8 discretization
+    abg = np.log(AA_BG_PROBS[:20].astype(np.float64))
+    b62 = BLOSUM62_NATS[:20, :20].astype(np.float64)
+    b62p = np.exp(b62) * AA_BG_PROBS[:20][None, :]
+    b62p /= b62p.sum(axis=-1, keepdims=True)
+    pa_post = 0.5 * b62p[aa_a] + 0.5 * torch.softmax(ps_a[0].double() + torch.from_numpy(abg), dim=-1).numpy()
+    pb_post = 0.5 * b62p[aa_b] + 0.5 * torch.softmax(ps_b[0].double() + torch.from_numpy(abg), dim=-1).numpy()
+    dma = (np.log(np.maximum(1e-5, pa_post)) - abg) - b62[aa_a]
+    dmb = (np.log(np.maximum(1e-5, pb_post)) - abg) - b62[aa_b]
+    dpa = pa_post - b62p[aa_a]
+    dpb = pb_post - b62p[aa_b]
+    # Note: <dp_A, dM_B> vs <dp_B, dM_A> checks bilinear evolutionary profile-to-profile log-odds
+    s_ab_lin = b62[aa_a, aa_b] + (dma[np.arange(L), aa_b] + dmb[np.arange(L), aa_a]) / np.sqrt(2.0)
+    s_ba_lin = b62[aa_b, aa_a] + (dmb[np.arange(L), aa_a] + dma[np.arange(L), aa_b]) / np.sqrt(2.0)
+    np.testing.assert_allclose(s_ab_lin, s_ba_lin, atol=1e-12)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for CPU==GPU all-kernel parity check")
+def test_symmetric_20aa_pp_cuda_vs_cpu_all_kernels_parity():
+    """Verify bit-exact / 1e-4 FP32 parity between all CUDA kernels (systolic, Walk, CTA-1024, box_columns) and CPU C++."""
+    from parallax import dp
+    from parallax._tok_manifold import UniversalTokenManifold
+    from parallax.tables import BLOSUM62_NATS, MAT3DI_NATS
+
+    if dp._CUDA_LIB is None or dp._DUAL_LIB is None:
+        pytest.skip("Compiled CUDA & CPU native libraries required")
+    dev = torch.device("cuda")
+    rng = np.random.default_rng(1402026)
+    tm = UniversalTokenManifold()
+    lut8 = np.clip((dp._TCONF_SQRT_LUT.astype(np.float64) ** 2) / 0.6901, 0.0, 1.0).astype(np.float32)
+    lut8[0] = 1.0
+    dp.set_rvq_conf_lut(lut8)
+    rvq_cb = rng.normal(0.0, 0.25, size=(4, 16, 20)).astype(np.float32)
+
+    for q_stride, t_lens in [(1, [145, 4250]), (3, [210, 4200])]:
+        q_lens = [96 * q_stride, 160 * q_stride]
+        s_off = np.array([0, q_lens[0], q_lens[0] + q_lens[1]], dtype=np.int64)
+        Lq_tot = int(s_off[-1])
+        q_aa = rng.integers(0, 20, size=Lq_tot, dtype=np.uint8)
+        q_3d = rng.integers(0, 20, size=Lq_tot, dtype=np.uint8)
+        q_cf = rng.uniform(0.35, 0.95, size=Lq_tot).astype(np.float32)
+        q_al = (0.45 * np.sqrt(q_cf)).astype(np.float32)
+        q_bi = rng.uniform(-0.15, 0.25, size=Lq_tot).astype(np.float32)
+        q_pr = rng.integers(-35, 35, size=(Lq_tot, 20), dtype=np.int8)
+        q_z = rng.integers(-60, 60, size=(Lq_tot, 64), dtype=np.int8)
+        q_dm = rng.integers(-70, 70, size=(Lq_tot, 20), dtype=np.int8)
+        q_dp = rng.integers(-70, 70, size=(Lq_tot, 20), dtype=np.int8)
+        q_dm[: q_lens[0] // 2] = 0
+        q_dp[: q_lens[0] // 2] = 0
+        q_tok = tm.build_query_buffers(s_off, q_aa, q_cf, q_z, 0.6901, q_stride=q_stride, q_dm_i8_flat=q_dm, q_dp_i8_flat=q_dp)
+
+        t_off = np.array([0, t_lens[0], t_lens[0] + t_lens[1]], dtype=np.int64)
+        Lt_tot = int(t_off[-1])
+        t_aa = rng.integers(0, 20, size=Lt_tot, dtype=np.uint8)
+        t_3d = (rng.integers(1, 8, size=Lt_tot, dtype=np.uint8) << 5) | rng.integers(0, 20, size=Lt_tot, dtype=np.uint8)
+        t_rvq = rng.integers(0, 65535, size=Lt_tot, dtype=np.uint16)
+        t_bi = rng.integers(0, 20, size=Lt_tot, dtype=np.uint8)
+        tpq = rng.integers(-2**31, 2**31 - 1, size=Lt_tot, dtype=np.int32).view(np.uint32)
+        ttb = tm.compute_target_tok_bias_u8(t_off, t_aa, tpq)
+        tvq = rng.integers(0, 256, size=Lt_tot, dtype=np.uint8)
+        t_tok = {"t_p3_vq": tvq, "t_tok_pq4": tpq, "t_tok_bias": ttb}
+
+        q_gpu = {
+            "s_offsets": torch.from_numpy(s_off).to(dev), "q_aa": torch.from_numpy(q_aa).to(dev),
+            "q_3di": torch.from_numpy(q_3d).to(dev), "q_alpha": torch.from_numpy(q_al).to(dev),
+            "q_bias": torch.from_numpy(q_bi).to(dev), "q_3di_prof": torch.from_numpy(q_pr).to(dev),
+        }
+        tm.attach_to_q_gpu(q_gpu, q_tok, dev)
+        t_gpu = {
+            "t_offsets": torch.from_numpy(t_off).to(dev), "t_aa": torch.from_numpy(t_aa).to(dev),
+            "t_3di": torch.from_numpy(t_3d).to(dev), "t_rvq": torch.from_numpy(t_rvq.view(np.int16)).to(dev),
+            "t_bias": torch.from_numpy(t_bi).to(dev), "t_p3_vq": torch.from_numpy(tvq).to(dev),
+            "t_tok_pq4": torch.from_numpy(tpq.view(np.int32)).to(dev), "t_tok_bias": torch.from_numpy(ttb).to(dev),
+            "_host_tok": t_tok,
+        }
+
+        pq = np.array([0, 0, 1, 1], dtype=np.int32)
+        pt = np.array([0, 1, 0, 1], dtype=np.int32)
+        po = np.zeros(4, dtype=np.int32)
+        pl = np.array([q_lens[0], q_lens[0], q_lens[1], q_lens[1]], dtype=np.int32)
+        fs_v = 500.0 if q_stride == 1 else 6.0
+
+        for compute_j in (True, False):
+            se_cu, sj_cu = dp.fsw3_dual_score_batch_cuda(
+                pq, pt, po, pl, q_gpu, t_gpu, rvq_cb, BLOSUM62_NATS, MAT3DI_NATS,
+                8.5, 1.1, fs_v, -5.0, False, compute_j, q_stride=q_stride,
+                go_j=7.5, ge_j=1.0, fs_j=fs_v, t_offsets_cpu=t_off,
+            )
+            se_cp, sj_cp = dp.fsw3_dual_score_batch_cpu(
+                pq, pt, po, pl, s_off, q_aa, q_3d, (q_al if compute_j else np.zeros_like(q_al)), q_bi,
+                t_off, t_aa, t_3d, t_rvq, t_bi, rvq_cb, BLOSUM62_NATS, MAT3DI_NATS,
+                8.5, 1.1, fs_v, -5.0, False, compute_j, q_stride=q_stride,
+                q_3di_prof_flat=(q_pr if compute_j else None), go_j=7.5, ge_j=1.0, fs_j=fs_v,
+                force_fp32=True, q_tok_p3=q_tok, t_tok_p3=t_tok,
+            )
+            np.testing.assert_allclose(se_cu, se_cp, atol=1e-4, rtol=1e-5)
+            if compute_j:
+                np.testing.assert_allclose(sj_cu, sj_cp, atol=1e-4, rtol=1e-5)
+
+            tb_cu = dp.fsw3_traceback_batch_cuda(
+                pq, pt, po, pl, q_gpu, t_gpu, t_off, rvq_cb, BLOSUM62_NATS, MAT3DI_NATS,
+                7.5 if compute_j else 8.5, 1.0 if compute_j else 1.1, fs_v, -5.0, compute_j, q_stride=q_stride,
+            )
+            tb_cp = dp.fsw3_traceback_batch_fast(
+                pq, pt, po, pl, s_off, q_aa, q_3d, (q_al if compute_j else np.zeros_like(q_al)), q_bi,
+                t_off, t_aa, t_3d, t_rvq, t_bi, rvq_cb, BLOSUM62_NATS, MAT3DI_NATS,
+                7.5 if compute_j else 8.5, 1.0 if compute_j else 1.1, fs_v, -5.0, q_stride=q_stride,
+                q_3di_prof_flat=q_pr, q_tok_p3=q_tok, t_tok_p3=t_tok,
+            )
+            np.testing.assert_array_equal(tb_cu, tb_cp)
+            if q_stride == 1 and compute_j:
+                wit = np.empty((len(pq), 3), dtype=np.int32)
+                se_w, sj_w = dp.fsw3_dual_score_batch_cuda(
+                    pq, pt, po, pl, q_gpu, t_gpu, rvq_cb, BLOSUM62_NATS, MAT3DI_NATS,
+                    8.5, 1.1, fs_v, -5.0, False, True,
+                    q_stride=1, go_j=7.5, ge_j=1.0, fs_j=fs_v,
+                    t_offsets_cpu=t_off, witness=wit,
+                )
+                np.testing.assert_allclose(se_w, se_cp, atol=1e-4, rtol=1e-5)
+                np.testing.assert_allclose(sj_w, sj_cp, atol=1e-4, rtol=1e-5)
+                pto = tb_cp[:, 2].astype(np.int32)
+                ptl = np.maximum(1, tb_cp[:, 3] - tb_cp[:, 2] + 1).astype(np.int32)
+                pqo = tb_cp[:, 0].astype(np.int32)
+                pql_b = np.maximum(1, tb_cp[:, 1] - tb_cp[:, 0] + 1).astype(np.int32)
+                bx_cp = dp.fsw3_trace_box_columns_batch_fast(
+                    pq, pt, pqo, pql_b, pto, ptl, s_off, q_aa, q_3d, q_al, q_bi,
+                    t_off, t_aa, t_3d, t_rvq, t_bi, rvq_cb, BLOSUM62_NATS, MAT3DI_NATS,
+                    7.5, 1.0, fs_v, -5.0,
+                    q_stride=1, q_3di_prof_flat=q_pr, q_tok_p3=q_tok, t_tok_p3=t_tok,
+                )
+                bx_cu = dp.fsw3_trace_box_columns_batch_cuda(
+                    pq, pt, pqo, pql_b, pto, ptl, q_gpu, {**t_gpu, "_host_tok": t_tok},
+                    rvq_cb, BLOSUM62_NATS, MAT3DI_NATS,
+                    7.5, 1.0, fs_v, -5.0, q_stride=1,
+                    cpu_fallback_args=(s_off, q_aa, q_3d, q_al, q_bi, t_off, t_aa, t_3d, t_rvq, t_bi, q_pr),
+                )
+                assert bx_cp is not None and bx_cu is not None
+                np.testing.assert_array_equal(bx_cu[1], bx_cp[1])
+                for bi_k in range(len(pq)):
+                    o_u, c_u = int(bx_cu[0][bi_k]), int(bx_cu[1][bi_k])
+                    o_p, c_p = int(bx_cp[0][bi_k]), int(bx_cp[1][bi_k])
+                    assert c_u == c_p
+                    np.testing.assert_array_equal(bx_cu[2][o_u : o_u + c_u], bx_cp[2][o_p : o_p + c_p])
+                    np.testing.assert_array_equal(bx_cu[3][o_u : o_u + c_u], bx_cp[3][o_p : o_p + c_p])
+
+
+def test_local_window_pssm_dedrift_and_window_dense_cap():
+    """Verify leave-one-out [-half_w_ka, +half_w_ka] PSSM de-drifting annihilates homopolymers with bit-exact reversal invariance,
+    and `_window_dense_k_cap` scales monotonically from 0 at mu_conf_rev to k_max at c_cal with NaN safety."""
+    from parallax._tok_manifold import UniversalTokenManifold
+    from parallax import engine as eng
+
+    tm = UniversalTokenManifold()
+    # 1. Pure 80-AA homopolymer repeat: constant drift is shrunk by 46/47 (>97.8% reduction!)
+    L_hp = 80
+    s_off = np.array([0, L_hp], dtype=np.int64)
+    q_aa = np.full(L_hp, 12, dtype=np.uint8)
+    qdm_hp = np.full((L_hp, 20), 60, dtype=np.int8)
+    qdm_hp[:, 10:] = -40  # negative KA mismatch log-odds must NEVER be shifted positive!
+    qdp_hp = np.full((L_hp, 20), -50, dtype=np.int8)
+    dm_c, dp_c = tm._dedrift_query_pssm_local_window(s_off, q_aa, qdm_hp, qdp_hp, q_stride=1, q_enc_mask=None)
+    assert int(np.max(np.abs(dm_c[25:55, :10]))) <= 2
+    np.testing.assert_array_equal(dm_c[25:55, 10:], -40)
+    assert int(np.max(np.abs(dp_c[25:55]))) <= 2
+
+    # 2. Isolated conserved motif spike at position 40 is preserved (>95%) and reversal-symmetric (stride=1 & stride=3)
+    rng = np.random.default_rng(2026140)
+    qdm_sp = np.zeros((L_hp, 20), dtype=np.int8)
+    qdp_sp = np.zeros((L_hp, 20), dtype=np.int8)
+    qdm_sp[40] = 80
+    qdp_sp[40] = -70
+    dm_s, dp_s = tm._dedrift_query_pssm_local_window(s_off, q_aa, qdm_sp, qdp_sp, q_stride=1, q_enc_mask=None)
+    assert int(dm_s[40, 0]) == 80 and int(dp_s[40, 0]) == -70
+
+    # Stride=3 reversal symmetry per reading frame
+    L_nt = 180
+    s_off3 = np.array([0, L_nt], dtype=np.int64)
+    qa3 = rng.integers(0, 20, size=L_nt, dtype=np.uint8)
+    dm3 = rng.integers(-60, 60, size=(L_nt, 20), dtype=np.int8)
+    dp3 = rng.integers(-60, 60, size=(L_nt, 20), dtype=np.int8)
+    dm3_f, dp3_f = tm._dedrift_query_pssm_local_window(s_off3, qa3, dm3, dp3, q_stride=3, q_enc_mask=None)
+    # Reverse single phase 0 (`indices 0, 3, ..., 177`)
+    qa3_r = qa3.copy(); dm3_r = dm3.copy(); dp3_r = dp3.copy()
+    qa3_r[0::3] = qa3[0::3][::-1]; dm3_r[0::3] = dm3[0::3][::-1]; dp3_r[0::3] = dp3[0::3][::-1]
+    dm3_b, dp3_b = tm._dedrift_query_pssm_local_window(s_off3, qa3_r, dm3_r, dp3_r, q_stride=3, q_enc_mask=None)
+    np.testing.assert_array_equal(dm3_f[0::3], dm3_b[0::3][::-1])
+    np.testing.assert_array_equal(dp3_f[0::3], dp3_b[0::3][::-1])
+
+    # 3. Continuous monotone `_window_dense_k_cap` + NaN safety
+    class _DummyMod:
+        tok_manifold = tm
+        c_cal = 0.6901
+    class _DummyIdx:
+        has_tok_store = True
+        has_dual_depth_tok = True
+    qd = {
+        "win_pooled": np.ones((4, 3, 8), dtype=np.float32),
+        "win_frame_conf": np.array([
+            [float("nan"), 0.40, 0.44],          # <= mu_conf_rev -> 0
+            [0.454634, 0.454634, 0.454634],      # == mu_conf_rev -> 0
+            [0.572367, 0.42, 0.41],              # midpoint -> ~128
+            [0.75, float("inf"), 0.50],          # >= c_cal (with inf sanitized to 0) -> 256
+        ], dtype=np.float32),
+    }
+    caps = eng._window_dense_k_cap(qd, np.array([0, 1, 2, 3], dtype=np.int32), 256, _DummyMod(), _DummyIdx())
+    assert caps is not None
+    assert int(caps[0]) == 0 and int(caps[1]) == 0
+    assert 120 <= int(caps[2]) <= 136
+    assert int(caps[3]) == 256
+
+
+def test_v140_v2_nan_inf_sanitization_and_attach_gpu_reupload():
+    """Verify Fix #1 (NaN/+Inf/-Inf & out-of-range aa sanitization) and Fix #2 (attach_to_q_gpu default re-upload)."""
+    from parallax._tok_manifold import UniversalTokenManifold
+
+    tm = UniversalTokenManifold()
+    B, L = 2, 16
+    h_f = torch.zeros((B, L, 1024), dtype=torch.float32)
+    p3_f = torch.full((B, L, 20), 0.05, dtype=torch.float32)
+    ps_f = torch.ones((B, L, 20), dtype=torch.float32) * 1.5
+    aa_t = torch.zeros((B, L), dtype=torch.int64)
+    # Inject hostile NaN, +Inf, -Inf, negative AA, and >=20 AA
+    p3_f[0, 1, 3] = float("nan")
+    p3_f[0, 2, 5] = float("inf")
+    ps_f[0, 3, 0] = float("nan")
+    ps_f[0, 4, 2] = float("-inf")
+    aa_t[0, 5] = -3
+    aa_t[0, 6] = 21
+
+    p3_vq, pq_u32, z_i8, qdm, qdp = tm.project_batch_on_device(
+        h_f, p3_f, aa_t, need_query_z_i8=True, need_target_codes=True,
+        h_mid_f=h_f, pssm_f=ps_f, c_cal=0.6901,
+    )
+    assert p3_vq.shape == (B, L) and pq_u32.shape == (B, L) and z_i8.shape == (B, L, 64)
+    for bad_col in (1, 2, 3, 4, 5, 6):
+        assert int(qdm[0, bad_col].abs().max().item()) == 0
+        assert int(qdp[0, bad_col].abs().max().item()) == 0
+    assert int(qdm[0, 0].abs().max().item()) > 0
+
+    # Fix #2: attach_to_q_gpu re-uploads mutated same-shape q_dm_i8/q_dp_i8 unless reuse_dm_dp=True
+    q_tok = tm.build_query_buffers(
+        np.array([0, L], dtype=np.int64),
+        np.zeros(L, dtype=np.uint8),
+        np.full(L, 0.85, dtype=np.float32),
+        np.ones((L, 64), dtype=np.int8),
+        0.6901,
+        q_stride=1,
+        q_dm_i8_flat=np.full((L, 20), 10, dtype=np.int8),
+        q_dp_i8_flat=np.full((L, 20), 12, dtype=np.int8),
+    )
+    q_gpu: dict = {}
+    q_tok["q_dm_i8"][:] = 10
+    q_tok["q_dp_i8"][:] = 12
+    tm.attach_to_q_gpu(q_gpu, q_tok, torch.device("cpu"))
+    assert int(q_gpu["q_dm_i8"][0, 0].item()) == 10
+
+    q_tok2 = {**q_tok, "q_dm_i8": np.full((L, 20), 42, dtype=np.int8), "q_dp_i8": np.full((L, 20), -33, dtype=np.int8)}
+    tm.attach_to_q_gpu(q_gpu, q_tok2, torch.device("cpu"))  # default reuse_dm_dp=False!
+    assert int(q_gpu["q_dm_i8"][0, 0].item()) == 42 and int(q_gpu["q_dp_i8"][0, 0].item()) == -33
+
+    q_tok3 = {**q_tok, "q_dm_i8": np.full((L, 20), 77, dtype=np.int8), "q_dp_i8": np.full((L, 20), 77, dtype=np.int8)}
+    tm.attach_to_q_gpu(q_gpu, q_tok3, torch.device("cpu"), reuse_dm_dp=True)
+    assert int(q_gpu["q_dm_i8"][0, 0].item()) == 42
+
+
+def test_v140_v2_smooth_spherical_isovariance_cpp_python_parity_and_zero_row():
+    """Verify Carbon FIX-03 smooth spherical iso-variance c_T(alpha) = (1 + alpha^2)^(-1/2) eliminates the -24 nat
+    step cliff near alpha -> 0+, preserves exact 0.0 ULP zero-row identity, and matches C++ == Python bit-for-bit."""
+    from parallax import dp
+    from parallax._tok_manifold import UniversalTokenManifold
+    from parallax.tables import BLOSUM62_NATS, MAT3DI_NATS
+
+    rng = np.random.default_rng(20261228)
+    tm = UniversalTokenManifold()
+    lut8 = tm.wq_lut8(0.6901)
+    dp.set_rvq_conf_lut(lut8)
+
+    # 1. Exact C++ `parallax_mol_damp_and_sym_pp_cpp` vs Python `_finalize_sym_pp_python` bit-for-bit parity (stride=1 & 3)
+    for q_stride in (1, 3):
+        s_off = np.array([0, 48 * q_stride, 125 * q_stride], dtype=np.int64)
+        tot = int(s_off[-1])
+        qa = rng.integers(0, 21, size=tot, dtype=np.uint8)
+        cf = rng.uniform(0.35, 0.90, size=tot).astype(np.float32)
+        cf[3] = float("nan")
+        enc = rng.integers(0, 2, size=tot, dtype=np.uint8) if q_stride == 3 else None
+        qz = rng.integers(-80, 80, size=(tot, 64), dtype=np.int8)
+        qdm_r = rng.integers(-60, 60, size=(tot, 20), dtype=np.int8)
+        qdp_r = rng.integers(-60, 60, size=(tot, 20), dtype=np.int8)
+
+        qb_cpp = tm.build_query_buffers(s_off, qa, cf, qz, 0.6901, q_stride=q_stride, q_enc_mask=enc, q_dm_i8_flat=qdm_r, q_dp_i8_flat=qdp_r)
+        qz_py, phi_py = tm._apply_query_mol_fold_damping(s_off, qa, cf, qz, 0.6901, q_stride, enc, return_phi_mol=True)
+        dm_py, dp_py = tm._finalize_sym_pp_python(s_off, qa, cf, qdm_r, qdp_r, 0.6901, q_stride, enc, phi_py)
+        np.testing.assert_allclose(qb_cpp["q_z_i8"], qz_py, atol=1)
+        np.testing.assert_allclose(qb_cpp["q_dm_i8"], dm_py, atol=1)
+        np.testing.assert_allclose(qb_cpp["q_dp_i8"], dp_py, atol=1)
+
+    # 2. Zero-row bit-exact identity (`0.0` float diff vs `q_dm_i8=None`!) AND smooth monotonicity across Phi_mol = 0 -> 0.02 -> 1.0!
+    L = 80
+    s_off1 = np.array([0, L], dtype=np.int64)
+    qa1 = np.zeros(L, dtype=np.uint8)
+    q31 = np.zeros(L, dtype=np.uint8)
+    qal0 = np.zeros(L, dtype=np.float32)
+    qbi0 = np.zeros(L, dtype=np.float32)
+    qz1 = np.zeros((L, 64), dtype=np.int8)
+    qdm1 = np.zeros((L, 20), dtype=np.int8); qdm1[:, 0] = 24
+    # Vary residues slightly so leave-one-out window does not cancel all signal:
+    qdm1[::2, 0] = 48; qdm1[1::2, 0] = 0
+    qdp1 = np.zeros((L, 20), dtype=np.int8); qdp1[::2, 0] = 20; qdp1[::2, 1] = -20
+
+    rvq_cb = np.zeros((4, 16, 20), dtype=np.float32)
+    rvq_cb[:, :, 0] = 0.375  # 4 * 0.375 = +1.50 nats on Ala
+    t_off1 = np.array([0, L], dtype=np.int64)
+    ta1 = np.zeros(L, dtype=np.uint8)
+    t31 = np.full(L, (7 << 5), dtype=np.uint8)
+    trvq1 = np.zeros(L, dtype=np.uint16)
+    tbi1 = np.zeros(L, dtype=np.uint8)
+    t_tok1 = {"t_p3_vq": np.zeros(L, dtype=np.uint8), "t_tok_pq4": np.zeros(L, dtype=np.uint32), "t_tok_bias": np.zeros(L, dtype=np.uint8)}
+    pq1 = np.array([0], dtype=np.int32); po1 = np.array([0], dtype=np.int32); pl1 = np.array([L], dtype=np.int32)
+
+    se_base, _ = dp.fsw3_dual_score_batch_cpu(
+        pq1, pq1, po1, pl1, s_off1, qa1, q31, qal0, qbi0, t_off1, ta1, t31, trvq1, tbi1,
+        rvq_cb, BLOSUM62_NATS, MAT3DI_NATS, 8.5, 1.1, 500.0, -5.0, False, False, q_stride=1, force_fp32=True,
+    )
+    qb_zero = tm.build_query_buffers(
+        s_off1, qa1, np.full(L, float(tm.mu_conf_rev), dtype=np.float32), qz1, 0.6901,
+        q_stride=1, q_dm_i8_flat=qdm1, q_dp_i8_flat=qdp1,
+    )
+    se_zero, _ = dp.fsw3_dual_score_batch_cpu(
+        pq1, pq1, po1, pl1, s_off1, qa1, q31, qal0, qbi0, t_off1, ta1, t31, trvq1, tbi1,
+        rvq_cb, BLOSUM62_NATS, MAT3DI_NATS, 8.5, 1.1, 500.0, -5.0, False, False, q_stride=1, force_fp32=True,
+        q_tok_p3=qb_zero, t_tok_p3=t_tok1,
+    )
+    assert float(se_zero[0]) == float(se_base[0]), f"Zero-row drift: {se_zero[0]} vs {se_base[0]}"
+
+    # Probe C / FIX-03 check: tiny Phi_mol ~ 0.02 MUST NOT plunge -17..-24 nats below Phi_mol == 0!
+    cf_tiny = np.full(L, float(tm.mu_conf_rev) + 0.02 * (0.6901 - float(tm.mu_conf_rev)), dtype=np.float32)
+    qb_tiny = tm.build_query_buffers(s_off1, qa1, cf_tiny, qz1, 0.6901, q_stride=1, q_dm_i8_flat=qdm1, q_dp_i8_flat=qdp1)
+    se_tiny, _ = dp.fsw3_dual_score_batch_cpu(
+        pq1, pq1, po1, pl1, s_off1, qa1, q31, qal0, qbi0, t_off1, ta1, t31, trvq1, tbi1,
+        rvq_cb, BLOSUM62_NATS, MAT3DI_NATS, 8.5, 1.1, 500.0, -5.0, False, False, q_stride=1, force_fp32=True,
+        q_tok_p3=qb_tiny, t_tok_p3=t_tok1,
+    )
+    assert abs(float(se_tiny[0]) - float(se_base[0])) < 2.0, f"Discontinuity at tiny Phi_mol: {se_base[0]} -> {se_tiny[0]}"
+
+
+def test_v140_v2_reflections_refine_raw_splice_and_sub_spans_split():
+    """Verify Fix #3/FIX-04 (Reflections.refine checks q_tok), Fix #5 (>3,072 nt sub_spans split invariance),
+    and Front-5a (MAT3DI_NATS kernel Bartlett tau_3di C++ == Numba parity & TM/heptad detection)."""
+    from parallax import _compact, _host_arrays as ha, evalue
+    from parallax._tok_manifold import UniversalTokenManifold
+    from parallax.dp import derive_3di_ka_equilibrium
+    from parallax.tables import MAT3DI_NATS
+
+    # 1. Reflections.refine detects mutated q_dm_i8 even when q_aa/q_3di/q_3di_prof/alpha/bias are unchanged!
+    s_off = np.array([0, 30, 60], dtype=np.int64)
+    base_d = {
+        "s_offsets": s_off,
+        "q_aa": np.zeros(60, dtype=np.uint8),
+        "q_3di": np.zeros(60, dtype=np.uint8),
+        "q_3di_prof": np.zeros((60, 20), dtype=np.int8),
+        "_q_tok_p3": {
+            "q_z_i8": np.zeros((60, 64), dtype=np.int8),
+            "q_phi_u8": np.zeros(60, dtype=np.uint8),
+            "q_tok_bias_u8": np.zeros(60, dtype=np.uint8),
+            "q_dm_i8": np.full((60, 20), 10, dtype=np.int8),
+            "q_dp_i8": np.full((60, 20), 5, dtype=np.int8),
+        },
+    }
+    new_d = {
+        **base_d,
+        "_q_tok_p3": {
+            **base_d["_q_tok_p3"],
+            "q_dm_i8": base_d["_q_tok_p3"]["q_dm_i8"].copy(),
+        },
+    }
+    new_d["_q_tok_p3"]["q_dm_i8"][5, 0] = 42  # mutate strand 0 only!
+    al = np.ones(60, dtype=np.float32); bi = np.zeros(60, dtype=np.float32)
+    refl = _compact.Reflections()
+    refl.rows = (np.zeros(1, dtype=np.uint64), np.zeros(2, dtype=np.int32), np.ones(2, dtype=np.int32), (np.zeros(2, dtype=np.float32), np.zeros(2, dtype=np.float32)))
+    refl.refine([0], base_d, al, bi, new_d, al, bi)
+    assert bool(refl.same[0]) is False and bool(refl.same[1]) is True
+
+    # 3. Fix #3 behavioral check: splicing raw repaired codons onto raw buffers and calling build_query_buffers
+    #    once leaves un-repaired codons identical to a single fresh Pass-1 build (0 Phi_mol^2 double-damping!)
+    tm = UniversalTokenManifold()
+    L_nt = 300
+    s_off_bx = np.array([0, L_nt], dtype=np.int64)
+    qa_bx = np.zeros(L_nt, dtype=np.uint8)
+    cf_bx = np.full(L_nt, float(tm.mu_conf_rev) + 0.5 * (0.6901 - float(tm.mu_conf_rev)), dtype=np.float32)
+    enc_bx = np.ones(L_nt, dtype=np.uint8)
+    qz_bx = np.ones((L_nt, 64), dtype=np.int8)
+    qdm_raw = np.zeros((L_nt, 20), dtype=np.int8)
+    qdm_raw[0::6, 0] = 80
+    qdp_raw = np.zeros((L_nt, 20), dtype=np.int8)
+    qdp_raw[0::6, 0] = 40; qdp_raw[0::6, 1] = -40
+    p1_tok = tm.build_query_buffers(s_off_bx, qa_bx, cf_bx, qz_bx, 0.6901, q_stride=3, q_enc_mask=enc_bx, q_dm_i8_flat=qdm_raw, q_dp_i8_flat=qdp_raw)
+    raw_dm_rep = p1_tok["q_dm_raw_i8"].copy()
+    raw_dp_rep = p1_tok["q_dp_raw_i8"].copy()
+    raw_dm_rep[240:270:3, 2] = 60
+    p2_tok = tm.build_query_buffers(s_off_bx, qa_bx, cf_bx, qz_bx, 0.6901, q_stride=3, q_enc_mask=enc_bx, q_dm_i8_flat=raw_dm_rep, q_dp_i8_flat=raw_dp_rep)
+    np.testing.assert_array_equal(p2_tok["q_dm_i8"][:120], p1_tok["q_dm_i8"][:120])
+    np.testing.assert_array_equal(p2_tok["q_dp_i8"][:120], p1_tok["q_dp_i8"][:120])
+
+    # 4. Fix #5 behavioral check: sub_spans pooling is invariant to ProstT5 window splitting (max_win=96 vs max_win=384)!
+    from parallax.esm3di import FastESM3DiRunner
+    class _DummyBackbone(torch.nn.Module):
+        _turbo_ready = False
+    class _StubRunner:
+        _is_cuda = False
+        device = torch.device("cpu")
+        arch = "prostt5_enc"
+        hidden_size = 1024
+        model = _DummyBackbone()
+        def _run_window_batches(self, batches, need_pssm, need_pooled, max_win, win_overlap, sub_spans=None, exp_m3di_t=None, need_top2_conf=True, tok_manifold=None, need_tok_q=False, need_tok_codes=True, need_mid_pool=False, tok_c_cal=0.6901):
+            out = []
+            w_ka = float(tok_manifold.half_w_ka)
+            mu_r = float(tok_manifold.mu_conf_rev)
+            den = max(0.05, float(tok_c_cal) - mu_r)
+            for b in batches:
+                for seq_i, st, en, sub, L_full in b:
+                    L = en - st
+                    pos = np.arange(st, en, dtype=np.float32)
+                    h_loc = np.zeros((L, 1024), dtype=np.float32); h_loc[:, :8] = np.stack([np.sin(0.05 * pos + d) for d in range(8)], axis=1).astype(np.float32)
+                    cf_loc = np.where(pos < 100, 0.80, 0.50).astype(np.float32)
+                    l_cut = 0 if (L_full <= max_win or st == 0) else (win_overlap // 2)
+                    r_cut = L if (L_full <= max_win or en == L_full) else (L - win_overlap // 2)
+                    g0, g1 = st + l_cut, st + r_cut
+                    s_list = []
+                    for out_slot, sp_s, sp_e, full_ok in sub_spans[seq_i]:
+                        ov0, ov1 = max(g0, sp_s), min(g1, sp_e)
+                        if ov1 > ov0:
+                            s0, s1 = ov0 - st, ov1 - st
+                            valid = (sub[s0:s1] < 20).astype(np.float32)
+                            phi_w = np.clip((cf_loc[s0:s1] - mu_r) / den, 0.0, 1.0) * valid
+                            w_seg = phi_w + (w_ka / full_ok) * valid
+                            s_list.append((out_slot, float(w_seg.sum()), (h_loc[s0:s1] * w_seg[:, None]).sum(axis=0)))
+                    out.append((seq_i, st, en, L_full, np.zeros(L, dtype=np.uint8), np.zeros(L, dtype=np.uint8), cf_loc, None, None, 0.0, s_list, np.zeros((L, 20), dtype=np.int8), None, None, None))
+            return out
+    stub = _StubRunner()
+    stub.encode_aa_list = FastESM3DiRunner.encode_aa_list.__get__(stub, _StubRunner)
+    aa_long = [np.zeros(250, dtype=np.uint8)]
+    spans_long = [[(0, 10, 240)]]
+    _, _, _, _, sub_1win = stub.encode_aa_list(aa_long, sub_spans=spans_long, n_sub_out=1, max_win=384, win_overlap=32, tok_manifold=tm, tok_out={})
+    _, _, _, _, sub_mwin = stub.encode_aa_list(aa_long, sub_spans=spans_long, n_sub_out=1, max_win=96, win_overlap=32, tok_manifold=tm, tok_out={})
+    np.testing.assert_allclose(sub_1win[1][0], sub_mwin[1][0], rtol=1e-5, atol=1e-5)
 

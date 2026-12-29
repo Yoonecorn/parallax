@@ -202,6 +202,9 @@ def _blastp_chunk_against_block(
     q_fold_aa_lens: np.ndarray | None = None,
     q_fold_conf_override: np.ndarray | None = None,
     q_mid_pooled: np.ndarray | None = None,
+    k_cert: int | None = None,
+    seed_ev_cert: float = 0.0,
+    cert_mult: float = 1.0,
 ):
     Nq = len(q_names)
     win_q_idx = np.nonzero(q_aa_lens >= 3)[0].astype(np.int32)
@@ -445,6 +448,7 @@ def _blastp_chunk_against_block(
     pair_len = q_aa_lens[pair_q]
     witnesses = (np.empty((len(pair_q),3), np.int32)
                  if use_gpu_blk and _use_tok_bp and requests is None and
+                    (q_gpu is None or "q_dm_i8" not in q_gpu) and
                     hasattr(_CUDA_LIB, 'parallax_cuda_score_witness') else None)
     if not use_gpu_blk:
         sc_evo, sc_jnt = _score_p(pair_q, pair_t, pair_off, pair_len, False)
@@ -665,6 +669,7 @@ def _blastp_chunk_against_block(
             return ev_s, bt_s, cj_s, re_s, rj_s
 
         traced_evo: dict[int, np.ndarray] = {}
+        evo_reff_map: dict[int, float] = {}
 
         def _refine_evo_hsp(idx_sub, ev_s, bt_s, cj_s, re_s, rj_s):
             if not use_layer2_comp:
@@ -689,6 +694,7 @@ def _blastp_chunk_against_block(
                     models.rvq_cb, BLOSUM62_NATS, MAT3DI_NATS,
                     CALIBRATED_GO, CALIBRATED_GE, 500.0, -500.0, q_stride=1,
                     q_3di_prof_flat=q_3di_prof, return_hsp_counts=True,
+                    q_tok_p3=_q_tok_bp, t_tok_p3=_t_tok_bp,
                 )
             r_eff = hsp_c
             l3_sub = lam_3d_ratio[idx_sub][need]
@@ -710,6 +716,7 @@ def _blastp_chunk_against_block(
             ev_s = ev_s.copy(); bt_s = bt_s.copy(); cj_s = cj_s.copy()
             ev_s[need] = ev_n; bt_s[need] = bt_n; cj_s[need] = cj_n
             for m_i, n_id in enumerate(ni_h):
+                evo_reff_map[int(n_id)] = float(r_eff[m_i])
                 if (not cj_n[m_i]) and ev_n[m_i] <= evalue:
                     traced_evo[int(n_id)] = tb_h[m_i]
             return ev_s, bt_s, cj_s
@@ -759,8 +766,6 @@ def _blastp_chunk_against_block(
             ev, bits, joint, re_f, rj_f = ranked
             ev, bits, joint = _refine_evo_hsp(first, ev, bits, joint, re_f, rj_f)
             if tail is not None and len(tail):
-                # No query has more than K rows in the first wave. Its
-                # largest E is the K-th hit exactly when all K passed.
                 full = np.bincount(s_pq[first], minlength=Nq) >= _k_l3
                 bound = np.zeros(Nq, np.float64)
                 np.maximum.at(bound, s_pq[first], ev)
@@ -773,16 +778,17 @@ def _blastp_chunk_against_block(
                     ev = np.concatenate((ev, m_ev))
                     bits = np.concatenate((bits, m_bt))
                     joint = np.concatenate((joint, m_cj))
+                    re_f = np.concatenate((re_f, m_re))
+                    rj_f = np.concatenate((rj_f, m_rj))
             ids = nom_idx[first]
+            pos_arr = np.arange(*first.indices(len(nom_idx)), dtype=np.int64) if isinstance(first, slice) else np.asarray(first, dtype=np.int64)
+            # Retain all pairs passing `evalue` prior to post-traceback local-HSP Joint MGF recalibration;
+            # `max_target_seqs` truncation runs strictly AFTER `jnt_loc` + symmetric `jnt -> evo` recalibration!
             keep = _compact.rank_hits(ids, np.flatnonzero(ev <= evalue), pair_q,
-                                      ev, bits, max_target_seqs, 0)
-            return ids[keep], ev[keep], bits[keep], joint[keep].astype(bool)
+                                      ev, bits, max(len(ids), 1), 0)
+            return ids[keep], ev[keep], bits[keep], joint[keep].astype(bool), pos_arr[keep], re_f[keep], rj_f[keep]
 
         def pooled():
-            # Reverse matrices need only the retained pair labels. Compute
-            # the previous slab's corrections on the host while the next
-            # first wave runs on the same device stream. A tail is always
-            # submitted after the exact bound from its own first wave.
             if not (use_gpu_blk and use_layer3_rev and len(nom_idx) > tile):
                 for first, tail in groups():
                     yield score_group(first, tail, _finish_l3(first, _reverse(first)))
@@ -803,84 +809,243 @@ def _blastp_chunk_against_block(
 
         rows = list(pooled())
         if len(rows) == 1:
-            fk, f_ev, f_bits, f_chj = rows[0]
+            fk, f_ev, f_bits, f_chj, f_pos, f_re, f_rj = rows[0]
         else:
-            fk, f_ev, f_bits, f_chj = (np.concatenate(x) for x in zip(*rows))
+            fk, f_ev, f_bits, f_chj, f_pos, f_re, f_rj = (np.concatenate(x) for x in zip(*rows))
         del rows
         if not len(fk):
             t_accum['t_evalue_s'] += time.perf_counter() - t3
             return None
         fpq = pair_q[fk]; fpt = pair_t[fk]; fpo = pair_off[fk]; fpl = pair_len[fk]
+        _ly_init = np.array([evo_reff_map.get(int(ak), 1.0) for ak in fk], dtype=np.float32)
+        loc_meta = (
+            sc_evo[fk].copy(), sc_jnt[fk].copy(), f_re.copy(), f_rj.copy(), tau_per_pair[fk].copy(),
+            _ly_init, lam_3d_ratio[f_pos].copy(), p_areas_e[fk].copy(), p_areas_j[fk].copy(),
+            (p_areas_c[fk].copy() if p_areas_c is not None else None),
+            (b_fold[fk].copy() if b_fold is not None else None),
+        )
         deferred = None
         if requests is not None and use_gpu_blk and hasattr(_CUDA_LIB, "parallax_cuda_fsw3_traceback"):
             deferred = np.where(f_chj, sc_jnt[fk], sc_evo[fk]) > 0
-        return fpq, fpt, fpo, fpl, f_ev, f_bits, f_chj, deferred, fk, traced_evo
+        return fpq, fpt, fpo, fpl, f_ev, f_bits, f_chj, deferred, fk, traced_evo, loc_meta
 
     ranked = rank(*passed)
     del passed, nom_idx, pair_q, pair_t, pair_len, pair_off, sc_evo, sc_jnt
     del p_areas_e, p_areas_j, p_areas_c, tau_per_pair, b_fold
     if ranked is None:
         return None
-    fpq, fpt, fpo, fpl, f_ev, f_bits, f_chj, deferred, accepted, traced_evo = ranked
-    if deferred is not None:
-        tb_all = requests.add(fpq, fpt, fpl, f_chj, pass2_joint_only, q_gpu, t_gpu, ha['t_offsets'])
-        valid = deferred.copy()
-        if traced_evo:
-            c_rows, c_paths = [], []
-            for i_row, ak in enumerate(accepted):
-                if not f_chj[i_row]:
-                    row_tb = traced_evo.get(int(ak))
-                    if row_tb is not None:
-                        c_rows.append(i_row)
-                        c_paths.append(row_tb)
-            if c_rows:
-                c_idx = np.asarray(c_rows, dtype=np.int64)
-                c_mat = np.asarray(c_paths, dtype=np.int32)
-                requests.mark_resolved(tb_all, c_idx, c_mat)
-                valid[c_idx] = c_mat[:, 4] > 0
-                deferred = deferred.copy()
-                deferred[c_idx] = True
-        immediate = np.flatnonzero(~deferred)
-        if len(immediate):
-            valid[immediate] = requests.fill(tb_all, immediate, check_empty=True)
+    fpq, fpt, fpo, fpl, f_ev, f_bits, f_chj, deferred, accepted, traced_evo, loc_meta = ranked
+    _is_def = (deferred is not None)
+    if _is_def:
+        tb_all = requests.add(fpq, fpt, fpl, f_chj, pass2_joint_only, q_gpu, t_gpu, ha["t_offsets"])
     else:
         tb_all = np.zeros((len(fpq), 9), dtype=np.int32)
-        have_cached = np.zeros(len(fpq), dtype=bool)
-        if traced_evo:
-            for i_row, ak in enumerate(accepted):
-                if not f_chj[i_row]:
-                    row_tb = traced_evo.get(int(ak))
-                    if row_tb is not None:
-                        tb_all[i_row] = row_tb
-                        have_cached[i_row] = True
-        for is_j in (False, True):
-            m = f_chj if is_j else ((~f_chj) & (~have_cached))
-            if not m.any():
-                continue
-            tb_go, tb_ge = (CALIBRATED_GO_J, CALIBRATED_GE_J) if is_j else (CALIBRATED_GO, CALIBRATED_GE)
-            if use_gpu_blk and _CUDA_LIB is not None and hasattr(_CUDA_LIB, "parallax_cuda_fsw3_traceback"):
-                tb_all[m] = fsw3_traceback_batch_cuda(
-                    fpq[m], fpt[m], fpo[m], fpl[m], q_gpu, t_gpu, ha["t_offsets"],
-                    models.rvq_cb, BLOSUM62_NATS, MAT3DI_NATS,
-                    tb_go, tb_ge, 500.0, -500.0, is_j, q_stride=1,
-                    witness=witnesses[accepted[m]] if is_j and witnesses is not None else None,
+    valid = np.ones(len(fpq), dtype=bool)
+    _have_cached = np.zeros(len(fpq), dtype=bool)
+    if traced_evo:
+        c_rows, c_paths = [], []
+        for i_row, ak in enumerate(accepted):
+            if not f_chj[i_row]:
+                row_tb = traced_evo.get(int(ak))
+                if row_tb is not None:
+                    c_rows.append(i_row)
+                    c_paths.append(row_tb)
+        if c_rows:
+            c_idx = np.asarray(c_rows, dtype=np.int64)
+            c_mat = np.asarray(c_paths, dtype=np.int32)
+            _have_cached[c_idx] = True
+            valid[c_idx] = c_mat[:, 4] > 0
+            if _is_def:
+                requests.mark_resolved(tb_all, c_idx, c_mat)
+            else:
+                tb_all[c_idx] = c_mat
+
+    def _trace_rows_bp(row_m: np.ndarray) -> None:
+        need_m = row_m & (~_have_cached)
+        if not np.any(need_m):
+            return
+        if _is_def:
+            r_ix = np.flatnonzero(need_m)
+            valid[r_ix] = requests.fill(tb_all, r_ix, check_empty=True)
+        else:
+            for is_j in (False, True):
+                m = need_m & (f_chj if is_j else (~f_chj))
+                if not m.any():
+                    continue
+                tb_go, tb_ge = (CALIBRATED_GO_J, CALIBRATED_GE_J) if is_j else (CALIBRATED_GO, CALIBRATED_GE)
+                if use_gpu_blk and _CUDA_LIB is not None and hasattr(_CUDA_LIB, "parallax_cuda_fsw3_traceback"):
+                    tb_all[m] = fsw3_traceback_batch_cuda(
+                        fpq[m], fpt[m], fpo[m], fpl[m], q_gpu, t_gpu, ha["t_offsets"],
+                        models.rvq_cb, BLOSUM62_NATS, MAT3DI_NATS,
+                        tb_go, tb_ge, 500.0, -500.0, is_j, q_stride=1,
+                        witness=witnesses[accepted[m]] if is_j and witnesses is not None else None,
+                    )
+                else:
+                    qa_use = q_alpha_joint if is_j else q_alpha_zero
+                    tb_all[m] = fsw3_traceback_batch_fast(
+                        fpq[m], fpt[m], fpo[m], fpl[m], s_offsets, q_aa_flat, q_3di_flat, qa_use, q_bias,
+                        ha["t_offsets"], ha["t_aa"], ha["t_3di"], ha["t_rvq"], ha["t_bias"],
+                        models.rvq_cb, BLOSUM62_NATS, MAT3DI_NATS,
+                        tb_go, tb_ge, 500.0, -500.0, q_stride=1,
+                        q_3di_prof_flat=q_3di_prof,
+                        q_tok_p3=_q_tok_bp, t_tok_p3=_t_tok_bp,
+                    )
+            valid[need_m] = tb_all[need_m, 4] > 0
+
+    def _recal_rows_bp(row_m: np.ndarray) -> None:
+        if not (use_layer2_comp and use_joint_channel) or not np.any(row_m):
+            return
+        (_sc_e_f, _sc_j_f, _re_f, _rj_f, _tau_f, _ly_f, _l3_f, _ae_f, _aj_f, _ac_f, _bf_f) = loc_meta
+        jnt_loc = np.flatnonzero(row_m & f_chj & valid)
+        if not len(jnt_loc):
+            return
+        _tb_jv = requests.expand(tb_all[jnt_loc]) if _is_def else tb_all[jnt_loc]
+        _jqo = (fpo[jnt_loc] + np.maximum(0, _tb_jv[:, 0])).astype(np.int32)
+        _jql = np.maximum(1, np.minimum(fpl[jnt_loc] - np.maximum(0, _tb_jv[:, 0]), _tb_jv[:, 1] - _tb_jv[:, 0] + 1)).astype(np.int32)
+        # FIX-01: clamp (pair_t_off, pair_t_len) strictly inside [0, Lt] (handles Lt == 0 safely!).
+        _t_lens_j = np.maximum(0, ha["t_offsets"][fpt[jnt_loc] + 1] - ha["t_offsets"][fpt[jnt_loc]])
+        _jto = np.clip(_tb_jv[:, 2].astype(np.int64), 0, _t_lens_j).astype(np.int32)
+        _jtl = np.clip(_tb_jv[:, 3].astype(np.int64) - _tb_jv[:, 2].astype(np.int64) + 1, 0, _t_lens_j - _jto.astype(np.int64)).astype(np.int32)
+        _bg3_j, _, _hw_j = derive_3di_ka_equilibrium(MAT3DI_NATS)
+        _w3_j = float(getattr(models, "w_3di_max", CALIBRATED_W_3DI_MAX))
+        _l3_raw_loc = None
+        if use_gpu_blk and q_gpu is not None and t_gpu is not None:
+            _l3_raw_loc = solve_joint_product_mgf_ya_cuda(
+                fpq[jnt_loc], fpt[jnt_loc], _jqo, _jql, s_offsets, ha["t_offsets"],
+                q_gpu, t_gpu, models.rvq_cb, BLOSUM62_NATS, MAT3DI_NATS, models.aa_bg, _bg3_j,
+                is_protein=True, w_3di=_w3_j, pair_t_off=_jto, pair_t_len=_jtl,
+            )
+        if _l3_raw_loc is None:
+            _l3_raw_loc = solve_joint_product_mgf_ya_fast(
+                fpq[jnt_loc], fpt[jnt_loc], _jqo, _jql,
+                s_offsets, q_aa_flat, q_3di_flat, q_alpha_joint, q_bias,
+                ha["t_offsets"], ha["t_aa"], ha["t_3di"], ha["t_bias"],
+                BLOSUM62_NATS, MAT3DI_NATS, models.aa_bg, _bg3_j,
+                is_protein=True, q_3di_prof_flat=q_3di_prof, t_rvq_flat=ha["t_rvq"], rvq_cb=models.rvq_cb,
+                w_3di=_w3_j, pair_t_off=_jto, pair_t_len=_jtl,
+            )
+        _l_min = np.minimum(_jql, _jtl).astype(np.float64)
+        _wt_loc = _l_min / (_l_min + float(_hw_j))
+        _l3_shrunk = ((1.0 - _wt_loc) * _l3_f[jnt_loc] + _wt_loc * _l3_raw_loc).astype(np.float32)
+        _l3_new = np.minimum(_l3_f[jnt_loc], _l3_shrunk)
+        _sub_j = np.arange(len(jnt_loc), dtype=np.int64)
+        _ev_jn, _bt_jn, _cj_jn = score_survivors_batch_numba(
+            _sub_j, fpq[jnt_loc], fpt[jnt_loc], fpl[jnt_loc], ha["t_offsets"],
+            _sc_e_f[jnt_loc], _sc_j_f[jnt_loc], _re_f[jnt_loc], _rj_f[jnt_loc], _tau_f[jnt_loc],
+            _ly_f[jnt_loc], _l3_new, _ae_f[jnt_loc], _aj_f[jnt_loc],
+            cal_e.lam0, cal_e.K0, cal_e.h_entropy, cal_e.lam_rev, cal_e.K_rev,
+            cal_j.lam0, cal_j.K0, cal_j.h_entropy, cal_j.lam_rev, cal_j.K_rev,
+            use_joint_channel, True, bonf,
+        )
+        if fm is not None and _ac_f is not None and _bf_f is not None:
+            _ev_jn, _bt_jn, _cj_jn = merge_corroborated_channel(
+                _ev_jn, _bt_jn, _cj_jn, _sub_j, fpl[jnt_loc], ha["t_offsets"], fpt[jnt_loc],
+                _sc_j_f[jnt_loc], _rj_f[jnt_loc], _tau_f[jnt_loc], _l3_new, _bf_f[jnt_loc], _ac_f[jnt_loc],
+                lam_c_p, K_c_p, cal_j.h_entropy, cal_j.lam_rev, cal_j.K_rev, bonf, True, edge_corrected_area,
+                scratch_bytes=_stream.hardware_bytes(t_gpu),
+            )
+        # FIX-02: Symmetric `jnt_loc -> evo` flip recalibration using v1.3.2's off-diagonal U-statistic Evo MGF!
+        _flip_sub = np.flatnonzero((~_cj_jn.astype(bool)) & (_ev_jn <= evalue))
+        if len(_flip_sub):
+            _rows_fe = jnt_loc[_flip_sub]
+            if use_gpu_blk and _CUDA_LIB is not None and hasattr(_CUDA_LIB, "parallax_cuda_fsw3_traceback_hsp_counts"):
+                _tb_fe, _reff_fe = fsw3_traceback_batch_cuda(
+                    fpq[_rows_fe], fpt[_rows_fe], fpo[_rows_fe], fpl[_rows_fe],
+                    q_gpu, t_gpu, ha["t_offsets"], models.rvq_cb, BLOSUM62_NATS, MAT3DI_NATS,
+                    CALIBRATED_GO, CALIBRATED_GE, 500.0, -500.0, False, q_stride=1,
+                    return_hsp_counts=True,
                 )
             else:
-                qa_use = q_alpha_joint if is_j else q_alpha_zero
-                tb_all[m] = fsw3_traceback_batch_fast(
-                    fpq[m], fpt[m], fpo[m], fpl[m], s_offsets, q_aa_flat, q_3di_flat, qa_use, q_bias,
+                _tb_fe, _reff_fe = fsw3_traceback_batch_fast(
+                    fpq[_rows_fe], fpt[_rows_fe], fpo[_rows_fe], fpl[_rows_fe],
+                    s_offsets, q_aa_flat, q_3di_flat, q_alpha_zero, q_bias,
                     ha["t_offsets"], ha["t_aa"], ha["t_3di"], ha["t_rvq"], ha["t_bias"],
                     models.rvq_cb, BLOSUM62_NATS, MAT3DI_NATS,
-                    tb_go, tb_ge, 500.0, -500.0, q_stride=1,
-                    q_3di_prof_flat=q_3di_prof,
-                    q_tok_p3=(_q_tok_bp if is_j else None), t_tok_p3=(_t_tok_bp if is_j else None),
+                    CALIBRATED_GO, CALIBRATED_GE, 500.0, -500.0, q_stride=1,
+                    q_3di_prof_flat=q_3di_prof, return_hsp_counts=True,
+                    q_tok_p3=_q_tok_bp, t_tok_p3=_t_tok_bp,
                 )
-        valid = tb_all[:, 4] > 0
+            _ly_f[_rows_fe] = _reff_fe
+            _sub_fe = np.arange(len(_rows_fe), dtype=np.int64)
+            _ev_fe, _bt_fe, _cj_fe = score_survivors_batch_numba(
+                _sub_fe, fpq[_rows_fe], fpt[_rows_fe], fpl[_rows_fe], ha["t_offsets"],
+                _sc_e_f[_rows_fe], _sc_j_f[_rows_fe], _re_f[_rows_fe], _rj_f[_rows_fe], _tau_f[_rows_fe],
+                _reff_fe, _l3_new[_flip_sub], _ae_f[_rows_fe], _aj_f[_rows_fe],
+                cal_e.lam0, cal_e.K0, cal_e.h_entropy, cal_e.lam_rev, cal_e.K_rev,
+                cal_j.lam0, cal_j.K0, cal_j.h_entropy, cal_j.lam_rev, cal_j.K_rev,
+                use_joint_channel, True, bonf,
+            )
+            if fm is not None and _ac_f is not None and _bf_f is not None:
+                _ev_fe, _bt_fe, _cj_fe = merge_corroborated_channel(
+                    _ev_fe, _bt_fe, _cj_fe, _sub_fe, fpl[_rows_fe], ha["t_offsets"], fpt[_rows_fe],
+                    _sc_j_f[_rows_fe], _rj_f[_rows_fe], _tau_f[_rows_fe], _l3_new[_flip_sub], _bf_f[_rows_fe], _ac_f[_rows_fe],
+                    lam_c_p, K_c_p, cal_j.h_entropy, cal_j.lam_rev, cal_j.K_rev, bonf, True, edge_corrected_area,
+                    scratch_bytes=_stream.hardware_bytes(t_gpu),
+                )
+            _ev_jn[_flip_sub] = _ev_fe
+            _bt_jn[_flip_sub] = _bt_fe
+            _cj_jn[_flip_sub] = _cj_fe
+            _still_e = np.flatnonzero((~_cj_fe.astype(bool)) & (_ev_fe <= evalue))
+            if len(_still_e):
+                _r_e = _rows_fe[_still_e]
+                f_chj[_r_e] = False
+                if _is_def:
+                    requests.mark_resolved(tb_all, _r_e, _tb_fe[_still_e])
+                else:
+                    tb_all[_r_e] = _tb_fe[_still_e]
+                valid[_r_e] &= (_tb_fe[_still_e, 4] > 0)
+        f_ev[jnt_loc] = _ev_jn
+        f_bits[jnt_loc] = _bt_jn
+        valid[jnt_loc] &= (_ev_jn <= evalue)
+
+    _k_cert_eff = min(int(max_target_seqs), int(k_cert)) if (k_cert is not None and k_cert > 0) else int(max_target_seqs)
+    init_m = np.zeros(len(fpq), dtype=bool)
+    init_m[_compact._within(fpq, _k_cert_eff)] = True
+    if seed_ev_cert > 0.0:
+        init_m = init_m | (f_ev <= seed_ev_cert)
+    if np.all(init_m):
+        _trace_rows_bp(init_m)
+        _recal_rows_bp(init_m)
+    else:
+        traced_m = init_m.copy()
+        _trace_rows_bp(init_m)
+        _recal_rows_bp(init_m)
+        _cm = max(1.0, float(cert_mult))
+        while not np.all(traced_m):
+            ok_idx = np.flatnonzero(traced_m & valid)
+            kth_thr = np.full(Nq, math.inf, dtype=np.float64)
+            if len(ok_idx) > 0 and _k_cert_eff > 0:
+                qk_ok = fpq[ok_idx]; ev_ok = f_ev[ok_idx]
+                ord_ok = np.lexsort((ev_ok, qk_ok))
+                qk_s = qk_ok[ord_ok]; ev_s = ev_ok[ord_ok]
+                st_q = np.r_[0, np.flatnonzero(qk_s[1:] != qk_s[:-1]) + 1, len(qk_s)]
+                cnt_q = st_q[1:] - st_q[:-1]
+                has_k = cnt_q >= _k_cert_eff
+                if np.any(has_k):
+                    st_hk = st_q[:-1][has_k]
+                    kth_thr[qk_s[st_hk]] = _cm * ev_s[st_hk + (_k_cert_eff - 1)]
+            untr_idx = np.flatnonzero(~traced_m)
+            cand_u = untr_idx[f_ev[untr_idx] <= kth_thr[fpq[untr_idx]]]
+            if len(cand_u) == 0:
+                break
+            wave_m = np.zeros(len(fpq), dtype=bool)
+            wave_m[cand_u] = True
+            _trace_rows_bp(wave_m)
+            _recal_rows_bp(wave_m)
+            traced_m |= wave_m
+        valid &= traced_m
+
     if not np.all(valid):
         fpq = fpq[valid]; fpt = fpt[valid]; f_ev = f_ev[valid]; f_bits = f_bits[valid]; tb_all = tb_all[valid]
     if len(fpq) == 0:
         t_accum["t_evalue_s"] += time.perf_counter() - t3
         return None
+    _idx_fin = np.arange(len(fpq), dtype=np.int64)
+    _keep_fin = _compact.rank_hits(_idx_fin, _idx_fin, fpq, f_ev, f_bits, max_target_seqs, 0)
+    if len(_keep_fin) == 0:
+        t_accum["t_evalue_s"] += time.perf_counter() - t3
+        return None
+    fpq = fpq[_keep_fin]; fpt = fpt[_keep_fin]; f_ev = f_ev[_keep_fin]; f_bits = f_bits[_keep_fin]; tb_all = tb_all[_keep_fin]
     f_sl = (ha["t_offsets"][fpt + 1] - ha["t_offsets"][fpt]).astype(np.int32)
     t_accum["t_evalue_s"] += time.perf_counter() - t3
     return (fpq, fpt, f_ev, f_bits, tb_all, f_sl, target_names(blk))
@@ -922,6 +1087,15 @@ def blastp(
         print(
             "[PARALLAX] Note: target index lacks v1.0.0 dual-scale structural tokens (running legacy 3Di scoring); "
             "rebuild with `parallax makedb` for full v1.0.0 remote-homology sensitivity.",
+            file=sys.stderr,
+        )
+    elif (not quiet and use_joint_channel and idx.n_targets > 0
+            and getattr(idx, "has_tok_store", False)
+            and getattr(models, "fold_manifold_mid", None) is not None
+            and not any(getattr(b, "t_pq_mid", None) is not None for b in idx.blocks)):
+        print(
+            "[PARALLAX] Note: target index lacks v1.3+ dual-depth L12 embeddings (t_pq_mid.npy); "
+            "re-download with `parallax download-db swissprot` or rebuild with `parallax makedb` for full v1.4.0 dual-depth sensitivity.",
             file=sys.stderr,
         )
     from ._execution import prepare_inputs
@@ -1026,7 +1200,9 @@ def blastp(
             q_mid_pooled = _bp_tok_raw.get("mid_pooled") if want_pool else None
             if _tm_bp is not None and "z_i8" in _bp_tok_raw and len(q_aa_flat) > 0:
                 q_z_i8_bp = np.ascontiguousarray(np.concatenate(_bp_tok_raw["z_i8"], axis=0), dtype=np.int8)
-                q_tok_bp = _tm_bp.build_query_buffers(s_offsets, q_aa_flat, q_conf_flat, q_z_i8_bp, _cc_bp, q_stride=1)
+                _dm_bp = np.ascontiguousarray(np.concatenate(_bp_tok_raw["q_dm_i8"], axis=0), dtype=np.int8) if "q_dm_i8" in _bp_tok_raw else None
+                _dp_bp = np.ascontiguousarray(np.concatenate(_bp_tok_raw["q_dp_i8"], axis=0), dtype=np.int8) if "q_dp_i8" in _bp_tok_raw else None
+                q_tok_bp = _tm_bp.build_query_buffers(s_offsets, q_aa_flat, q_conf_flat, q_z_i8_bp, _cc_bp, q_stride=1, q_dm_i8_flat=_dm_bp, q_dp_i8_flat=_dp_bp)
             _bp_tok_raw.clear()
             t_accum["t_encode_s"] += time.perf_counter() - te0
 
@@ -1093,6 +1269,9 @@ def blastp(
                         q_fold_aa_lens=p_fold_aa_lens,
                         q_fold_conf_override=p_fold_conf,
                         q_mid_pooled=p_mid_pooled,
+                        k_cert=int(max_target_seqs),
+                        seed_ev_cert=(float(inc_ev_eff) if (n_iters > 1 and save_dense) else 0.0),
+                        cert_mult=(float(n_iters) if (n_iters > 1 and save_dense) else 1.0),
                     )
                     if save_dense and d_out:
                         dense_cache_p1[0] = d_out[0]
@@ -1289,6 +1468,9 @@ def blastp(
                             q_fold_aa_lens=p_fold_aa_lens,
                             q_fold_conf_override=p_fold_conf,
                             q_mid_pooled=p_mid_pooled,
+                            k_cert=int(max_target_seqs),
+                            seed_ev_cert=(float(inc_ev_eff) if (n_iters > 1 and save_dense) else 0.0),
+                            cert_mult=(float(n_iters) if (n_iters > 1 and save_dense) else 1.0),
                         )
                         if bh is not None:
                             p_parts.append((bi, bh))
@@ -1317,7 +1499,7 @@ def blastp(
             pass1_res = _exec_bp_pass(
                 q_names, q_aa_lens, s_offsets, q_aa_flat, q_3di_flat, q_alpha_joint, q_alpha_pref, q_alpha_zero, q_bias,
                 q_pooled, q_gpu, q_3di_prof, sub_info_bp, save_dense=(n_iters > 1),
-                k_prune=(int(max_target_seqs) if n_iters == 1 else None),
+                k_prune=(int(max_target_seqs) if (n_iters == 1 and not use_layer2_comp) else None),
                 p_tok=q_tok_bp,
                 p_mid_pooled=q_mid_pooled,
             )
@@ -1355,7 +1537,7 @@ def blastp(
 
                     q_gpu_cur = q_gpu
                     q_tok_cur = (
-                        {**q_tok_bp, "q_z_i8": q_tok_bp["q_z_i8"].copy(), "q_phi_u8": q_tok_bp["q_phi_u8"].copy(), "q_tok_bias_u8": q_tok_bp["q_tok_bias_u8"].copy()}
+                        {**q_tok_bp, "q_z_i8": q_tok_bp["q_z_i8"].copy(), "q_phi_u8": q_tok_bp["q_phi_u8"].copy(), "q_tok_bias_u8": q_tok_bp["q_tok_bias_u8"].copy(), **({"q_dm_i8": q_tok_bp["q_dm_i8"].copy(), "q_dp_i8": q_tok_bp["q_dp_i8"].copy()} if "q_dm_i8" in q_tok_bp else {}), **({"q_dm_raw_i8": q_tok_bp["q_dm_raw_i8"].copy(), "q_dp_raw_i8": q_tok_bp["q_dp_raw_i8"].copy()} if "q_dm_raw_i8" in q_tok_bp else {})}
                         if (q_tok_bp is not None and n_iters > 2) else q_tok_bp
                     )
                     for _it in range(2, n_iters + 1):
@@ -1417,6 +1599,13 @@ def blastp(
                                 "q_z_i8": np.concatenate([q_tok_bp["q_z_i8"][s_offsets[qi]:s_offsets[qi + 1]] for qi in ref_q], axis=0),
                                 "q_phi_u8": np.concatenate([q_tok_bp["q_phi_u8"][s_offsets[qi]:s_offsets[qi + 1]] for qi in ref_q], axis=0),
                                 "q_tok_bias_u8": np.concatenate([q_tok_bp["q_tok_bias_u8"][s_offsets[qi]:s_offsets[qi + 1]] for qi in ref_q], axis=0),
+                                **(
+                                    {
+                                        "q_dm_i8": np.concatenate([q_tok_bp["q_dm_i8"][s_offsets[qi]:s_offsets[qi + 1]] for qi in ref_q], axis=0),
+                                        "q_dp_i8": np.concatenate([q_tok_bp["q_dp_i8"][s_offsets[qi]:s_offsets[qi + 1]] for qi in ref_q], axis=0),
+                                    }
+                                    if ("q_dm_i8" in q_tok_bp and "q_dp_i8" in q_tok_bp) else {}
+                                ),
                             }
                         if _it < n_iters and act_tok_bp is not None and q_tok_cur is not None:
                             for ai_u, qi_u in enumerate(ref_q):
@@ -1442,6 +1631,11 @@ def blastp(
                             by_query = np.zeros(Nq, dtype=bool)
                             by_query[ref_q] = need_ov
                             requests.fill(r1_tb, np.flatnonzero(by_query[r1_fpq]))
+                        _shared_dm_dp = (
+                            (q_gpu["q_dm_i8"], q_gpu["q_dp_i8"])
+                            if (q_gpu is not None and len(ref_q) == Nq and "q_dm_i8" in q_gpu and "q_dp_i8" in q_gpu)
+                            else None
+                        )
                         if _it == n_iters:
                             if q_gpu is not None:
                                 if requests is None:
@@ -1461,11 +1655,14 @@ def blastp(
                                 "q_bias": torch.from_numpy(act_bias).to(dev),
                                 "q_3di_prof": torch.from_numpy(act_prof).to(dev),
                             }
+                            if _shared_dm_dp is not None:
+                                act_gpu["q_dm_i8"], act_gpu["q_dp_i8"] = _shared_dm_dp
                             if _tm_bp is not None and act_tok_bp is not None:
-                                _tm_bp.attach_to_q_gpu(act_gpu, act_tok_bp, dev)
+                                _tm_bp.attach_to_q_gpu(act_gpu, act_tok_bp, dev, reuse_dm_dp=(_shared_dm_dp is not None))
+                        del _shared_dm_dp
                         pr_res = _exec_bp_pass(
                             act_names, act_lens, act_off, act_aa, act_3di, act_al_j, act_al_p, act_al_z, act_bias,
-                            act_pooled, act_gpu, act_prof, None,
+                            act_pooled, act_gpu, act_prof, prof_round.get("act_step_info"),
                             prev_by_bi=prof_round["prev_surv_by_bi"],
                             dense_by_bi=act_dense_by_bi,
                             save_dense=False,

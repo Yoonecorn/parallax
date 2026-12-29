@@ -181,6 +181,13 @@ def main(argv: list[str] | None = None):
     p_db.add_argument("--resume", action="store_true", help="Reuse verified completed blocks and unchanged certified records in an existing index directory")
     p_db.add_argument("-q", "--quiet", action="store_true")
 
+    def _add_pbx_args(sp):
+        sp.add_argument("--pbx", default=None, help="Optional Panbiota .pbx file or URL to select expressed/marker query IDs from -q FASTA")
+        sp.add_argument("--pbx-select", choices=["auto", "markers", "expressed", "all"], default="auto", help="Feature selection mode for .pbx query ingestion (default: auto)")
+        sp.add_argument("--pbx-cluster", default=None, help="Optional .pbx cluster index or category name for marker/expression selection")
+        sp.add_argument("--pbx-top-k", type=_positive_int, default=None, help="Optional max number of .pbx query IDs to select")
+        sp.add_argument("--pbx-min-cells", type=_positive_int, default=1, help="Minimum detected cells for .pbx expressed selection (default: 1)")
+
     # blastx
     p_bx = sub.add_parser("blastx", help="Translated DNA/RNA -> protein search (native frameshifts + chaining)")
     p_bx.add_argument("-d", "--db", required=True, help="PARALLAX .pxdb index directory")
@@ -197,6 +204,7 @@ def main(argv: list[str] | None = None):
     p_bx.add_argument("--model-dir", default=None)
     p_bx.add_argument("--device", default="auto")
     p_bx.add_argument("--fast", action="store_true", help="Fast CPU sequence-only search (zero GPU, zero neural encoder; reuses full or --fast .pxdb)")
+    _add_pbx_args(p_bx)
     p_bx.add_argument("--quiet", action="store_true")
 
     # blastp
@@ -213,6 +221,7 @@ def main(argv: list[str] | None = None):
     p_bp.add_argument("--model-dir", default=None)
     p_bp.add_argument("--device", default="auto")
     p_bp.add_argument("--fast", action="store_true", help="Fast CPU sequence-only search (zero GPU, zero neural encoder; reuses full or --fast .pxdb)")
+    _add_pbx_args(p_bp)
     p_bp.add_argument("--quiet", action="store_true")
 
     # tblastn
@@ -229,6 +238,7 @@ def main(argv: list[str] | None = None):
     p_tn.add_argument("--model-dir", default=None)
     p_tn.add_argument("--device", default="auto")
     p_tn.add_argument("--fast", action="store_true", help="Fast CPU sequence-only search (zero GPU, zero neural encoder; reuses full or --fast .pxdb)")
+    _add_pbx_args(p_tn)
     p_tn.add_argument("--quiet", action="store_true")
 
     # tblastx
@@ -245,6 +255,7 @@ def main(argv: list[str] | None = None):
     p_tx.add_argument("--model-dir", default=None)
     p_tx.add_argument("--device", default="auto")
     p_tx.add_argument("--fast", action="store_true", help="Fast CPU sequence-only search (zero GPU, zero neural encoder; reuses full or --fast .pxdb)")
+    _add_pbx_args(p_tx)
     p_tx.add_argument("--quiet", action="store_true")
 
     # download-db
@@ -318,18 +329,44 @@ def _run(args, is_light):
                     block_aa_limit=args.block_aa, resume=args.resume, quiet=args.quiet,
                     _replicas=replicas,
                 )
-    elif args.cmd == "blastx":
+    elif args.cmd in ("blastx", "blastp", "tblastn", "tblastx"):
+        from ._pbx import resolve_pbx_query_fasta
+        eff_query, pbx_tmp, pbx_rep = resolve_pbx_query_fasta(
+            args.query,
+            pbx=getattr(args, "pbx", None),
+            db_dir=getattr(args, "db", None) or getattr(args, "query_db", None),
+            selection=getattr(args, "pbx_select", "auto"),
+            cluster=getattr(args, "pbx_cluster", None),
+            top_k=getattr(args, "pbx_top_k", None),
+            min_cells=getattr(args, "pbx_min_cells", 1),
+        )
+        if pbx_rep is not None and not args.quiet:
+            print(
+                f"[parallax] .pbx query selection ({pbx_rep['selection']}): "
+                f"matched {pbx_rep['n_matched']} / {pbx_rep['n_pbx_selected']} IDs "
+                f"(scanned {pbx_rep['n_scanned']}, modality={pbx_rep['modality']})",
+                file=sys.stderr,
+            )
+        try:
+            _run_search(args, eff_query)
+        finally:
+            if pbx_tmp is not None:
+                pbx_tmp.unlink(missing_ok=True)
+
+
+def _run_search(args, eff_query: str):
+    if args.cmd == "blastx":
         if args.fast:
             from .fast_cpu import fast_search
             fast_search(
-                args.query, args.db, out_tsv=args.out, mode="blastx",
+                eff_query, args.db, out_tsv=args.out, mode="blastx",
                 genetic_code=args.genetic_code, evalue=args.evalue,
                 max_target_seqs=args.max_target_seqs, outfmt=args.outfmt, chunk_size=(args.chunk_nt if args.chunk_nt is not None else DEFAULT_CHUNK_NT), quiet=args.quiet,
             )
         else:
             from .engine import DEFAULT_STRUCTURAL_CHUNK_NT, search
             search(
-                args.query, args.db, out_tsv=args.out, model_dir=args.model_dir, device=args.device,
+                eff_query, args.db, out_tsv=args.out, model_dir=args.model_dir, device=args.device,
                 evalue=args.evalue, max_target_seqs=args.max_target_seqs, max_hsps=args.max_hsps,
                 genetic_code=args.genetic_code, outfmt=args.outfmt,
                 chunk_nt=(args.chunk_nt if args.chunk_nt is not None else DEFAULT_STRUCTURAL_CHUNK_NT),
@@ -340,13 +377,13 @@ def _run(args, is_light):
         if args.fast:
             from .fast_cpu import fast_search
             fast_search(
-                args.query, args.db, out_tsv=args.out, mode="blastp",
+                eff_query, args.db, out_tsv=args.out, mode="blastp",
                 evalue=args.evalue, max_target_seqs=args.max_target_seqs, outfmt=args.outfmt, chunk_size=args.chunk_aa, quiet=args.quiet,
             )
         else:
             from .modes import blastp
             blastp(
-                args.query, args.db, out_tsv=args.out, model_dir=args.model_dir, device=args.device,
+                eff_query, args.db, out_tsv=args.out, model_dir=args.model_dir, device=args.device,
                 evalue=args.evalue, max_target_seqs=args.max_target_seqs, outfmt=args.outfmt,
                 chunk_aa=DEFAULT_CHUNK_NT // 3 if args.chunk_aa is None else args.chunk_aa,
                 num_iterations=args.num_iterations, return_hits=False, quiet=args.quiet,
@@ -355,14 +392,14 @@ def _run(args, is_light):
         if args.fast:
             from .fast_cpu import fast_tblastn
             fast_tblastn(
-                args.query, args.subject, out_tsv=args.out, genetic_code=args.genetic_code,
+                eff_query, args.subject, out_tsv=args.out, genetic_code=args.genetic_code,
                 evalue=args.evalue, max_target_seqs=args.max_target_seqs,
                 query_db=args.query_db, outfmt=args.outfmt, quiet=args.quiet,
             )
         else:
             from .modes import tblastn
             tblastn(
-                args.query, args.subject, out_tsv=args.out, model_dir=args.model_dir, device=args.device,
+                eff_query, args.subject, out_tsv=args.out, model_dir=args.model_dir, device=args.device,
                 evalue=args.evalue, max_target_seqs=args.max_target_seqs, genetic_code=args.genetic_code,
                 query_db=args.query_db, outfmt=args.outfmt, quiet=args.quiet,
             )
@@ -370,14 +407,14 @@ def _run(args, is_light):
         if args.fast:
             from .fast_cpu import fast_tblastx
             fast_tblastx(
-                args.query, args.subject, out_tsv=args.out, genetic_code=args.genetic_code,
+                eff_query, args.subject, out_tsv=args.out, genetic_code=args.genetic_code,
                 evalue=args.evalue, max_target_seqs=args.max_target_seqs,
                 subject_db=args.subject_db, outfmt=args.outfmt, quiet=args.quiet,
             )
         else:
             from .modes import tblastx
             tblastx(
-                args.query, args.subject, out_tsv=args.out, model_dir=args.model_dir, device=args.device,
+                eff_query, args.subject, out_tsv=args.out, model_dir=args.model_dir, device=args.device,
                 evalue=args.evalue, max_target_seqs=args.max_target_seqs, genetic_code=args.genetic_code,
                 subject_db=args.subject_db, outfmt=args.outfmt, quiet=args.quiet,
             )

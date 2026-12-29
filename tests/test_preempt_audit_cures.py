@@ -381,7 +381,7 @@ def test_p2_02_numba_blastx_active_phase_exact_cpp_parity():
             pq_c.ctypes.data, po_c.ctypes.data, pl_packed.ctypes.data,
             qo_c.ctypes.data, q_3d_corr.ctypes.data,
             np.array([0], np.int64).ctypes.data, to_c.ctypes.data, t_3d_corr.ctypes.data,
-            0, tau_cpp.ctypes.data,
+            0, tau_cpp.ctypes.data, 0, 0,
         )
         tau_nb = evalue.compute_symmetric_bartlett_tau_3di_pairs(
             pq_c, pt_c, po_c, pl_packed, qo_c, q_3d_corr, to_c, t_3d_corr, False,

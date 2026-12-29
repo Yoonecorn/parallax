@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING
 if sys.platform == "darwin":
     os.environ.setdefault("NUMBA_THREADING_LAYER", "workqueue")
 
-__version__ = "1.3.2"
+__version__ = "1.4.0"
 
 if TYPE_CHECKING:
     from .engine import ParallaxIndex, ParallaxModels, index, search, calibrate_alp
@@ -19,9 +19,18 @@ if TYPE_CHECKING:
 
 _ENGINE_EXPORTS = {"ParallaxModels", "ParallaxIndex", "index", "search", "calibrate_alp"}
 _MODES_EXPORTS = {"blastp", "tblastn", "tblastx"}
+_PBX_EXPORTS = {
+    "PbxReader",
+    "PbxError",
+    "is_pbx_source",
+    "read_pbx",
+    "load_pbx_query_ids",
+    "select_fasta_from_pbx",
+    "select_pxdb_from_pbx",
+}
 _SUBMODULES = {
     "cli", "dp", "engine", "esm3di", "evalue", "modes",
-    "fast_cpu", "prefilter", "quantize", "tables", "_defaults", "_download_db", "_native_loader",
+    "fast_cpu", "prefilter", "quantize", "tables", "_defaults", "_download_db", "_native_loader", "_pbx",
 }
 
 __all__ = [
@@ -36,6 +45,13 @@ __all__ = [
     "tblastx",
     "calibrate_alp",
     "download_db",
+    "PbxReader",
+    "PbxError",
+    "is_pbx_source",
+    "read_pbx",
+    "load_pbx_query_ids",
+    "select_fasta_from_pbx",
+    "select_pxdb_from_pbx",
 ]
 
 
@@ -58,6 +74,11 @@ def __getattr__(name: str):
         from ._download_db import download_db
         globals()["download_db"] = download_db
         return download_db
+    if name in _PBX_EXPORTS:
+        from . import _pbx
+        val = getattr(_pbx, name)
+        globals()[name] = val
+        return val
     if name in _SUBMODULES:
         mod = importlib.import_module(f"{__name__}.{name}")
         globals()[name] = mod

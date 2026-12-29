@@ -18,7 +18,7 @@ using i8 = int8_t;
 using i32 = int32_t;
 using i64 = int64_t;
 
-extern "C" i32 parallax_arrays_abi_version() { return 10; }
+extern "C" i32 parallax_arrays_abi_version() { return 11; }
 
 extern "C" void two_strand(i64 n, const u8* dna, const u8* map, const u8* complement,
                            const u8* c2aa, int unknown, u8* fc, u8* fa, u8* rc, u8* ra) {
@@ -780,7 +780,8 @@ extern "C" void tau_3di_pairs_cpp(
     const i32* uq_idx, const i32* uq_off, const i32* uq_len,
     const i64* q_offsets, const u8* q_3di_flat,
     const i64* uniq_t, const i64* t_offsets, const u8* t_3di_flat,
-    int is_protein, float* out
+    int is_protein, float* out,
+    const i64* t_starts_opt, const i32* t_lens_opt
 ) {
     if (P <= 0) return;
     const i64 step = is_protein ? 1 : 3;
@@ -791,9 +792,14 @@ extern "C" void tau_3di_pairs_cpp(
         const i64 Lq = (i64)((uint32_t)uq_len[uq] & 0x0FFFFFFFu);
         q_nres[uq] = (int)((step > 1) ? ((Lq + step - 1) / step) : Lq);
     }
+    std::vector<i64> t_st_clamped((size_t)UT, 0);
     for (i64 ut = 0; ut < UT; ++ut) {
         const i64 ti = uniq_t[ut];
-        t_nres[ut] = (int)(t_offsets[ti + 1] - t_offsets[ti]);
+        const i64 ts0 = t_offsets[ti], te0 = t_offsets[ti + 1];
+        const i64 ts = (t_starts_opt != nullptr) ? max(ts0, min(te0, t_starts_opt[ut])) : ts0;
+        const i64 Lt = (t_lens_opt != nullptr) ? max<i64>(0, min(te0 - ts, (i64)t_lens_opt[ut])) : (te0 - ts);
+        t_st_clamped[ut] = ts;
+        t_nres[ut] = (int)Lt;
     }
     int global_kmax = 1;
     for (i64 k = 0; k < P; ++k) {
@@ -840,8 +846,8 @@ extern "C" void tau_3di_pairs_cpp(
 #endif
     for (i64 ut = 0; ut < UT; ++ut) {
         if (t_kmax[ut] > 0) {
-            const i64 ti = uniq_t[ut];
-            const i64 ts = t_offsets[ti], Lt = t_offsets[ti + 1] - ts;
+            const i64 ts = t_st_clamped[ut];
+            const i64 Lt = (i64)t_nres[ut];
             seq_rho_lags_nw(t_3di_flat, ts, Lt, 1, t_kmax[ut], RT.data() + (size_t)ut * global_kmax);
         }
     }
@@ -1150,7 +1156,8 @@ extern "C" void joint_mgf_target_solve_cpp(
     const u16* t_rvq_flat, int has_rvq, const u8* t_bias_flat, int has_tb,
     const float* rvq_cb, const double* b62, const double* aa_bg, const double* bg3,
     double al, const double* lam_grid, double lam_ref,
-    float* out
+    float* out,
+    const i64* t_starts_opt, const i32* t_lens_opt
 ) {
     if (P <= 0 || G <= 0) return;
     const double om = 1.0 - al;
@@ -1205,7 +1212,9 @@ extern "C" void joint_mgf_target_solve_cpp(
 #endif
     for (i64 u = 0; u < UT; ++u) {
         const i64 ti = uniq_t[u];
-        const i64 ts = t_offsets[ti], te = t_offsets[ti + 1];
+        const i64 ts0 = t_offsets[ti], te0 = t_offsets[ti + 1];
+        const i64 ts = (t_starts_opt != nullptr) ? max(ts0, min(te0, t_starts_opt[u])) : ts0;
+        const i64 te = (t_lens_opt != nullptr) ? max(ts, min(te0, ts + max<i64>(0, (i64)t_lens_opt[u]))) : te0;
         double* da = E_Ta.data() + (size_t)u * G * 20;
         double* d3 = P_T3.data() + (size_t)u * G * 20;
         std::fill(da, da + (size_t)G * 20, 0.0);

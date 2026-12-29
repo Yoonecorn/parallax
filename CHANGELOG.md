@@ -1,5 +1,20 @@
 # Changelog
 
+## [1.4.0] - 2026-12-29
+
+### Added
+- **Aligned-HSP Joint-channel local MGF calibration & exact Karlin-Altschul relative-entropy window:** Replaces the remaining empirical window-length constant with the closed-form Karlin-Altschul `MAT3DI` equilibrium (`w_KA = 23`), evaluates per-survivor aligned-HSP Joint MGFs directly on target arrays without copy buffers, preserves symmetric 20-AA profile-profile scores across both CPU and CUDA Channel-1 HSP tracebacks, and recalibrates demoted Joint-to-Evo survivors through the off-diagonal Hoeffding U-statistic Evo MGF.
+- **Pass-2 spherical Henikoff declumping & multi-prototype whitening:** Deduplicates shared Pass-1 seed prototypes, declumps homologous seeds on the fold hypersphere, forwards repaired `blastx` windows into pre-whitened scoring, and eliminates CUDA register spills in `S=3` systolic and Joint traceback kernels via shared-memory packing and `WANT_HSP` template specialization.
+- **Zero-dependency canonical `.pbx` (`PBX1 v1`) ingestion:** Adds `parallax.PbxReader`, `parallax.read_pbx()`, `parallax.load_pbx_query_ids()`, `parallax.select_fasta_from_pbx()`, and `parallax.select_pxdb_from_pbx()` plus direct `.pbx` query support in `parallax blastp` / `parallax blastx`, with arbitrary-precision shape/header validation, `int64` CSR bounds checks, bounded raw-deflate decompression, and CRC verification.
+- **Dual-depth Swiss-Prot default for `parallax download-db swissprot`:** Updates the default prebuilt Swiss-Prot asset to `swissprot_2026_04_v130.pxdb.tar.gz` (1.68 GiB download / ~2.2 GiB extracted) and emits a one-line notice when reading legacy pre-v1.3.0 `.pxdb` indexes lacking mid-layer fold embeddings.
+
+### Verified Paired Benchmarks & Tradeoffs (Single H100 GPU & 16-vCPU CPU, v1.3.2 vs v1.4.0)
+- **Strict Disjoint <=30% (n = 2):** Mean6 Superfamily AUC1 0.52550 -> 0.54470 (+1.92 pp, 6/6 wins), Mean6 F1 @ 1e-3 0.6703 -> 0.7098 (+3.95 pp, 6/6 wins; `cath40_150bp` F1 0.1720 -> 0.3282), decoy queries 4 -> 2, wrong-fold hits 269 -> 259.
+- **Strict Disjoint <=30% (n = 1):** Mean6 Superfamily AUC1 0.49841 -> 0.51702 (+1.86 pp, 6/6 wins), decoy queries 4 -> 1, wrong-fold hits 245 -> 199.
+- **Standard Open (n = 2):** Mean6 Superfamily AUC1 0.58175 -> 0.58822 (+0.65 pp), decoy queries 9 -> 5, wrong-fold hits 584 -> 639 (`cath40_fs5` F1 0.9044 -> 0.8973). Legacy v1.2.0 `.pxdb` compatibility `scope40_bp` AUC1 0.66536 -> 0.67143.
+- **558,661-target Swiss-Prot & *Sulfolobus* CLI:** *Sulfolobus* 2,317 CDS `blastx -n 2` recall 1736 -> 1770 (+34) at E <= 1e-3 (1602 -> 1631 at E <= 1e-5) with wall time 112.59 s -> 492.55 s (4.37x), peak VRAM 3805 -> 4347 MiB, and peak host RAM 10081 -> 11132 MiB. 10,000-query `blastp -n 2` recall 9992 == 9992 at E <= 1e-3 (9990 -> 9989 at E <= 1e-5) with wall time 143.27 s -> 260.09 s (1.82x), peak VRAM 3409 -> 3415 MiB, peak host RAM 10146 -> 13723 MiB, and unchanged 2,225.8 MiB `.pxdb` size. Across the 18 SCOPe40/CATH40 GPU suites, wall times are 1.05x-2.04x of v1.3.2.
+- **Nulls & Pure-CPU `--fast` Parity:** All five GPU null classes (including 5-panel 100,000-target role-swap stress tests, 5-shuffle target-order invariance, and 1,117,322-target IID scaling) and all five pure-CPU `--fast` null classes pass cleanly; pure-CPU `--fast` is bit-identical to v1.3.2 across all 12 benchmark suites.
+
 ## [1.3.2] - 2026-12-28
 
 ### Fixed & Improved (ABI v22 / arrays v10 / seqcpu v13)

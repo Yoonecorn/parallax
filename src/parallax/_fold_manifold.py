@@ -475,14 +475,20 @@ class UniversalFoldManifold:
         self, q_raw_np: np.ndarray, device: str | torch.device, frame_weights: np.ndarray | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         dev, dt = self._get_dev(device)
-        qt = torch.from_numpy(np.array(q_raw_np, dtype=np.float32, copy=True)).to(dev)
-        valid = torch.linalg.norm(qt, dim=-1) > 1e-6
+        qt_raw = torch.from_numpy(np.array(q_raw_np, dtype=np.float32, copy=True)).to(dev)
+        fin = torch.isfinite(qt_raw).all(dim=-1)
+        qt = torch.nan_to_num(qt_raw, nan=0.0, posinf=0.0, neginf=0.0)
+        valid = fin & (torch.linalg.norm(qt, dim=-1) > 1e-6)
         qc = qt - dt["mu_raw"]
         qc = qc / torch.clamp(torch.linalg.norm(qc, dim=-1, keepdim=True), min=1e-8)
         wq = self._apply_w_torch(qc, dt)
         wq = wq / torch.clamp(torch.linalg.norm(wq, dim=-1, keepdim=True), min=1e-8)
+        wq = torch.where(valid.unsqueeze(-1), wq, torch.zeros_like(wq))
         if frame_weights is not None:
-            fw = torch.from_numpy(np.array(frame_weights, dtype=np.float32, copy=True)).to(dev)
+            fw = torch.nan_to_num(
+                torch.from_numpy(np.array(frame_weights, dtype=np.float32, copy=True)).to(dev),
+                nan=0.0, posinf=0.0, neginf=0.0,
+            )
             wq = wq * fw.unsqueeze(-1)
         return wq, valid
 
@@ -1038,7 +1044,7 @@ class UniversalFoldManifold:
 
     def _pair_z_scores_3f(
         self, win_raw_3f: np.ndarray, blk_obj, pair_win_idx: np.ndarray, pair_t_idx: np.ndarray,
-        device: str | torch.device = "cuda",
+        device: str | torch.device = "cuda", is_prewhitened: bool = False,
     ) -> tuple[np.ndarray, np.ndarray] | None:
         """Single-tile 3-frame whitened z-scores: decodes each 32k target PQ tile once for all 3 frames."""
         res_b = self._get_blk(blk_obj, device)
@@ -1049,9 +1055,18 @@ class UniversalFoldManifold:
             return np.empty((0, 3), dtype=np.float64), np.empty((0, 3), dtype=bool)
         dev_b, dt_b, bg_b = res_b
         W, F3, D = win_raw_3f.shape
-        wq_flat, val_flat = self.whiten_queries(win_raw_3f.reshape(W * F3, D), dev_b)
-        wq_3f = wq_flat.view(W, F3, D)
-        vq_np = val_flat.view(W, F3).cpu().numpy()[pair_win_idx]
+        if is_prewhitened:
+            wq_3f_raw = torch.from_numpy(np.ascontiguousarray(win_raw_3f, dtype=np.float32)).to(dev_b)
+            fin_3f = torch.isfinite(wq_3f_raw).all(dim=-1)
+            wq_3f = torch.nan_to_num(wq_3f_raw, nan=0.0, posinf=0.0, neginf=0.0)
+            wn_3f = torch.linalg.norm(wq_3f, dim=-1, keepdim=True)
+            val_3f = fin_3f & (wn_3f.squeeze(-1) > 1e-6)
+            wq_3f = torch.where(val_3f.unsqueeze(-1), wq_3f / torch.clamp(wn_3f, min=1e-8), torch.zeros_like(wq_3f))
+            vq_np = val_3f.cpu().numpy()[pair_win_idx]
+        else:
+            wq_flat, val_flat = self.whiten_queries(win_raw_3f.reshape(W * F3, D), dev_b)
+            wq_3f = wq_flat.view(W, F3, D)
+            vq_np = val_flat.view(W, F3).cpu().numpy()[pair_win_idx]
         from ._host_arrays import fast_unique_int32_inverse
         ut, inv_t = fast_unique_int32_inverse(
             np.ascontiguousarray(pair_t_idx, dtype=np.int32), max_val_hint=len(bg_b["tpq_u8"]),
@@ -1087,6 +1102,106 @@ class UniversalFoldManifold:
             left = right
         return (cos_all.astype(np.float64) - self.mu_rev_cos) / max(1e-8, self.sigma_rev), vq_np
 
+    @torch.no_grad()
+    def _eval_dual_b_from_prewhitened(
+        self, wq_top_np: np.ndarray, wq_mid_np: np.ndarray | None, fm_mid: UniversalFoldManifold | None,
+        blk, mid_view, pair_row: np.ndarray, pair_t: np.ndarray,
+        row_aa_len: np.ndarray, row_phi: np.ndarray, t_offsets: np.ndarray, c_cal: float,
+        device: str | torch.device = "cuda",
+    ) -> np.ndarray:
+        """Evaluate Dual-Depth max(b_L24, b_Stouffer_L12_L24) directly from unit whitened vectors on S^{d-1}."""
+        P = len(pair_row)
+        if P == 0 or len(wq_top_np) == 0:
+            return np.zeros(P, dtype=np.float64)
+        res_t = self._get_blk(blk, device)
+        if res_t is None:
+            return np.zeros(P, dtype=np.float64)
+        dev_b, dt_t, bg_t = res_t
+        from ._host_arrays import fast_unique_int32_inverse
+        ut, inv_t = fast_unique_int32_inverse(
+            np.ascontiguousarray(pair_t, dtype=np.int32), max_val_hint=len(bg_t["tpq_u8"]),
+        )
+        ut_t = torch.from_numpy(ut).to(dev_b, dtype=torch.int64)
+        wq_t_raw = torch.from_numpy(np.ascontiguousarray(wq_top_np, dtype=np.float32)).to(dev_b)
+        fin_t = torch.isfinite(wq_t_raw).all(dim=-1)
+        wq_t = torch.nan_to_num(wq_t_raw, nan=0.0, posinf=0.0, neginf=0.0)
+        wn_t = torch.linalg.norm(wq_t, dim=-1, keepdim=True)
+        val_t_g = fin_t & (wn_t.squeeze(-1) > 1e-6)
+        val_t = val_t_g.cpu().numpy()[pair_row]
+        wq_t = torch.where(val_t_g.unsqueeze(-1), wq_t / torch.clamp(wn_t, min=1e-8), torch.zeros_like(wq_t))
+
+        has_mid = (fm_mid is not None and mid_view is not None and wq_mid_np is not None and len(wq_mid_np) == len(wq_top_np))
+        if has_mid:
+            res_m = fm_mid._get_blk(mid_view, dev_b)
+            if res_m is None:
+                has_mid = False
+            else:
+                _, dt_m, bg_m = res_m
+                wq_m_raw = torch.from_numpy(np.ascontiguousarray(wq_mid_np, dtype=np.float32)).to(dev_b)
+                fin_m = torch.isfinite(wq_m_raw).all(dim=-1)
+                wq_m = torch.nan_to_num(wq_m_raw, nan=0.0, posinf=0.0, neginf=0.0)
+                wn_m = torch.linalg.norm(wq_m, dim=-1, keepdim=True)
+                val_m_g = fin_m & (wn_m.squeeze(-1) > 1e-6)
+                val_m = val_m_g.cpu().numpy()[pair_row]
+                wq_m = torch.where(val_m_g.unsqueeze(-1), wq_m / torch.clamp(wn_m, min=1e-8), torch.zeros_like(wq_m))
+
+        tile = 32768
+        P_CHUNK = 32768
+        bins = inv_t // tile
+        order = np.argsort(bins, kind="stable")
+        stops = np.cumsum(np.bincount(bins))
+        cos_top = np.zeros(P, dtype=np.float32)
+        cos_mid = np.zeros(P, dtype=np.float32) if has_mid else None
+        left = 0
+        for b_i, right in enumerate(stops):
+            if right <= left:
+                continue
+            pairs = order[left:right]
+            start = b_i * tile
+            rows = ut_t[start : start + tile]
+            codes_t = bg_t["tpq_u8"].index_select(0, rows).long()
+            xb_t = bg_t["cb_flat"][(codes_t + bg_t["m_off"]).reshape(-1)].reshape(len(rows), self.dim)
+            wt_t = self._apply_w_torch(xb_t, dt_t).mul_(bg_t["inv_r_T"].index_select(0, rows).unsqueeze(1))
+            del codes_t, xb_t
+            wt_m = None
+            if has_mid:
+                codes_m = bg_m["tpq_u8"].index_select(0, rows).long()
+                xb_m = bg_m["cb_flat"][(codes_m + bg_m["m_off"]).reshape(-1)].reshape(len(rows), fm_mid.dim)
+                wt_m = fm_mid._apply_w_torch(xb_m, dt_m).mul_(bg_m["inv_r_T"].index_select(0, rows).unsqueeze(1))
+                del codes_m, xb_m
+            p_r_sub = pair_row[pairs]
+            inv_sub = inv_t[pairs] - start
+            for ps in range(0, len(pairs), P_CHUNK):
+                pe = min(len(pairs), ps + P_CHUNK)
+                pr_g = torch.from_numpy(p_r_sub[ps:pe]).to(dev_b, dtype=torch.int64)
+                it_g = torch.from_numpy(inv_sub[ps:pe]).to(dev_b, dtype=torch.int64)
+                ct_v = (wq_t.index_select(0, pr_g) * wt_t.index_select(0, it_g)).sum(dim=1).clamp(-1.0, 1.0)
+                cos_top[pairs[ps:pe]] = ct_v.cpu().numpy()
+                if has_mid and wt_m is not None and cos_mid is not None:
+                    cm_v = (wq_m.index_select(0, pr_g) * wt_m.index_select(0, it_g)).sum(dim=1).clamp(-1.0, 1.0)
+                    cos_mid[pairs[ps:pe]] = cm_v.cpu().numpy()
+            del wt_t, wt_m
+            left = right
+
+        ql = np.maximum(1.0, row_aa_len[pair_row].astype(np.float64))
+        tl = np.maximum(1.0, (t_offsets[pair_t + 1] - t_offsets[pair_t]).astype(np.float64))
+        rho = np.sqrt(np.minimum(ql, tl) / np.maximum(ql, tl)) * np.clip(row_phi[pair_row], 0.0, 1.0)
+        tg = blk.get_target_fold_gate(c_cal) if getattr(blk, "has_tok_store", False) else None
+        if tg is not None:
+            rho = rho * tg[pair_t]
+
+        z_top = np.where(val_t, (cos_top.astype(np.float64) - self.mu_rev_cos) / max(1e-8, self.sigma_rev), 0.0)
+        b_top = np.where(val_t, rho * student_t_neg_log_surv2(z_top, self.nu_mle), 0.0)
+        b_top = np.where(np.isfinite(b_top), np.maximum(0.0, b_top), 0.0)
+        if not has_mid or cos_mid is None or fm_mid is None:
+            return b_top
+        both_ok = val_t & val_m
+        z_mid = np.where(both_ok, (cos_mid.astype(np.float64) - fm_mid.mu_rev_cos) / max(1e-8, fm_mid.sigma_rev), 0.0)
+        z_st = np.where(both_ok, (((z_top + z_mid) / fm_mid.stouffer_denom) - fm_mid.mu_stouffer) / max(1e-6, fm_mid.sd_stouffer), 0.0)
+        b_st = np.where(both_ok, rho * student_t_neg_log_surv2(z_st, fm_mid.nu_joint), 0.0)
+        b_st = np.where(np.isfinite(b_st), np.maximum(0.0, b_st - fm_mid.log_meff_nyholt), 0.0)
+        return np.maximum(b_top, b_st)
+
     def compute_dual_pair_b_nats_blastp(
         self, pair_q: np.ndarray, pair_t: np.ndarray, pair_q_aa_len: np.ndarray,
         t_offsets: np.ndarray, q_pooled_raw: np.ndarray | None, blk,
@@ -1094,6 +1209,12 @@ class UniversalFoldManifold:
         q_fold_conf: np.ndarray | None = None, c_cal: float = 0.6901,
         sub_info: dict | None = None, device: str | torch.device = "cuda",
     ) -> np.ndarray:
+        if sub_info is not None and sub_info.get("is_whitened_stouffer"):
+            mid_view = blk.get_mid_view(fm_mid) if (fm_mid is not None and hasattr(blk, "get_mid_view")) else None
+            return self._eval_dual_b_from_prewhitened(
+                sub_info["bary_wq_top"], sub_info.get("bary_wq_mid"), fm_mid, blk, mid_view,
+                pair_q, pair_t, sub_info["bary_lens"], sub_info["bary_phi"], t_offsets, c_cal, device=device,
+            )
         b_top = self.compute_pair_b_nats_blastp(
             pair_q, pair_t, pair_q_aa_len, t_offsets, q_pooled_raw, blk,
             q_fold_conf=q_fold_conf, c_cal=c_cal, sub_info=sub_info, device=device,
@@ -1137,22 +1258,27 @@ class UniversalFoldManifold:
         win_frame_conf: np.ndarray | None, c_cal: float, blk,
         win_mid_emb_raw: np.ndarray | None = None, fm_mid: UniversalFoldManifold | None = None,
         device: str | torch.device = "cuda",
+        prewhitened_top_3f: np.ndarray | None = None, prewhitened_mid_3f: np.ndarray | None = None,
     ) -> np.ndarray:
+        use_pw = (prewhitened_top_3f is not None and len(prewhitened_top_3f) > 0)
         b_top = self.compute_pair_b_nats_blastx(
-            pair_wid, pair_t, pair_win_nt_len, t_offsets, win_emb_raw,
-            win_frame_conf, c_cal, blk, device=device,
+            pair_wid, pair_t, pair_win_nt_len, t_offsets,
+            prewhitened_top_3f if use_pw else win_emb_raw,
+            win_frame_conf, c_cal, blk, device=device, is_prewhitened=use_pw,
         )
         b_top = np.where(np.isfinite(b_top), b_top, 0.0)
-        if fm_mid is None or win_mid_emb_raw is None or len(pair_wid) == 0 or win_emb_raw is None or win_emb_raw.size == 0 or win_mid_emb_raw.size == 0:
+        m_src = prewhitened_mid_3f if (use_pw and prewhitened_mid_3f is not None) else win_mid_emb_raw
+        t_src = prewhitened_top_3f if use_pw else win_emb_raw
+        if fm_mid is None or m_src is None or len(pair_wid) == 0 or t_src is None or t_src.size == 0 or m_src.size == 0:
             return b_top
         mid_view = blk.get_mid_view(fm_mid) if hasattr(blk, "get_mid_view") else None
         if mid_view is None:
             return b_top
-        W, F3, D = win_emb_raw.shape
-        if F3 != 3 or win_mid_emb_raw.shape != (W, F3, D):
+        W, F3, D = t_src.shape
+        if F3 != 3 or m_src.shape != (W, F3, D):
             return b_top
-        zt_r = self._pair_z_scores_3f(win_emb_raw, blk, pair_wid, pair_t, device=device)
-        zm_r = fm_mid._pair_z_scores_3f(win_mid_emb_raw, mid_view, pair_wid, pair_t, device=device)
+        zt_r = self._pair_z_scores_3f(t_src, blk, pair_wid, pair_t, device=device, is_prewhitened=use_pw)
+        zm_r = fm_mid._pair_z_scores_3f(m_src, mid_view, pair_wid, pair_t, device=device, is_prewhitened=(use_pw and prewhitened_mid_3f is not None))
         if zt_r is None or zm_r is None:
             return b_top
         zt_3f, vt_3f = zt_r
@@ -1186,7 +1312,7 @@ class UniversalFoldManifold:
         self, pair_wid: np.ndarray, pair_t: np.ndarray, pair_win_nt_len: np.ndarray,
         t_offsets: np.ndarray, win_emb_raw: np.ndarray | None,
         win_frame_conf: np.ndarray | None, c_cal: float, blk,
-        device: str | torch.device = "cuda",
+        device: str | torch.device = "cuda", is_prewhitened: bool = False,
     ) -> np.ndarray:
         P = len(pair_wid)
         if P == 0 or win_emb_raw is None or win_emb_raw.size == 0:
@@ -1201,7 +1327,15 @@ class UniversalFoldManifold:
         if getattr(blk, 'has_tok_store', False):
             win_frame_conf = _zero_center_query_fold_conf(win_frame_conf, c_cal, True)
         W = len(win_emb_raw)
-        wq, valid = self.whiten_queries(win_emb_raw, dev, frame_weights=None)
+        if is_prewhitened:
+            wq_raw = torch.from_numpy(np.ascontiguousarray(win_emb_raw, dtype=np.float32)).to(dev)
+            fin_q = torch.isfinite(wq_raw).all(dim=-1)
+            wq = torch.nan_to_num(wq_raw, nan=0.0, posinf=0.0, neginf=0.0)
+            wn = torch.linalg.norm(wq, dim=-1, keepdim=True)
+            valid = fin_q & (wn.squeeze(-1) > 1e-6)
+            wq = torch.where(valid.unsqueeze(-1), wq / torch.clamp(wn, min=1e-8), torch.zeros_like(wq))
+        else:
+            wq, valid = self.whiten_queries(win_emb_raw, dev, frame_weights=None)
 
         scores, wt_u, inv_np = self._pair_targets(
             wq, valid, bg, dt, pair_wid, pair_t, pair_win_nt_len, t_offsets, win_frame_conf, c_cal,
