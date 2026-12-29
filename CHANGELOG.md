@@ -1,5 +1,7 @@
 # Changelog
 
+Archived historical per-version benchmark tables from earlier READMEs are preserved in [docs/BENCHMARK_HISTORY.md](docs/BENCHMARK_HISTORY.md).
+
 ## [1.4.0] - 2026-12-29
 
 ### Added
