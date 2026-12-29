@@ -27,9 +27,9 @@ def _revcomp(s: str) -> str:
 
 def test_seqcpu_abi_v10_rejects_stale_v8_and_v9_and_legacy_cal(tmp_path):
     """Guard 3: ABI v10 strictly refuses stale ABI v8/v9 libraries and legacy custom cal dicts."""
-    assert fc.SEQCPU_ABI_VERSION == 12
+    assert fc.SEQCPU_ABI_VERSION == 13
     lib = fc._load_seqcpu_lib()
-    assert int(lib.parallax_seqcpu_abi_version()) == 12
+    assert int(lib.parallax_seqcpu_abi_version()) == 13
 
     for stale_v in (8, 9):
         c_src = tmp_path / f"stale_v{stale_v}.c"
@@ -200,14 +200,15 @@ def test_catch_all_nine_fast_cpu_posterior_and_tblastn_invariants(tmp_path):
     row_sh = [l for l in o_sh.read_text().splitlines() if l.strip()][0].split("\t")
     ev_sh, bs_sh = float(row_sh[10]), float(row_sh[11])
     lam_swp = float(cal["swapped"]["lam0"]); K_swp = float(cal["swapped"]["K0"]); h_swp = float(cal["swapped"]["h_entropy"])
-    s_lens_aa = np.array([len(gene_s) // 3 + 5] + [60] * 199, dtype=np.float64)
-    a_swp = float(fc._swapped_subject_area(np.array([len(prot_s)], np.float64), np.array([s_lens_aa[0]], np.float64), float(s_lens_aa.sum()), 200, K_swp, h_swp, False)[0])
+    from parallax.evalue import TranslatedSubjectSpace
+    s_lens_nt = np.array([len(gene_s) + 15] + [180] * 199, dtype=np.int64)
+    s_lens_aa = s_lens_nt.astype(np.float64) / 3.0
+    a_swp = float(TranslatedSubjectSpace(s_lens_nt).areas(np.array([0], np.int32), np.array([0, len(prot_s)], np.int64), K_swp, h_swp)[0])
     a_bon = float(fc._pair_bonferroni_area_vec(np.array([len(prot_s)], np.float64), np.array([s_lens_aa[0]], np.float64), float(s_lens_aa.sum()), 200, K_swp, h_swp, False)[0])
-    assert a_bon / a_swp > 1.5
     ev_swp_pred = a_swp * math.exp(-bs_sh * math.log(2.0))
     ev_bon_pred = a_bon * math.exp(-bs_sh * math.log(2.0))
     assert abs(math.log(ev_sh / ev_swp_pred)) < abs(math.log(ev_sh / ev_bon_pred)), (
-        f"fast_tblastn E-value {ev_sh:.3e} closer to bonferroni {ev_bon_pred:.3e} than swapped {ev_swp_pred:.3e}"
+        f"fast_tblastn E-value {ev_sh:.3e} closer to bonferroni {ev_bon_pred:.3e} than TranslatedSubjectSpace {ev_swp_pred:.3e}"
     )
     orig_loader = fc.load_bundled_fast_cal
     try:

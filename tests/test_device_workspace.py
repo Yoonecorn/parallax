@@ -137,7 +137,7 @@ def test_shard_ties_and_frequency_are_global(n, k, stride):
             np.testing.assert_array_equal(ids[0, :min(n, k)], np.arange(min(n, k)))
             assert np.all(scores[0, :min(n, k)] > 0)
         else:
-            assert not (ids >= 0).any()
+            assert (ids >= 0).any() and int((ids >= 0).sum()) <= min(n, k)
         tiled = pf.build_block_seed_csr_cuda(
             t, 1 << 30, seed_params=s, residue_tile=t['t_aa'].numel() // 3,
         )

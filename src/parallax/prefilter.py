@@ -117,8 +117,50 @@ def _seed_key_3di_nb(aa, s3d, pos, length, step, tbl, w_3di, n_3di_keys, t3d_off
 
 
 @njit(cache=True)
+def _splitmix64_nb(x):
+    x = np.uint64(x) + np.uint64(0x9E3779B97F4A7C15)
+    x = (x ^ (x >> np.uint64(30))) * np.uint64(0xBF58476D1CE4E5B9)
+    x = (x ^ (x >> np.uint64(27))) * np.uint64(0x94D049BB133111EB)
+    return x ^ (x >> np.uint64(31))
+
+
+@njit(cache=True)
+def _target_digest64_nb(aa, s3, Lt):
+    h = np.uint64(0xCBF29CE484222325) ^ np.uint64(np.uint32(Lt))
+    for p in range(Lt):
+        b = np.uint64(aa[p]) | (np.uint64(s3[p] & 0x1F) << np.uint64(8))
+        h = (h ^ b) * np.uint64(0x100000001B3)
+    return _splitmix64_nb(h)
+
+
+@njit(cache=True)
+def _inv_df_keep_u32_nb(c_glob, max_df):
+    if max_df <= 0 or c_glob <= max_df:
+        return np.uint32(0xFFFFFFFF)
+    r = (np.uint64(max_df) << np.uint64(32)) // np.uint64(c_glob)
+    if r >= np.uint64(0xFFFFFFFF):
+        return np.uint32(0xFFFFFFFF)
+    return np.uint32(1) if r == np.uint64(0) else np.uint32(r)
+
+
+@njit(cache=True)
+def _keep_over_df_occ_nb(seq_h, pos, key, thr_u32):
+    if thr_u32 == np.uint32(0xFFFFFFFF):
+        return True
+    if thr_u32 == np.uint32(0):
+        return False
+    h = _splitmix64_nb(
+        np.uint64(seq_h)
+        ^ (np.uint64(np.uint32(pos)) * np.uint64(0x9E3779B97F4A7C15))
+        ^ (np.uint64(np.uint32(key)) * np.uint64(0xBF58476D1CE4E5B9))
+    )
+    return np.uint32(h >> np.uint64(32)) < thr_u32
+
+
+@njit(cache=True)
 def _build_single_table_numba(
-    t_offsets, t_aa, t_3di, aa2m11, tbl, w_m11, n_m11_keys, w_3di, n_3di_keys, stride, m11_offs, t3d_offs, max_df=0
+    t_offsets, t_aa, t_3di, aa2m11, tbl, w_m11, n_m11_keys, w_3di, n_3di_keys, stride, m11_offs, t3d_offs, max_df=0,
+    global_df=np.empty(0, dtype=np.int64),
 ):
     n_t = t_offsets.shape[0] - 1
     n_keys = n_m11_keys if tbl < 4 else n_3di_keys
@@ -135,13 +177,40 @@ def _build_single_table_numba(
             )
             if k >= 0:
                 cnt[k] += 1
+    has_gdf = global_df.shape[0] == n_keys
+    thr = np.full(n_keys, np.uint32(0xFFFFFFFF), dtype=np.uint32)
+    any_over = False
+    for i in range(n_keys):
+        c = cnt[i]
+        ce = global_df[i] if (has_gdf and global_df[i] > c) else c
+        t_val = _inv_df_keep_u32_nb(ce, max_df)
+        thr[i] = t_val
+        if t_val != np.uint32(0xFFFFFFFF):
+            any_over = True
+    dh = np.zeros(n_t if any_over else 1, dtype=np.uint64)
+    if any_over:
+        for ti in range(n_t):
+            ts = int(t_offsets[ti]); te = int(t_offsets[ti + 1]); Lt = te - ts
+            dh[ti] = _target_digest64_nb(t_aa[ts:te], t_3di[ts:te], Lt)
+        for i in range(n_keys):
+            if thr[i] != np.uint32(0xFFFFFFFF):
+                cnt[i] = 0
+        for ti in range(n_t):
+            ts = int(t_offsets[ti]); te = int(t_offsets[ti + 1]); Lt = te - ts
+            aa = t_aa[ts:te]; s3 = t_3di[ts:te]
+            sh = dh[ti]
+            for pos in range(0, Lt, st):
+                k = (
+                    _seed_key_aa_nb(aa, aa2m11, pos, Lt, 1, tbl, w_m11, n_m11_keys, m11_offs)
+                    if tbl < 4 else
+                    _seed_key_3di_nb(aa, s3, pos, Lt, 1, tbl, w_3di, n_3di_keys, t3d_offs)
+                )
+                if k >= 0 and thr[k] != np.uint32(0xFFFFFFFF) and _keep_over_df_occ_nb(sh, pos, k, thr[k]):
+                    cnt[k] += 1
     ind = np.empty(n_keys + 1, dtype=np.int64)
     ind[0] = 0
     for i in range(n_keys):
-        c = cnt[i]
-        if max_df > 0 and c > max_df:
-            c = 0
-        ind[i + 1] = ind[i] + c
+        ind[i + 1] = ind[i] + cnt[i]
     tot = int(ind[n_keys])
     pt = np.empty(tot, dtype=np.uint32)
     pp = np.empty(tot, dtype=np.uint32)
@@ -149,6 +218,7 @@ def _build_single_table_numba(
     for ti in range(n_t):
         ts = int(t_offsets[ti]); te = int(t_offsets[ti + 1]); Lt = te - ts
         aa = t_aa[ts:te]; s3 = t_3di[ts:te]
+        sh = dh[ti] if any_over else np.uint64(0)
         for pos in range(0, Lt, st):
             k = (
                 _seed_key_aa_nb(aa, aa2m11, pos, Lt, 1, tbl, w_m11, n_m11_keys, m11_offs)
@@ -156,7 +226,11 @@ def _build_single_table_numba(
                 _seed_key_3di_nb(aa, s3, pos, Lt, 1, tbl, w_3di, n_3di_keys, t3d_offs)
             )
             if k >= 0 and ind[k + 1] > ind[k]:
-                idx = cur[k]; pt[idx] = ti; pp[idx] = pos; cur[k] = idx + 1
+                if any_over and thr[k] != np.uint32(0xFFFFFFFF) and not _keep_over_df_occ_nb(sh, pos, k, thr[k]):
+                    continue
+                idx = cur[k]
+                if idx < ind[k + 1]:
+                    pt[idx] = ti; pp[idx] = pos; cur[k] = idx + 1
     return ind, pt, pp
 
 
@@ -316,7 +390,7 @@ def prefilter_unified_numba(
                         elif tbl == 2: ls, le, pt_a, pp_a = int(m6a_ind[key]), int(m6a_ind[key + 1]), m6a_t, m6a_p
                         else: ls, le, pt_a, pp_a = int(m6b_ind[key]), int(m6b_ind[key + 1]), m6b_t, m6b_p
                         df = le - ls
-                        if df <= 0 or df > max_df: continue
+                        if df <= 0: continue
                         if pass_i == 0:
                             n_t = _scan_list_pass0_numba(ls, le, pt_a, pp_a, q_aa_pos, q_aa_w, q_3d_w, q_al_w, q_bi_w, q_len, pos, qs_step,
                                                          t_offsets, t_aa_flat, t_3di_flat, t_bias_flat, has_tb, b62, m3di, b1_sc, b1_dg, seen, touched, n_t)
@@ -332,7 +406,7 @@ def prefilter_unified_numba(
                         if tbl == 4: ls, le, pt_a, pp_a = int(d5_ind[key]), int(d5_ind[key + 1]), d5_t, d5_p
                         else: ls, le, pt_a, pp_a = int(d5s_ind[key]), int(d5s_ind[key + 1]), d5s_t, d5s_p
                         df = le - ls
-                        if df <= 0 or df > max_df: continue
+                        if df <= 0: continue
                         if pass_i == 0:
                             n_t = _scan_list_pass0_numba(ls, le, pt_a, pp_a, q_aa_pos, q_aa_w, q_3d_w, q_al_w, q_bi_w, q_len, pos, qs_step,
                                                          t_offsets, t_aa_flat, t_3di_flat, t_bias_flat, has_tb, b62, m3di, b1_sc, b1_dg, seen, touched, n_t)
@@ -368,6 +442,7 @@ if _lib is not None:
                 ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32,
                 ctypes.c_int32, ctypes.c_int64, ctypes.c_int32,
                 ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                ctypes.c_void_p, ctypes.c_void_p,
             ]
             _lib.build_block_seed_csr_cpp.restype = ctypes.c_int64
             _lib.prefilter_unified_cpp.argtypes = (
@@ -437,6 +512,19 @@ if _HAS_CUDA_CSR and _MARK_QUERY is not None and _EMIT_IMAGE is not None:
         _MARK_QUERY_PROF.restype = ctypes.c_int
     _EMIT_IMAGE.argtypes = _CUDA_LIB.parallax_cuda_build_seed_table_paged.argtypes + [ctypes.c_void_p]
     _EMIT_IMAGE.restype = ctypes.c_int
+_CUDA_DIGEST64 = getattr(_CUDA_LIB, 'parallax_cuda_target_digest64', None)
+_CUDA_INV_DF_THR = getattr(_CUDA_LIB, 'parallax_cuda_inv_df_thr', None)
+_CUDA_BUILD_THINNED = getattr(_CUDA_LIB, 'parallax_cuda_build_seed_table_thinned', None)
+if _HAS_CUDA_CSR and _CUDA_DIGEST64 is not None and _CUDA_INV_DF_THR is not None and _CUDA_BUILD_THINNED is not None:
+    _CUDA_DIGEST64.argtypes = [ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+    _CUDA_DIGEST64.restype = ctypes.c_int
+    _CUDA_INV_DF_THR.argtypes = [ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int64, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+    _CUDA_INV_DF_THR.restype = ctypes.c_int
+    _CUDA_BUILD_THINNED.argtypes = (
+        [ctypes.c_int32] + [ctypes.c_void_p] * 4 + [ctypes.c_int32] * 6 + [ctypes.c_void_p] * 4
+        + [ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+    )
+    _CUDA_BUILD_THINNED.restype = ctypes.c_int
 
 
 _RUN_HEADS = getattr(_CUDA_LIB, 'parallax_cuda_run_heads', None)
@@ -496,7 +584,7 @@ def _mask_on_device(mask, device):
     return mask.to(device=device, dtype=torch.bool)
 
 
-def build_block_seed_csr_cuda(t_gpu: dict, budget: int, stride: int = 1, seed_params=None, ban_masks=None, *, residue_tile=0, slab_bytes=None, _channels=(True, True), _images=None) -> dict | None:
+def build_block_seed_csr_cuda(t_gpu: dict, budget: int, stride: int = 1, seed_params=None, ban_masks=None, *, residue_tile=0, slab_bytes=None, _channels=(True, True), _images=None, _exclusions=None) -> dict | None:
     """Construct the exact transient CSR directly in device memory on the current stream."""
     import torch
     offsets = t_gpu["t_offsets"]
@@ -516,7 +604,7 @@ def build_block_seed_csr_cuda(t_gpu: dict, budget: int, stride: int = 1, seed_pa
             for x, width in zip(_images, nkeys))):
         raise ValueError('Invalid device image for posting table')
     if _images is not None:
-        if ban_masks is not None or residue_tile or slab_bytes is not None:
+        if residue_tile or slab_bytes is not None:
             raise ValueError('A ranked view must cover one complete, prefiltered interval')
         occupied = tuple(torch.stack([image[-1] for image in _images]).tolist())
         if any(not 0 <= a <= b for a, b in zip(occupied, nkeys)):
@@ -543,13 +631,34 @@ def build_block_seed_csr_cuda(t_gpu: dict, budget: int, stride: int = 1, seed_pa
             return None
         aa2m11 = torch.from_numpy(np.ascontiguousarray(AA_TO_M11, dtype=np.uint8)).to(dev)
         counted = getattr(t_gpu, 'counted', None)
-        if (shards and counted is not None and stride == 1
+        def _is_int_df(m):
+            if m is None:
+                return False
+            if isinstance(m, torch.Tensor):
+                return m.dtype in (torch.int32, torch.int64)
+            return isinstance(m, np.ndarray) and np.issubdtype(m.dtype, np.integer)
+
+        def _gdf_on_device(m):
+            if isinstance(m, torch.Tensor):
+                return m.to(device=dev, dtype=torch.int64).contiguous()
+            arr = np.ascontiguousarray(m, dtype=np.int64)
+            return torch.from_numpy(arr if arr.flags.writeable else arr.copy()).to(device=dev, dtype=torch.int64)
+
+        if (shards and counted is not None and ban_masks is not None and stride == 1
                 and counted[0] == tuple(seed_params) and counted[1] is ban_masks):
-            # Every block frequency is <= the global frequency for this
-            # exact projection, so OR-ing its local count mask adds no keys.
+            ex_list = []
+            gdf_list = []
+            for m in ban_masks:
+                if _is_int_df(m):
+                    g_d = _gdf_on_device(m)
+                    gdf_list.append(g_d)
+                    ex_list.append(torch.zeros(g_d.numel(), dtype=torch.bool, device=dev))
+                else:
+                    gdf_list.append(None)
+                    ex_list.append(_mask_on_device(m, dev))
             return dict(shards=shards, shard_bytes=shard_bytes, stride=stride,
                         parameters=tuple(seed_params), aa2m11=aa2m11,
-                        exclusions=[_mask_on_device(mask, dev) for mask in ban_masks],
+                        exclusions=ex_list, global_df=gdf_list,
                         w_m11=wm, n_m11_keys=nm, w_3di=w3, n_3di_keys=n3, max_df=max_df)
         pages = torch.empty((n_pages, 4), dtype=torch.int32, device=dev)
         stream = torch.cuda.current_stream(dev).cuda_stream
@@ -559,52 +668,132 @@ def build_block_seed_csr_cuda(t_gpu: dict, budget: int, stride: int = 1, seed_pa
         }
         scratch = torch.empty(max(nkeys), dtype=torch.int32, device=dev)
 
-        def launch(tbl, ind=None, pt=None):
+        def launch(tbl, ind=None, pt=None, seq_h=None, key_thr=None):
             cursor = scratch[:nkeys[tbl]].zero_()
-            kernel = _CUDA_LIB.parallax_cuda_build_seed_table_paged if _images is None else _EMIT_IMAGE
-            option = () if _images is None else (_images[tbl].data_ptr(),)
-            rc = kernel(
-                n_targets, offsets.data_ptr(), t_gpu["t_aa"].data_ptr(), t_gpu["t_3di"].data_ptr(),
-                aa2m11.data_ptr(), tbl, wm, nm, w3, n3, max(1, int(stride)), cursor.data_ptr(),
-                ind.data_ptr() if ind is not None else 0, pt.data_ptr() if pt is not None else 0,
-                pages.data_ptr(), page_bits, *option, stream,
-            )
+            if seq_h is not None and key_thr is not None and _CUDA_BUILD_THINNED is not None:
+                rc = _CUDA_BUILD_THINNED(
+                    n_targets, offsets.data_ptr(), t_gpu["t_aa"].data_ptr(), t_gpu["t_3di"].data_ptr(),
+                    aa2m11.data_ptr(), tbl, wm, nm, w3, n3, max(1, int(stride)), cursor.data_ptr(),
+                    ind.data_ptr() if ind is not None else 0, pt.data_ptr() if pt is not None else 0,
+                    pages.data_ptr(), page_bits,
+                    _images[tbl].data_ptr() if _images is not None else 0,
+                    seq_h.data_ptr(), key_thr.data_ptr(), stream,
+                )
+            else:
+                kernel = _CUDA_LIB.parallax_cuda_build_seed_table_paged if _images is None else _EMIT_IMAGE
+                option = () if _images is None else (_images[tbl].data_ptr(),)
+                rc = kernel(
+                    n_targets, offsets.data_ptr(), t_gpu["t_aa"].data_ptr(), t_gpu["t_3di"].data_ptr(),
+                    aa2m11.data_ptr(), tbl, wm, nm, w3, n3, max(1, int(stride)), cursor.data_ptr(),
+                    ind.data_ptr() if ind is not None else 0, pt.data_ptr() if pt is not None else 0,
+                    pages.data_ptr(), page_bits, *option, stream,
+                )
             if rc:
                 raise RuntimeError(f"CUDA posting-table kernel failed with error {rc}")
             return cursor
 
         if shards:
-            # A local target score depends on occurrences within that target,
-            # but eligibility depends on the frequency over the entire block.
-            # Retain just the six global exclusion bitmaps between windows.
             masks = []
+            gdf_list = []
             for table in range(len(names)):
                 counts = launch(table)
-                ban = counts > max_df if max_df > 0 else torch.zeros_like(counts, dtype=torch.bool)
-                if ban_masks is not None and ban_masks[table] is not None:
-                    ban.logical_or_(_mask_on_device(ban_masks[table], dev))
+                c64 = counts.to(torch.int64)
+                bm_t = ban_masks[table] if (ban_masks is not None and ban_masks[table] is not None) else None
+                if _is_int_df(bm_t):
+                    c64 = torch.maximum(c64, _gdf_on_device(bm_t))
+                    ban = torch.zeros(counts.numel(), dtype=torch.bool, device=dev)
+                elif bm_t is not None:
+                    ban = _mask_on_device(bm_t, dev)
+                else:
+                    ban = torch.zeros(counts.numel(), dtype=torch.bool, device=dev)
+                if max_df > 0 and (_CUDA_INV_DF_THR is None or _CUDA_DIGEST64 is None):
+                    ban.logical_or_(c64 > max_df)
                 masks.append(ban)
+                gdf_list.append(c64)
             out.pop('pages')
             out['shards'] = shards
             out['exclusions'] = masks
+            out['global_df'] = gdf_list
             out['stride'] = stride
             out['shard_bytes'] = shard_bytes
             out['parameters'] = tuple(seed_params)
             return out
 
+        seq_hash_dev = None
+        thr_by_tbl = [None] * len(names)
+        any_flag = torch.zeros(1, dtype=torch.int32, device=dev)
+        full_nkeys = (nm,) * 4 + (n3,) * 2
         for table, name in enumerate(names):
             if not _channels[int(table >= 4)]:
                 if table == 0:
-                    launch(0)  # The first count kernel also writes the page directory.
-                # A disabled channel generates no tasks; the native interface
-                # needs addresses for the unused columns, not full tables.
+                    launch(0)
                 out[name + '_ind'] = torch.zeros(1, dtype=torch.int64, device=dev)
                 continue
             counts = launch(table)
-            if max_df > 0:
+            bm_t = ban_masks[table] if (ban_masks is not None and ban_masks[table] is not None) else None
+            gdf_d = _gdf_on_device(bm_t) if _is_int_df(bm_t) else None
+            if max_df > 0 and _CUDA_INV_DF_THR is not None and _CUDA_DIGEST64 is not None and _images is None:
+                thr_d = torch.empty(full_nkeys[table], dtype=torch.int32, device=dev)
+                any_flag.zero_()
+                rc = _CUDA_INV_DF_THR(
+                    full_nkeys[table], counts.data_ptr(), gdf_d.data_ptr() if gdf_d is not None else 0,
+                    int(max_df), thr_d.data_ptr(), any_flag.data_ptr(), stream,
+                )
+                if rc:
+                    raise RuntimeError(f"CUDA inv_df_thr failed with error {rc}")
+                if int(any_flag.item()):
+                    if seq_hash_dev is None:
+                        seq_hash_dev = torch.empty(n_targets, dtype=torch.int64, device=dev)
+                        rc_h = _CUDA_DIGEST64(
+                            n_targets, offsets.data_ptr(), t_gpu["t_aa"].data_ptr(), t_gpu["t_3di"].data_ptr(),
+                            seq_hash_dev.data_ptr(), stream,
+                        )
+                        if rc_h:
+                            raise RuntimeError(f"CUDA target_digest64 failed with error {rc_h}")
+                    thr_by_tbl[table] = thr_d
+                    counts = launch(table, seq_h=seq_hash_dev, key_thr=thr_d)
+            elif max_df > 0 and _CUDA_INV_DF_THR is not None and _CUDA_DIGEST64 is not None and _images is not None:
+                if gdf_d is not None:
+                    full_cnt_ptr, gdf_ptr = 0, gdf_d.data_ptr()
+                    check_thr = True
+                elif counts.numel() > 0 and int(counts.max().item()) > max_df:
+                    full_cnt = torch.zeros(full_nkeys[table], dtype=torch.int32, device=dev)
+                    rc_fc = _CUDA_LIB.parallax_cuda_build_seed_table_paged(
+                        n_targets, offsets.data_ptr(), t_gpu["t_aa"].data_ptr(), t_gpu["t_3di"].data_ptr(),
+                        aa2m11.data_ptr(), table, wm, nm, w3, n3, max(1, int(stride)), full_cnt.data_ptr(),
+                        0, 0, pages.data_ptr(), page_bits, stream,
+                    )
+                    if rc_fc:
+                        raise RuntimeError(f"CUDA full count pass failed with error {rc_fc}")
+                    full_cnt_ptr, gdf_ptr = full_cnt.data_ptr(), 0
+                    check_thr = True
+                else:
+                    full_cnt_ptr, gdf_ptr, check_thr = 0, 0, False
+                if check_thr:
+                    thr_d = torch.empty(full_nkeys[table], dtype=torch.int32, device=dev)
+                    any_flag.zero_()
+                    rc = _CUDA_INV_DF_THR(
+                        full_nkeys[table], full_cnt_ptr, gdf_ptr, int(max_df), thr_d.data_ptr(), any_flag.data_ptr(), stream,
+                    )
+                    if rc:
+                        raise RuntimeError(f"CUDA inv_df_thr failed with error {rc}")
+                    if int(any_flag.item()):
+                        if seq_hash_dev is None:
+                            seq_hash_dev = torch.empty(n_targets, dtype=torch.int64, device=dev)
+                            rc_h = _CUDA_DIGEST64(
+                                n_targets, offsets.data_ptr(), t_gpu["t_aa"].data_ptr(), t_gpu["t_3di"].data_ptr(),
+                                seq_hash_dev.data_ptr(), stream,
+                            )
+                            if rc_h:
+                                raise RuntimeError(f"CUDA target_digest64 failed with error {rc_h}")
+                        thr_by_tbl[table] = thr_d
+                        counts = launch(table, seq_h=seq_hash_dev, key_thr=thr_d)
+            elif max_df > 0:
                 counts.masked_fill_(counts > max_df, 0)
-            if ban_masks is not None and ban_masks[table] is not None:
-                counts.masked_fill_(_mask_on_device(ban_masks[table], dev), 0)
+            if bm_t is not None and not _is_int_df(bm_t):
+                counts.masked_fill_(_mask_on_device(bm_t, dev), 0)
+            if _exclusions is not None and _exclusions[table] is not None:
+                counts.masked_fill_(_mask_on_device(_exclusions[table], dev), 0)
             ind = torch.empty(nkeys[table] + 1, dtype=torch.int64, device=dev)
             ind[0] = 0
             torch.cumsum(counts, dim=0, dtype=torch.int64, out=ind[1:])
@@ -617,7 +806,7 @@ def build_block_seed_csr_cuda(t_gpu: dict, budget: int, stride: int = 1, seed_pa
         for table, (name, n) in enumerate(zip(names, sizes)):
             pt = torch.empty(n, dtype=torch.int32, device=dev)
             if n:
-                launch(table, out[name + "_ind"], pt)
+                launch(table, out[name + "_ind"], pt, seq_h=seq_hash_dev, key_thr=thr_by_tbl[table])
             out[name + "_t"] = pt
             out[name + "_p"] = (_images[table] if _images is not None else
                                 torch.empty(0, dtype=torch.int32, device=dev))
@@ -652,12 +841,16 @@ def build_block_seed_csr(
     }
     for tbl_i, nm in enumerate(names):
         n_keys = n_m11_keys if tbl_i < 4 else n_3di_keys
+        bm = ban_masks[tbl_i] if (ban_masks is not None and ban_masks[tbl_i] is not None) else None
+        is_int_gdf = isinstance(bm, np.ndarray) and np.issubdtype(bm.dtype, np.integer) and bm.shape == (n_keys,)
+        gdf_c = np.ascontiguousarray(bm, dtype=np.int64) if is_int_gdf else None
         if _FAST_PREF_LIB is not None:
             ind = np.empty(n_keys + 1, dtype=np.int64)
+            thr_buf = np.empty(n_keys, dtype=np.uint32)
             tot = int(_FAST_PREF_LIB.build_block_seed_csr_cpp(
                 int(n_targets), to_c.ctypes.data, ta_c.ctypes.data, t3_c.ctypes.data, m11_c.ctypes.data,
                 int(tbl_i), int(w_m11), int(n_m11_keys), int(w_3di), int(n_3di_keys), int(stride), int(max_df), 0,
-                ind.ctypes.data, 0, 0,
+                ind.ctypes.data, 0, 0, gdf_c.ctypes.data if gdf_c is not None else 0, thr_buf.ctypes.data,
             ))
             pt = np.empty(tot, dtype=np.uint32)
             pp = np.empty(tot, dtype=np.uint32)
@@ -666,14 +859,15 @@ def build_block_seed_csr(
                     int(n_targets), to_c.ctypes.data, ta_c.ctypes.data, t3_c.ctypes.data, m11_c.ctypes.data,
                     int(tbl_i), int(w_m11), int(n_m11_keys), int(w_3di), int(n_3di_keys), int(stride), int(max_df), 1,
                     ind.ctypes.data, pt.ctypes.data, pp.ctypes.data,
+                    gdf_c.ctypes.data if gdf_c is not None else 0, thr_buf.ctypes.data,
                 )
         else:
             ind, pt, pp = _build_single_table_numba(
                 to_c, ta_c, t3_c, m11_c, int(tbl_i), int(w_m11), int(n_m11_keys),
                 int(w_3di), int(n_3di_keys), int(stride), _M11_OFFS, _T3D_OFFS, int(max_df),
+                gdf_c if gdf_c is not None else np.empty(0, dtype=np.int64),
             )
-        if ban_masks is not None and ban_masks[tbl_i] is not None:
-            bm = ban_masks[tbl_i]
+        if bm is not None and not is_int_gdf:
             if isinstance(bm, np.ndarray) and bm.any():
                 lens = ind[1:] - ind[:-1]
                 drop_k = np.nonzero(bm & (lens > 0))[0]
@@ -748,7 +942,7 @@ def _projected_csr(windows, q_gpu, t_gpu, plan, channels, q_stride, top_k_out, n
                     raise RuntimeError(f'CUDA query image failed with error {rc}')
                 words[span:].cumsum_(dim=0)
         csr = build_block_seed_csr_cuda(t_gpu, limit, plan['stride'], plan['parameters'],
-                                        _channels=channels, _images=images)
+                                        ban_masks=plan.get('global_df'), _channels=channels, _images=images)
         if csr is None:
             return None
         # Use only the existing posting workspace for extra concurrent lanes.
@@ -895,7 +1089,8 @@ def _prefilter_shards(
             chunk[key] = None if t_gpu[key] is None else t_gpu[key][start:end]
         csr = build_block_seed_csr_cuda(
             chunk, plan['shard_bytes'] - 8 * (hi-lo + 1), plan['stride'],
-            plan['parameters'], plan['exclusions'], _channels=(use_aa, use_3di),
+            plan['parameters'], plan.get('global_df'), _channels=(use_aa, use_3di),
+            _exclusions=plan['exclusions'],
         )
         if csr is None:
             raise torch.cuda.OutOfMemoryError('Cannot allocate target posting tile')

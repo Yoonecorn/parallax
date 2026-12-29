@@ -1227,7 +1227,7 @@ class ParallaxIndex:
                     tot_df[ti] += c_b[ti]
             blk.release_transient()
             del tg, c_b
-        self._global_ban_masks = tuple((c > max_df) for c in tot_df) if tot_df is not None else None
+        self._global_ban_masks = tuple(np.ascontiguousarray(c, dtype=np.int64) for c in tot_df) if tot_df is not None else None
         return self._global_ban_masks
 
     # Backward-compatible convenience properties for single-block indexes & tests
@@ -2642,7 +2642,7 @@ def _search_chunk_against_block(
     tau_per_pair = np.maximum(win_tau[pair_wid], _t_tau_blk[pair_t]) if _t_tau_blk is not None else win_tau[pair_wid]
     inv_sq_tau = 1.0 / np.sqrt(np.maximum(1.0, tau_per_pair))
     p_areas_e = _calc_bx_areas_for_pairs(pair_q, pair_t, qdata, ha, blk, idx, cal_e.K0, cal_e.h_entropy)
-    _LAM_E_UB = 2.41
+    _LAM_E_UB = 1.0
     _LAM_J_UB = 1.00
     ev_nom_e = clamped_exp_evalue(bonf * cal_e.K0 * p_areas_e, (_LAM_E_UB * cal_e.lam0 * inv_sq_tau) * sc_evo)
     b_fold = np.zeros(len(pair_q), dtype=np.float32) if (use_joint_channel and fm is not None) else None
@@ -2760,36 +2760,9 @@ def _search_chunk_against_block(
     s_pq = pair_q[nom_idx]; s_pt = pair_t[nom_idx]; s_po = pair_off[nom_idx]; s_pl = pair_len[nom_idx]
     if use_layer2_comp:
         s_inv = inv_sq_tau[nom_idx]
-        # Compute evo MGF only where evo nominal can survive (or for all surviving pairs after joint prune)
-        e_need = np.nonzero(ev_nom_e[nom_idx] <= evalue)[0]
-        lam_ya_ratio = np.full(len(nom_idx), 0.05, dtype=np.float32)
-        if len(e_need) > 0:
-            gpu_e = solve_yu_altschul_batch_cuda(
-                s_pq[e_need], s_pt[e_need], s_po[e_need], s_pl[e_need],
-                q_gpu, t_gpu, models.rvq_cb, BLOSUM62_NATS, models.aa_bg, 1.0, False,
-            ) if use_gpu_blk else None
-            if gpu_e is not None:
-                lam_ya_ratio[e_need] = gpu_e
-            else:
-                lam_ref_e = float(_mgf_root_20x20_exact(np.ascontiguousarray(models.aa_bg, dtype=np.float64), np.ascontiguousarray(models.aa_bg, dtype=np.float64), np.ascontiguousarray(BLOSUM62_NATS, dtype=np.float64)))
-                en_idx = nom_idx[e_need]
-                den = np.maximum(1e-12, np.float64(cal_e.lam0) * inv_sq_tau[en_idx] * sc_evo[en_idx].astype(np.float64))
-                lam_need_e = compute_evo_prescreen_lam_need(
-                    bonf * cal_e.K0 * p_areas_e[en_idx], evalue, den, lam_ref_e,
-                )
-                ck_mask = prescreen_evo_mgf_survivors(
-                    s_pq[e_need], s_pt[e_need], s_po[e_need], s_pl[e_need], lam_need_e,
-                    qdata["s_offsets"], qdata["q_aa"], ha["t_offsets"], ha["t_aa"], ha["t_rvq"],
-                    models.rvq_cb, BLOSUM62_NATS, models.aa_bg, False, t_3di_flat=ha["t_3di"],
-                )
-                e_full = e_need[ck_mask]
-                if len(e_full) > 0:
-                    lam_ya_ratio[e_full] = _stream.tiled(
-                        solve_yu_altschul_batch_fast, _stream.hardware_bytes(t_gpu), 6, 2,
-                        s_pq[e_full], s_pt[e_full], s_po[e_full], s_pl[e_full], qdata["s_offsets"], qdata["q_aa"],
-                        ha["t_offsets"], ha["t_aa"], ha["t_rvq"], models.rvq_cb,
-                        BLOSUM62_NATS, models.aa_bg, 1.0, False, t_3di_flat=ha["t_3di"],
-                    )
+        # Evolutionary MGF ratio is capped at <= 1.0 and evaluated on exact traced
+        # aligned HSP columns BEFORE pass_i & rank_hits; 1.0 is the exact Layer-2 lower bound.
+        lam_ya_ratio = np.ones(len(nom_idx), dtype=np.float32)
         ev_l2_e = clamped_exp_evalue(bonf * cal_e.K0 * p_areas_e[nom_idx], np.float64(cal_e.lam0) * s_inv * lam_ya_ratio.astype(np.float64) * sc_evo[nom_idx].astype(np.float64))
         if use_joint_channel:
             # Exact monotone prune #1: drop pairs failing both ev_l2_e and ev_nom_j before joint MGF!
@@ -2805,7 +2778,7 @@ def _search_chunk_against_block(
                 gpu_j = solve_joint_product_mgf_ya_cuda(
                     s_pq[j_need], s_pt[j_need], s_po[j_need], s_pl[j_need],
                     qdata["s_offsets"], ha["t_offsets"], q_gpu, t_gpu,
-                    models.rvq_cb, BLOSUM62_NATS, MAT3DI_NATS, AA_BG_PROBS.astype(np.float64), (derive_3di_ka_equilibrium(MAT3DI_NATS)[0] if qdata.get("_nuc_area_override") is not None else idx.bg3), False, w_3di=w3_cur,
+                    models.rvq_cb, BLOSUM62_NATS, MAT3DI_NATS, AA_BG_PROBS.astype(np.float64), derive_3di_ka_equilibrium(MAT3DI_NATS)[0], False, w_3di=w3_cur,
                 ) if use_gpu_blk else None
                 if gpu_j is not None:
                     lam_3d_ratio[j_need] = gpu_j
@@ -2814,7 +2787,7 @@ def _search_chunk_against_block(
                         s_pq[j_need], s_pt[j_need], s_po[j_need], s_pl[j_need],
                         qdata["s_offsets"], qdata["q_aa"], qdata["q_3di"],
                         q_alpha_joint, q_bias, ha["t_offsets"], ha["t_aa"], ha["t_3di"], ha["t_bias"],
-                        BLOSUM62_NATS, MAT3DI_NATS, AA_BG_PROBS.astype(np.float64), (derive_3di_ka_equilibrium(MAT3DI_NATS)[0] if qdata.get("_nuc_area_override") is not None else idx.bg3), False,
+                        BLOSUM62_NATS, MAT3DI_NATS, AA_BG_PROBS.astype(np.float64), derive_3di_ka_equilibrium(MAT3DI_NATS)[0], False,
                         q_3di_prof_flat=qdata.get("q_3di_prof"), t_rvq_flat=ha["t_rvq"], rvq_cb=models.rvq_cb, w_3di=w3_cur,
                         target_budget_bytes=_stream.hardware_bytes(t_gpu),
                     )
@@ -2866,6 +2839,50 @@ def _search_chunk_against_block(
             lam_c_x, K_c_x, cal_j.h_entropy, cal_j.lam_rev, cal_j.K_rev, bonf, False, edge_corrected_area, scratch_bytes=_stream.hardware_bytes(t_gpu),
         )
 
+    traced_evo_x: dict[int, np.ndarray] = {}
+    if use_layer2_comp:
+        need_h = np.flatnonzero((~chj_arr.astype(bool)) & (ev_arr <= evalue))
+        if len(need_h):
+            ni_h = nom_idx[need_h]
+            if use_gpu_blk and _CUDA_LIB is not None and hasattr(_CUDA_LIB, "parallax_cuda_fsw3_traceback_hsp_counts"):
+                tb_h, hsp_c = fsw3_traceback_batch_cuda(
+                    pair_q[ni_h], pair_t[ni_h], pair_off[ni_h], pair_len[ni_h],
+                    q_gpu, t_gpu, ha["t_offsets"], models.rvq_cb, BLOSUM62_NATS, MAT3DI_NATS,
+                    CALIBRATED_GO, CALIBRATED_GE, CALIBRATED_FS, CALIBRATED_STOP_PEN, False, q_stride=3,
+                    return_hsp_counts=True,
+                )
+            else:
+                tb_h, hsp_c = fsw3_traceback_batch_fast(
+                    pair_q[ni_h], pair_t[ni_h], pair_off[ni_h], pair_len[ni_h],
+                    qdata["s_offsets"], qdata["q_aa"], qdata["q_3di"], q_alpha_zero, q_bias,
+                    ha["t_offsets"], ha["t_aa"], ha["t_3di"], ha["t_rvq"], ha["t_bias"],
+                    models.rvq_cb, BLOSUM62_NATS, MAT3DI_NATS,
+                    CALIBRATED_GO, CALIBRATED_GE, CALIBRATED_FS, CALIBRATED_STOP_PEN, q_stride=3,
+                    q_3di_prof_flat=q_prof, return_hsp_counts=True,
+                )
+            r_eff = hsp_c
+            ev_n, bt_n, cj_n = score_survivors_batch_numba(
+                ni_h, pair_q, pair_t, pair_len, ha["t_offsets"],
+                sc_evo, sc_jnt, rev_evo_s[need_h], rev_jnt_s[need_h], tau_per_pair,
+                r_eff, lam_3d_ratio[need_h], p_areas_e, p_areas_j,
+                cal_e.lam0, cal_e.K0, cal_e.h_entropy, cal_e.lam_rev, cal_e.K_rev,
+                cal_j.lam0, cal_j.K0, cal_j.h_entropy, cal_j.lam_rev, cal_j.K_rev,
+                use_joint_channel, False, bonf,
+            )
+            if use_joint_channel and fm is not None and p_areas_c is not None:
+                ev_n, bt_n, cj_n = merge_corroborated_channel(
+                    ev_n, bt_n, cj_n, ni_h, pair_len, ha["t_offsets"], pair_t,
+                    sc_jnt, rev_jnt_s[need_h], tau_per_pair, lam_3d_ratio[need_h], b_fold[ni_h], p_areas_c[ni_h],
+                    lam_c_x, K_c_x, cal_j.h_entropy, cal_j.lam_rev, cal_j.K_rev, bonf, False, edge_corrected_area,
+                    scratch_bytes=_stream.hardware_bytes(t_gpu),
+                )
+            ev_arr[need_h] = ev_n
+            bits_arr[need_h] = bt_n
+            chj_arr[need_h] = cj_n
+            for m_i, n_id in enumerate(ni_h):
+                if (not cj_n[m_i]) and ev_n[m_i] <= evalue:
+                    traced_evo_x[int(n_id)] = tb_h[m_i]
+
     pass_i = np.nonzero(ev_arr <= evalue)[0]
     if len(pass_i) == 0:
         t_accum["t_evalue_s"] += time.perf_counter() - t3
@@ -2890,9 +2907,17 @@ def _search_chunk_against_block(
         fpq = pair_q[fk]; fpt = pair_t[fk]; fpo = pair_off[fk]; fpl = pair_len[fk]
         f_chj = chj_arr[selected].astype(bool)
         tb_all = np.zeros((len(fk), 9), dtype=np.int32)
+        have_cached_x = np.zeros(len(fk), dtype=bool)
+        if traced_evo_x:
+            for i_row, n_id in enumerate(fk):
+                if not f_chj[i_row]:
+                    row_tb = traced_evo_x.get(int(n_id))
+                    if row_tb is not None:
+                        tb_all[i_row] = row_tb
+                        have_cached_x[i_row] = True
         def trace_targets(wanted=None):
             for is_j in (False, True):
-                m = f_chj if is_j else (~f_chj)
+                m = f_chj if is_j else ((~f_chj) & (~have_cached_x))
                 if wanted is not None:
                     m = m & wanted
                 if not m.any():
@@ -4438,7 +4463,7 @@ def calibrate_alp(
         ha_evo = blk_evo._target_views()
         n_t_evo = int(blk_evo.n_targets)
         aa_evo = int(blk_evo.total_aa)
-        bg3_cal = idx_cal.bg3.astype(np.float64)
+        bg3_cal = derive_3di_ka_equilibrium(MAT3DI_NATS)[0]
         t_gpu_evo = blk_evo.get_gpu_dp(dev, models=models) if use_gpu else None
         csr_gpu_evo = blk_evo.get_gpu_csr(dev, models=models) if (use_gpu and n_t_evo > SPARSE_TOP_K) else None
         csr_evo = (
@@ -4454,8 +4479,7 @@ def calibrate_alp(
         ha_evo = {"t_offsets": te_off, "t_aa": te_aa, "t_3di": te_3di, "t_rvq": te_rvq, "t_bias": te_bias}
         n_t_evo = n_split_e
         aa_evo = int(te_off[-1])
-        c3 = np.bincount(te_3di & 0x1F, minlength=20)[:20].astype(np.float64) + 1.0
-        bg3_cal = c3 / c3.sum()
+        bg3_cal = derive_3di_ka_equilibrium(MAT3DI_NATS)[0]
         t_gpu_evo = None if not use_gpu else {
             "t_offsets": torch.from_numpy(te_off).to(dev), "t_aa": torch.from_numpy(te_aa).to(dev),
             "t_3di": torch.from_numpy(te_3di).to(dev), "t_rvq": torch.from_numpy(te_rvq.view(np.int16)).to(dev),

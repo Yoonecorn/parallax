@@ -108,7 +108,10 @@ def test_posting_runs_expand_to_real_ids_and_keep_physical_frequencies(step, k):
         tiled = pf.build_block_seed_csr_cuda(t, 1 << 30, seed_params=params, residue_tile=1700)
         tiled['shard_bytes'] = 1 << 29
         ids, score = _search(q, t, full, step, k)
-        assert (ids >= 0).sum() == (min(n, k) if df == n else 0)
+        if df == n:
+            assert (ids >= 0).sum() == min(n, k)
+        else:
+            assert 0 < int((ids >= 0).sum()) <= min(n, k)
 
         def check():
             got, value = _search(q, t, tiled, step, k)

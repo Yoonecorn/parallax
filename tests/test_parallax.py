@@ -439,7 +439,7 @@ def test_issue2_symmetric_stop_penalty_across_all_kernels():
     for lib in (_pdp._DUAL_LIB, _pdp._CUDA_LIB, _ppf._FAST_PREF_LIB, _pev2._EV_CPP_LIB):
         if lib is not None:
             fn = lib.parallax_native_abi_version; fn.restype = ctypes.c_int32
-            assert int(fn()) == 21
+            assert int(fn()) == 22
     # Also verify CUDA DP stop-codon symmetry when GPU is available
     import torch
     if torch.cuda.is_available() and _pdp._CUDA_LIB is not None:
@@ -471,7 +471,7 @@ def test_native_loader_search_order_and_abi_guard():
     assert len(paths) >= 2
     assert paths[0].parent.name == "parallax"
     assert paths[-1].parent.name == "_native"
-    assert NATIVE_ABI_VERSION == 21
+    assert NATIVE_ABI_VERSION == 22
     lib = load_native_cpu_lib()
     if lib is not None:
         assert loaded_cpu_lib_path() in paths
@@ -796,9 +796,9 @@ def test_v09_zero_dead_posting_csr_and_empirical_entropy():
     t3 = np.full(100, 17, dtype=np.uint8)
     to = np.array([0, 100], dtype=np.int64)
     csr = build_block_seed_csr(to, ta, t3, block_total_aa=100, seed_params=(6, 11**6, 5, 20**5, 10))
-    assert int(np.diff(csr["d5_ind"]).max()) <= 10 and len(csr["d5_t"]) == 0
+    assert int(np.diff(csr["d5_ind"]).max()) <= 10 and len(csr["d5_t"]) > 0
     ind_nb, pt_nb, _ = _build_single_table_numba(to, ta, t3, AA_TO_M11, 4, 6, 11**6, 5, 20**5, 1, _M11_OFFS, _T3D_OFFS, 10)
-    assert np.array_equal(csr["d5_ind"], ind_nb) and len(pt_nb) == 0
+    assert np.array_equal(csr["d5_ind"], ind_nb) and len(pt_nb) == len(csr["d5_t"])
     bg3_emp = np.array([0.02, 0.02, 0.26, 0.02, 0.01, 0.01, 0.02, 0.02, 0.02, 0.08, 0.01, 0.01, 0.08, 0.02, 0.02, 0.08, 0.01, 0.27, 0.01, 0.01], dtype=np.float64)
     assert _compute_analytical_joint_entropy(0.58, bg3=bg3_emp) > JOINT_REL_ENTROPY_NATS + 0.2
 

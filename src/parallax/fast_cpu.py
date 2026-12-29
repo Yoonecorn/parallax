@@ -34,7 +34,7 @@ import numpy as np
 
 from .tables import AA_BG_PROBS, BLOSUM62_NATS, get_codon_table
 
-SEQCPU_ABI_VERSION = 12
+SEQCPU_ABI_VERSION = 13
 FAST_CAL_METHOD = "sequence_b62_joint_renewal"
 FAST_GO = 11
 FAST_GE = 1
@@ -265,6 +265,11 @@ def _load_seqcpu_lib():
         ]
         lib.fast_cpu_local_alignment.restype = None
         lib.fast_cpu_local_alignment = _OptTailFn(lib.fast_cpu_local_alignment, 1)
+        lib.fast_cpu_local_alignment_mgf.argtypes = [
+            _L, _P, _P, _P, _P, _P, _P, _I, _P, _P, _I, _I, _I, _I, _I, _P, _P, _P, _P, _P, _P, _P, _P,
+            _P, _P, _P, _I, _D, _P,
+        ]
+        lib.fast_cpu_local_alignment_mgf.restype = None
         lib.fast_cpu_tie_codes.argtypes = [_L, _P, _P, _P]
         lib.fast_cpu_tie_codes.restype = None
         # This sorting accelerator adds no new arguments to ABI 11.
@@ -770,24 +775,6 @@ def _expm1(x):
 def _clamped_exp_ev(scale: np.ndarray, ex: np.ndarray) -> np.ndarray:
     """Float64 E-value underflowing to exact 0.0 for ex > 700 (matches evalue.py::clamped_exp_evalue)."""
     return np.where(ex > 700.0, 0.0, scale * _exp(-np.minimum(700.0, ex)))
-
-
-def _swapped_subject_area(
-    q_aa_len: np.ndarray,
-    t_aa_len: np.ndarray,
-    db_aa: float,
-    n_targets: int,
-    K: float,
-    h_ent: float,
-    is_protein: bool,
-) -> np.ndarray:
-    """Retain the independent edge correction used by translated subjects."""
-    n_str = 1.0 if is_protein else 2.0
-    L_fr = np.maximum(1.0, q_aa_len)
-    lh = np.maximum(0.0, np.log(np.maximum(1.0, K * (n_str * L_fr) * max(1.0, db_aa))) / max(1e-6, h_ent))
-    lq_e = n_str * _smooth_eff_len_vec(L_fr, lh) * float(max(1, n_targets))
-    lt_e = _smooth_eff_len_vec(np.maximum(1.0, t_aa_len), lh)
-    return np.maximum(1e-12, lq_e * lt_e)
 
 
 def _pair_bonferroni_area_vec(
@@ -1417,6 +1404,7 @@ def _rank_evidence(
     memo=None,
     repeats=None,
     allow_peer_transfer: bool = True,
+    mgf_path: np.ndarray | None = None,
 ):
     """Rank placements by direct and leave-target-out evidence.
 
@@ -1430,7 +1418,7 @@ def _rank_evidence(
     # A one-to-one strand map therefore needs no competition sort.
     unique = np.all(strand_to_q[:-1] < strand_to_q[1:])
     qi = strand_to_q[pq]
-    ratio = _solve_b62_mgf_ratio_cpp(pq, pt, po, pl, qo, qa, to, ta, stride == 1)
+    ratio = mgf_path if (mgf_path is not None and len(mgf_path) == n) else _solve_b62_mgf_ratio_cpp(pq, pt, po, pl, qo, qa, to, ta, stride == 1)
     eff = lam * ratio.astype(np.float64) / tau
     span = (local_len.astype(np.float64) + stride - 1) / stride
     mu = _log(np.maximum(1.0, K_rev * np.minimum(q_lens[qi], span) * t_lens)) / lam_rev
@@ -1614,6 +1602,7 @@ class _AlignmentRows(NamedTuple):
     t_names: _Labels | list[str]
     target_order: np.ndarray
     donor_ok: np.ndarray | None = None
+    mgf_path: np.ndarray | None = None
 
 
 def _query_columns(recs, mode, genetic_code) -> _QueryColumns:
@@ -1828,7 +1817,11 @@ def _align_nominations(lib, query, nominated, band: int | None = None, memo=None
         memo.extend((offsets, np.empty(size, np.uint8)))
         if pair_bands is not None:
             memo.append(pair_bands)
-    lib.fast_cpu_local_alignment(
+    mgf_path = np.ones(len(pq), dtype=np.float32)
+    b62_64 = np.ascontiguousarray(BLOSUM62_NATS, dtype=np.float64)
+    bg_64 = np.ascontiguousarray(AA_BG_PROBS, dtype=np.float64)
+    lam_grid = np.ascontiguousarray(_LAM_GRID_EVO, dtype=np.float64)
+    lib.fast_cpu_local_alignment_mgf(
         len(pq),
         _ptr(pq),
         _ptr(pt),
@@ -1852,6 +1845,12 @@ def _align_nominations(lib, query, nominated, band: int | None = None, memo=None
         _ptr(memo[0]) if memo else None,
         _ptr(memo[1]) if memo else None,
         _ptr(pair_bands) if pair_bands is not None else None,
+        _ptr(b62_64),
+        _ptr(bg_64),
+        _ptr(lam_grid),
+        len(lam_grid),
+        float(_B62_LAM_REF),
+        _ptr(mgf_path),
     )
     return _AlignmentRows(
         pq,
@@ -1871,6 +1870,7 @@ def _align_nominations(lib, query, nominated, band: int | None = None, memo=None
         t_names,
         target_order,
         donor_ok,
+        mgf_path,
     )
 
 
@@ -2010,7 +2010,7 @@ def _score_page(recs, idx, lib, query, proposed, evalue, max_target_seqs, cols, 
         pq, pt, pqp, ptp, p_qoff,
         p_qlen, tl_full, sc_fwd, tau, local_off,
         local_len, aligned, t_offsets, t_aa, t_names,
-        target_order, donor_ok,
+        target_order, donor_ok, mgf_path,
     ) = _align_nominations(lib, query, proposed, memo=memo)
     del proposed
     Nt, n_dp_total = len(t_offsets) - 1, len(pq)
@@ -2023,13 +2023,12 @@ def _score_page(recs, idx, lib, query, proposed, evalue, max_target_seqs, cols, 
     our_lengths = q_lens_aa[strand_to_q[pq]]
     other_lengths = tl_full.astype(np.float64)
     if subject_lengths is None:
-        q_aa, t_aa_l, total, n = our_lengths, other_lengths, idx.total_aa, idx.total_targets
+        p_areas = _pair_bonferroni_area_vec(our_lengths, other_lengths, float(idx.total_aa), idx.total_targets, K0, h_ent, is_prot)
     else:
-        q_aa, t_aa_l = other_lengths, our_lengths
-        total, n = int(np.sum(subject_lengths)), len(subject_lengths)
-    area = _pair_bonferroni_area_vec if subject_lengths is None else _swapped_subject_area
-    p_areas = area(q_aa, t_aa_l, float(total), n, K0, h_ent, is_prot)
-    del our_lengths, other_lengths, q_aa, t_aa_l
+        from .evalue import TranslatedSubjectSpace
+        _tss = TranslatedSubjectSpace(np.asarray(subject_lengths, dtype=np.int64))
+        p_areas = _tss.areas(pt, t_offsets, K0, h_ent)
+    del our_lengths, other_lengths
     f_k, f_ev, f_bits, n_surv_total = _rank_evidence(
         lib, pq, pt, pqp, ptp, p_qoff, p_qlen, q_offsets, q_aa_flat, t_offsets, t_aa,
         q_stride, strand_to_q, q_lens_aa, tl_full, sc_fwd, p_areas, lam0, K0, lam_rev, K_rev,
@@ -2037,6 +2036,7 @@ def _score_page(recs, idx, lib, query, proposed, evalue, max_target_seqs, cols, 
         donor_ok=donor_ok, aligned=aligned, length_bank=_catalog(idx, lib)[-3:], memo=memo, query=query,
         repeats=None if copies is None else copies[2],
         allow_peer_transfer=allow_peer_transfer,
+        mgf_path=mgf_path,
     )
     t_ev = time.perf_counter() - te0
     del memo
@@ -2376,7 +2376,7 @@ def fast_tblastn(
         s_recs = list(iter_sequences_fast(s_path))
         q_order = [nm for nm, _ in q_recs]
         n_q_prot = max(1, len(q_recs))
-        s_lens_arr = [max(1, len(seq)//3) for _, seq in s_recs]
+        s_lens_arr = [max(1, len(seq)) for _, seq in s_recs]
 
         # Bound O(ns * n_q_prot) candidate-slot memory on long chromosomes with large protein batches:
         # split query proteins into independent batches whenever max_contig_strands * n_q_prot > FAST_DEFAULT_CHUNK_NT.

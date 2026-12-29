@@ -62,7 +62,7 @@ static constexpr float TCONF_SQRT_LUT[8] = {
 
 extern "C" {
 
-int32_t parallax_native_abi_version() { return 21; }
+int32_t parallax_native_abi_version() { return 22; }
 static float g_cpu_rvq_conf[8] = {1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
 static int32_t g_cpu_rvq_conf_q8[8] = {256, 256, 256, 256, 256, 256, 256, 256};
 
@@ -895,49 +895,65 @@ static inline int32_t _seed_key_3di(
     return (int32_t)_hash_seed_u64(key ^ ((uint64_t)tbl * 0x9e3779b97f4a7c15ULL), (uint32_t)n_3di_keys);
 }
 
-// Fast parallel C++ two-pass transient CSR seed builder for ONE table (0..5) of a DB block.
-// Pass 1 (mode=0): counts keys into indptr[0..n_keys] (indptr has length n_keys + 1, returns total postings).
-// Pass 2 (mode=1): fills pt[tot] (uint32 tid) and pp[tot] (uint32 pos, zero 65535 clamp!) in deterministic target order.
+// Deterministic content-hash inverse-DF retention: p = max_df / c_glob (exact integer math,
+// continuous at c_glob == max_df, zero new constants, 1b==Nb==shufNb permutation invariant).
+static inline uint64_t _splitmix64_csr(uint64_t x) {
+    x += 0x9E3779B97F4A7C15ULL;
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
+    return x ^ (x >> 31);
+}
+static inline uint64_t _target_digest64_csr(const uint8_t* aa, const uint8_t* s3, int32_t Lt) {
+    uint64_t h = 0xCBF29CE484222325ULL ^ (uint64_t)(uint32_t)Lt;
+    for (int32_t p = 0; p < Lt; ++p) {
+        uint64_t b = (uint64_t)aa[p] | ((uint64_t)(s3[p] & 0x1Fu) << 8);
+        h ^= b;
+        h *= 0x100000001B3ULL;
+    }
+    return _splitmix64_csr(h);
+}
+static inline uint32_t _inv_df_keep_u32_csr(int64_t c_glob, int64_t max_df) {
+    if (max_df <= 0 || c_glob <= max_df) return 0xFFFFFFFFu;
+    uint64_t r = ((uint64_t)max_df << 32) / (uint64_t)c_glob;
+    if (r >= 0xFFFFFFFFULL) return 0xFFFFFFFFu;
+    return (r == 0ULL) ? 1u : (uint32_t)r;
+}
+static inline bool _keep_over_df_occ_csr(uint64_t seq_h, int32_t pos, int32_t key, uint32_t thr_u32) {
+    if (thr_u32 == 0xFFFFFFFFu) return true;
+    if (thr_u32 == 0u) return false;
+    uint64_t h = _splitmix64_csr(
+        seq_h ^ ((uint64_t)(uint32_t)pos * 0x9E3779B97F4A7C15ULL) ^ ((uint64_t)(uint32_t)key * 0xBF58476D1CE4E5B9ULL)
+    );
+    return (uint32_t)(h >> 32) < thr_u32;
+}
+
 int64_t build_block_seed_csr_cpp(
     int32_t n_targets,
     const int64_t* t_offsets, const uint8_t* t_aa, const uint8_t* t_3di, const uint8_t* aa2m11,
     int32_t tbl, int32_t w_m11, int32_t n_m11_keys, int32_t w_3di, int32_t n_3di_keys,
     int32_t stride, int64_t max_df, int32_t mode,
-    int64_t* indptr, uint32_t* pt, uint32_t* pp
+    int64_t* indptr, uint32_t* pt, uint32_t* pp,
+    const int64_t* global_df, uint32_t* thr_io
 ) {
     const int32_t n_keys = (tbl < 4) ? n_m11_keys : n_3di_keys;
     const int32_t st = (stride < 1) ? 1 : stride;
-    const bool fits_u32 = (n_targets <= 0) || (t_offsets[n_targets] < (1LL << 31));
-    if (mode == 0) {
-        if (fits_u32) {
-            std::vector<std::atomic<uint32_t>> cnt((size_t)n_keys);
-            _parallax_parallel_chunks(n_keys, 16384, [&](auto&& _next) {
-                int32_t _b0, _b1; while (_next(_b0, _b1))
-                for (int32_t i = _b0; i < _b1; ++i) cnt[i].store(0u, std::memory_order_relaxed);
-            });
-            _parallax_parallel_chunks(n_targets, 256, [&](auto&& _next) {
-                int32_t _b0, _b1; while (_next(_b0, _b1))
-                for (int32_t ti = _b0; ti < _b1; ++ti) {
-                    int64_t ts = t_offsets[ti]; int32_t Lt = (int32_t)(t_offsets[ti + 1] - ts);
-                    const uint8_t* aa = t_aa + ts; const uint8_t* s3 = t_3di + ts;
-                    for (int32_t pos = 0; pos < Lt; pos += st) {
-                        int32_t k = (tbl < 4)
-                            ? _seed_key_aa(aa, aa2m11, pos, Lt, 1, tbl, w_m11, n_m11_keys)
-                            : _seed_key_3di(aa, s3, pos, Lt, 1, tbl, w_3di, n_3di_keys);
-                        if (k >= 0) cnt[k].fetch_add(1u, std::memory_order_relaxed);
-                    }
-                }
-            });
-            int64_t acc = 0; indptr[0] = 0;
-            for (int32_t i = 0; i < n_keys; ++i) {
-                int64_t c = (int64_t)cnt[i].load(std::memory_order_relaxed);
-                if (max_df > 0 && c > max_df) c = 0;
-                acc += c; indptr[i + 1] = acc;
+    auto build_digests = [&]() {
+        std::vector<uint64_t> dh((size_t)std::max<int32_t>(0, n_targets), 0ULL);
+        _parallax_parallel_chunks(n_targets, 256, [&](auto&& _next) {
+            int32_t _b0, _b1; while (_next(_b0, _b1))
+            for (int32_t ti = _b0; ti < _b1; ++ti) {
+                int64_t ts = t_offsets[ti]; int32_t Lt = (int32_t)(t_offsets[ti + 1] - ts);
+                dh[(size_t)ti] = _target_digest64_csr(t_aa + ts, t_3di + ts, Lt);
             }
-            return acc;
-        }
+        });
+        return dh;
+    };
+    if (mode == 0) {
         std::vector<std::atomic<int64_t>> cnt((size_t)n_keys);
-        for (int32_t i = 0; i < n_keys; ++i) cnt[i].store(0, std::memory_order_relaxed);
+        _parallax_parallel_chunks(n_keys, 16384, [&](auto&& _next) {
+            int32_t _b0, _b1; while (_next(_b0, _b1))
+            for (int32_t i = _b0; i < _b1; ++i) cnt[i].store(0, std::memory_order_relaxed);
+        });
         _parallax_parallel_chunks(n_targets, 256, [&](auto&& _next) {
             int32_t _b0, _b1; while (_next(_b0, _b1))
             for (int32_t ti = _b0; ti < _b1; ++ti) {
@@ -951,52 +967,80 @@ int64_t build_block_seed_csr_cpp(
                 }
             }
         });
-        int64_t acc = 0; indptr[0] = 0;
+        std::vector<uint32_t> thr_local;
+        uint32_t* thr = thr_io;
+        if (thr == nullptr) {
+            thr_local.resize((size_t)n_keys, 0xFFFFFFFFu);
+            thr = thr_local.data();
+        }
+        bool any_over = false;
         for (int32_t i = 0; i < n_keys; ++i) {
             int64_t c = cnt[i].load(std::memory_order_relaxed);
-            if (max_df > 0 && c > max_df) c = 0;
-            acc += c; indptr[i + 1] = acc;
+            int64_t ce = (global_df != nullptr && global_df[i] > c) ? global_df[i] : c;
+            uint32_t t = _inv_df_keep_u32_csr(ce, max_df);
+            thr[i] = t;
+            if (t != 0xFFFFFFFFu) any_over = true;
         }
-        return acc;
-    } else {
-        if (fits_u32) {
-            std::vector<std::atomic<uint32_t>> cur((size_t)n_keys);
-            _parallax_parallel_chunks(n_keys, 16384, [&](auto&& _next) {
-                int32_t _b0, _b1; while (_next(_b0, _b1))
-                for (int32_t i = _b0; i < _b1; ++i) cur[i].store((uint32_t)indptr[i], std::memory_order_relaxed);
-            });
+        if (any_over) {
+            auto dh = build_digests();
+            for (int32_t i = 0; i < n_keys; ++i) {
+                if (thr[i] != 0xFFFFFFFFu) cnt[i].store(0, std::memory_order_relaxed);
+            }
             _parallax_parallel_chunks(n_targets, 256, [&](auto&& _next) {
                 int32_t _b0, _b1; while (_next(_b0, _b1))
                 for (int32_t ti = _b0; ti < _b1; ++ti) {
                     int64_t ts = t_offsets[ti]; int32_t Lt = (int32_t)(t_offsets[ti + 1] - ts);
                     const uint8_t* aa = t_aa + ts; const uint8_t* s3 = t_3di + ts;
+                    uint64_t sh = dh[(size_t)ti];
                     for (int32_t pos = 0; pos < Lt; pos += st) {
                         int32_t k = (tbl < 4)
                             ? _seed_key_aa(aa, aa2m11, pos, Lt, 1, tbl, w_m11, n_m11_keys)
                             : _seed_key_3di(aa, s3, pos, Lt, 1, tbl, w_3di, n_3di_keys);
-                        if (k >= 0 && indptr[k + 1] > indptr[k]) {
-                            uint32_t idx = cur[k].fetch_add(1u, std::memory_order_relaxed);
-                            pt[idx] = (uint32_t)ti; pp[idx] = (uint32_t)pos;
+                        if (k >= 0 && thr[k] != 0xFFFFFFFFu && _keep_over_df_occ_csr(sh, pos, k, thr[k])) {
+                            cnt[k].fetch_add(1, std::memory_order_relaxed);
                         }
                     }
                 }
             });
-            return indptr[n_keys];
         }
+        int64_t acc = 0; indptr[0] = 0;
+        for (int32_t i = 0; i < n_keys; ++i) {
+            int64_t c = cnt[i].load(std::memory_order_relaxed);
+            acc += c; indptr[i + 1] = acc;
+        }
+        return acc;
+    } else {
+        bool any_over = false;
+        if (thr_io != nullptr) {
+            for (int32_t i = 0; i < n_keys; ++i) {
+                if (thr_io[i] != 0xFFFFFFFFu) { any_over = true; break; }
+            }
+        }
+        std::vector<uint64_t> dh;
+        if (any_over) dh = build_digests();
         std::vector<std::atomic<int64_t>> cur((size_t)n_keys);
-        for (int32_t i = 0; i < n_keys; ++i) cur[i].store(indptr[i], std::memory_order_relaxed);
+        _parallax_parallel_chunks(n_keys, 16384, [&](auto&& _next) {
+            int32_t _b0, _b1; while (_next(_b0, _b1))
+            for (int32_t i = _b0; i < _b1; ++i) cur[i].store(indptr[i], std::memory_order_relaxed);
+        });
         _parallax_parallel_chunks(n_targets, 256, [&](auto&& _next) {
             int32_t _b0, _b1; while (_next(_b0, _b1))
             for (int32_t ti = _b0; ti < _b1; ++ti) {
                 int64_t ts = t_offsets[ti]; int32_t Lt = (int32_t)(t_offsets[ti + 1] - ts);
                 const uint8_t* aa = t_aa + ts; const uint8_t* s3 = t_3di + ts;
+                uint64_t sh = any_over ? dh[(size_t)ti] : 0ULL;
                 for (int32_t pos = 0; pos < Lt; pos += st) {
                     int32_t k = (tbl < 4)
                         ? _seed_key_aa(aa, aa2m11, pos, Lt, 1, tbl, w_m11, n_m11_keys)
                         : _seed_key_3di(aa, s3, pos, Lt, 1, tbl, w_3di, n_3di_keys);
                     if (k >= 0 && indptr[k + 1] > indptr[k]) {
+                        if (any_over && thr_io[k] != 0xFFFFFFFFu && !_keep_over_df_occ_csr(sh, pos, k, thr_io[k])) {
+                            continue;
+                        }
                         int64_t idx = cur[k].fetch_add(1, std::memory_order_relaxed);
-                        pt[idx] = (uint32_t)ti; pp[idx] = (uint32_t)pos;
+                        if (idx < indptr[k + 1]) {
+                            pt[idx] = (uint32_t)ti; pp[idx] = (uint32_t)pos;
+                        }
                     }
                 }
             }
@@ -1192,7 +1236,8 @@ void prefilter_unified_prof_cpp(
                 const uint32_t* pp_arr = tbl_p[t_id];
                 int64_t ls = ind[key], le = ind[key + 1];
                 int64_t df = le - ls;
-                if (df <= 0 || df > max_df) return;
+                (void)max_df;
+                if (df <= 0) return;
                 for (int64_t p_idx = ls; p_idx < le; ++p_idx) {
                     int32_t tid = (int32_t)pt_arr[p_idx];
                     int32_t tpos = (int32_t)pp_arr[p_idx];
@@ -1593,7 +1638,7 @@ static inline void _fsw3_tb_forward_range(
     if (best_io != nullptr) { *best_io = best; *bi_io = bi; *bj_io = bj; }
 }
 
-void fsw3_v2_traceback_batch_cpp(
+void fsw3_v2_traceback_batch_hsp_cpp(
     int32_t P,
     const int32_t* pair_q_idx, const int32_t* pair_t_idx,
     const int32_t* pair_q_off, const int32_t* pair_q_len,
@@ -1605,7 +1650,8 @@ void fsw3_v2_traceback_batch_cpp(
     float go, float ge, float fs, float stop_pen,
     int32_t q_stride,
     const int8_t* q_3di_prof_flat,
-    int32_t* out_tb
+    int32_t* out_tb,
+    float* out_mgf
 ) {
     if (P <= 0) return;
     const bool has_tb = (t_bias_flat != nullptr);
@@ -1681,6 +1727,11 @@ void fsw3_v2_traceback_batch_cpp(
 
             int32_t ci = bi, cj = bj, q_end = bi, t_end = bj - 1, q_start = bi, t_start = bj - 1;
             int32_t alen = 0, n_id = 0, n_mm = 0, n_go = 0, n_fs = 0, state = 0;
+            float* hc = out_mgf ? (out_mgf + (size_t)k) : nullptr;
+            if (hc) *hc = 1.0f;
+            struct _HspStep { uint8_t qa; uint8_t ta; float dv; };
+            std::vector<_HspStep> hsp_steps;
+            if (hc) hsp_steps.reserve((size_t)std::min(Lq, Lt));
             while (ci >= 0 && cj >= 1) {
                 if (!single) {
                     int32_t sup = ci / TB_SUPER;
@@ -1717,7 +1768,22 @@ void fsw3_v2_traceback_batch_cpp(
                     if (code == 0) break;
                     if (code <= 3) {
                         q_start = ci; t_start = cj - 1; ++alen;
-                        if (q_aa[ci] == t_aa[cj - 1] && q_aa[ci] < 20) ++n_id; else ++n_mm;
+                        const uint8_t qa_c = q_aa[ci], ta_c = t_aa[cj - 1];
+                        if (qa_c == ta_c && qa_c < 20) ++n_id; else ++n_mm;
+                        if (hc) {
+                            float sub_c = (qa_c == 20 || ta_c == 20) ? stop_pen : 0.0f;
+                            if (qa_c < 20 && ta_c < 20) {
+                                const uint16_t rv = t_rvq[cj - 1];
+                                const float rg = g_cpu_rvq_conf[(t_3d[cj - 1] >> 5) & 7];
+                                const float rsum = rvq_cb_T[(size_t)qa_c * 64 + (rv & 15)]
+                                                 + rvq_cb_T[(size_t)qa_c * 64 + 16 + ((rv >> 4) & 15)]
+                                                 + rvq_cb_T[(size_t)qa_c * 64 + 32 + ((rv >> 8) & 15)]
+                                                 + rvq_cb_T[(size_t)qa_c * 64 + 48 + ((rv >> 12) & 15)];
+                                sub_c = b62_T[(size_t)qa_c * 20 + ta_c] + rg * rsum;
+                            }
+                            if (code == 2 || code == 3) sub_c -= fs;
+                            hsp_steps.push_back({qa_c, ta_c, sub_c});
+                        }
                         if (code == 2 || code == 3) { ++n_fs; ++n_go; }
                         int32_t step_i = (code == 1) ? qs_step : ((code == 2) ? 2 : 4);
                         if (ci < step_i || cj == 1) break;
@@ -1727,13 +1793,99 @@ void fsw3_v2_traceback_batch_cpp(
                 } else if (state == 4) {
                     q_start = ci; t_start = cj - 1; ++alen;
                     bool keep_e = (packed & 0x08) != 0;
+                    if (hc && !hsp_steps.empty()) hsp_steps.back().dv -= (keep_e ? ge : go);
                     if (cj <= 1) break;
                     --cj; state = keep_e ? 4 : 0;
                 } else {
                     q_start = ci; t_start = cj - 1; ++alen;
                     bool keep_i = (packed & 0x10) != 0;
+                    if (hc && !hsp_steps.empty()) hsp_steps.back().dv -= (keep_i ? ge : go);
                     if (ci < qs_step) break;
                     ci -= qs_step; state = keep_i ? 5 : 0;
+                }
+            }
+            if (hc && !hsp_steps.empty()) {
+                // Exact symmetric bidirectional Laplace-EMA score-energy U-statistic MGF (i != j):
+                // removes homologous self-coincidence bias with zero thresholds & exact Q <-> T symmetry!
+                static constexpr double AA_BG[20] = {
+                    0.082557790212029011, 0.013809667007465849, 0.05463824808962154,  0.067247070559990796,
+                    0.038627039749064597, 0.070749521453165043, 0.02271590201942968,  0.059141397641435445,
+                    0.058040626509228609, 0.096567601235306638, 0.024116881259112287, 0.040628440791634211,
+                    0.047433205081428974, 0.039327528437583324, 0.055338736778140267, 0.066546581871472069,
+                    0.053637545705691576, 0.068648055387608861, 0.011007705734132898, 0.029220454476458359,
+                };
+                static constexpr double ALPHA = 17.969161926927114;
+                static constexpr double GAMMA = 0.94586928298854656;
+                static constexpr double LAM_REF = 0.91548740845250054;
+                const size_t M = hsp_steps.size();
+                std::vector<double> fwd(M), nf(M), wv(M, 0.0);
+                double sf = 0.0, snf = 0.0;
+                for (size_t i = 0; i < M; ++i) {
+                    const double d = (double)hsp_steps[M - 1 - i].dv;
+                    sf = GAMMA * sf + d; snf = GAMMA * snf + 1.0;
+                    fwd[i] = sf; nf[i] = snf;
+                }
+                double cq[20] = {}, ct[20] = {}, sw = 0.0, sw2 = 0.0;
+                double sb = 0.0, snb = 0.0;
+                for (size_t i = M; i-- > 0;) {
+                    const auto& stp = hsp_steps[M - 1 - i];
+                    const double d = (double)stp.dv;
+                    sb = GAMMA * sb + d; snb = GAMMA * snb + 1.0;
+                    const double sl = (fwd[i] + sb - d) / std::max(1.0, nf[i] + snb - 1.0);
+                    const double w = (sl > 0.0) ? (sl * sl) : 0.0;
+                    if (w > 0.0 && stp.qa < 20 && stp.ta < 20) {
+                        wv[i] = w; cq[stp.qa] += w; ct[stp.ta] += w;
+                        sw += w; sw2 += w * w;
+                    }
+                }
+                const double den_off = sw * sw - sw2;
+                if (sw > 0.0 && sw2 > 0.0 && den_off > 1e-12) {
+                    const double n_eff = (sw * sw) / sw2;
+                    const double inv_sw = 1.0 / sw;
+                    const double denom2 = (n_eff + ALPHA) * (n_eff + ALPHA);
+                    const double c_off = (n_eff * n_eff) / denom2;
+                    const double c_cr  = (n_eff * ALPHA) / denom2;
+                    const double c_bg  = (ALPHA * ALPHA) / denom2;
+                    auto eval_m = [&](int g) -> double {
+                        const double lam = 0.05 + (double)g * (1.75 / 43.0);
+                        double eg[400];
+                        for (int a = 0; a < 20; ++a)
+                            for (int b = 0; b < 20; ++b)
+                                eg[a * 20 + b] = std::exp(lam * (double)b62_T[a * 20 + b]);
+                        double m_all = 0.0, m_qbg = 0.0, m_bgt = 0.0, m_bg = 0.0, m_diag = 0.0;
+                        for (int a = 0; a < 20; ++a) {
+                            const double* ega = eg + a * 20;
+                            double s_t = 0.0, s_b = 0.0;
+                            for (int b = 0; b < 20; ++b) { s_t += ct[b] * ega[b]; s_b += AA_BG[b] * ega[b]; }
+                            m_all += cq[a] * s_t;
+                            m_qbg += (cq[a] * inv_sw) * s_b;
+                            m_bgt += AA_BG[a] * (s_t * inv_sw);
+                            m_bg  += AA_BG[a] * s_b;
+                        }
+                        for (size_t i = 0; i < M; ++i) {
+                            if (wv[i] <= 0.0) continue;
+                            const auto& stp = hsp_steps[M - 1 - i];
+                            m_diag += (wv[i] * wv[i]) * eg[(int)stp.qa * 20 + (int)stp.ta];
+                        }
+                        const double m_off = std::max(0.0, (m_all - m_diag) / den_off);
+                        return c_off * m_off + c_cr * (m_qbg + m_bgt) + c_bg * m_bg;
+                    };
+                    double lam_star = 1.80;
+                    if (eval_m(0) >= 1.0) {
+                        lam_star = 0.05;
+                    } else if (eval_m(43) >= 1.0) {
+                        int lo = 0, hi = 43;
+                        while (hi - lo > 1) {
+                            const int mid = (lo + hi) >> 1;
+                            if (eval_m(mid) >= 1.0) hi = mid; else lo = mid;
+                        }
+                        const double m_lo = eval_m(lo), m_hi = eval_m(hi);
+                        const double dm = m_hi - m_lo;
+                        const double l_lo = 0.05 + (double)lo * (1.75 / 43.0);
+                        const double l_hi = 0.05 + (double)hi * (1.75 / 43.0);
+                        lam_star = (dm > 1e-12) ? (l_lo + (1.0 - m_lo) / dm * (l_hi - l_lo)) : l_lo;
+                    }
+                    *hc = (float)std::min(1.0, std::max(0.05, lam_star / LAM_REF));
                 }
             }
             row[0] = q_start; row[1] = q_end; row[2] = t_start; row[3] = t_end;
@@ -1746,6 +1898,28 @@ void fsw3_v2_traceback_batch_cpp(
             }
         }
     });
+}
+
+void fsw3_v2_traceback_batch_cpp(
+    int32_t P,
+    const int32_t* pair_q_idx, const int32_t* pair_t_idx,
+    const int32_t* pair_q_off, const int32_t* pair_q_len,
+    const int64_t* q_offsets, const uint8_t* q_aa_flat, const uint8_t* q_3di_flat,
+    const float* q_alpha_flat, const float* q_bias_flat,
+    const int64_t* t_offsets, const uint8_t* t_aa_flat, const uint8_t* t_3di_flat,
+    const uint16_t* t_rvq_flat, const uint8_t* t_bias_flat,
+    const float* rvq_cb_T, const float* b62_T, const float* m3di,
+    float go, float ge, float fs, float stop_pen,
+    int32_t q_stride,
+    const int8_t* q_3di_prof_flat,
+    int32_t* out_tb
+) {
+    fsw3_v2_traceback_batch_hsp_cpp(
+        P, pair_q_idx, pair_t_idx, pair_q_off, pair_q_len,
+        q_offsets, q_aa_flat, q_3di_flat, q_alpha_flat, q_bias_flat,
+        t_offsets, t_aa_flat, t_3di_flat, t_rvq_flat, t_bias_flat,
+        rvq_cb_T, b62_T, m3di, go, ge, fs, stop_pen, q_stride, q_3di_prof_flat,
+        out_tb, nullptr);
 }
 
 // =============================================================================

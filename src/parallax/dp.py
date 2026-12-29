@@ -427,6 +427,7 @@ def _fsw3_tb_forward_range_numba(
 @njit(fastmath=False, cache=True)
 def fsw3_traceback_pair_numba(
     q_aa, q_3di, q_alpha, q_bias, t_aa, t_3di, t_rvq, t_bias_u8, rvq_cb, b62, m3di, go, ge, fs, stop_pen, q_stride=3, q_3di_prof=_EMPTY_PROF, rvq_lut=_ONES_8,
+    hsp_counts=np.empty(0, dtype=np.float32),
 ):
     Lq = q_aa.shape[0]; Lt = t_aa.shape[0]
     qs_step = 1 if q_stride == 1 else 3
@@ -475,6 +476,12 @@ def fsw3_traceback_pair_numba(
     ci, cj = bi, bj
     q_end = bi; t_end = bj - 1; q_start = bi; t_start = bj - 1
     alen = 0; n_ident = 0; n_mismatch = 0; n_gapopen = 0; n_fs = 0; state = 0
+    do_hc = hsp_counts.shape[0] >= 1
+    max_hsp = (min(Lq, Lt) + 1) if do_hc else 1
+    h_qa = np.empty(max_hsp, dtype=np.uint8)
+    h_ta = np.empty(max_hsp, dtype=np.uint8)
+    h_dv = np.empty(max_hsp, dtype=np.float32)
+    n_hsp = 0
     while ci >= 0 and cj >= 1:
         if not single:
             sup = ci // TB_SUPER
@@ -509,10 +516,27 @@ def fsw3_traceback_pair_numba(
                 break
             if code <= 3:
                 q_start = ci; t_start = cj - 1; alen += 1
-                if q_aa[ci] == t_aa[cj - 1] and q_aa[ci] < 20:
+                qa_c = int(q_aa[ci]); ta_c = int(t_aa[cj - 1])
+                if qa_c == ta_c and qa_c < 20:
                     n_ident += 1
                 else:
                     n_mismatch += 1
+                if do_hc and n_hsp < max_hsp:
+                    if qa_c == 20 or ta_c == 20:
+                        sub_c = np.float32(stop_pen)
+                    elif qa_c < 20 and ta_c < 20:
+                        rg = rvq_lut[(int(t_3di[cj - 1]) >> 5) & 7]
+                        rsum = (
+                            np.float32(rvq_cb[0, r0[cj - 1], qa_c]) + np.float32(rvq_cb[1, r1[cj - 1], qa_c])
+                            + np.float32(rvq_cb[2, r2[cj - 1], qa_c]) + np.float32(rvq_cb[3, r3[cj - 1], qa_c])
+                        )
+                        sub_c = np.float32(b62[ta_c, qa_c]) + np.float32(rg) * rsum
+                    else:
+                        sub_c = np.float32(0.0)
+                    if code == 2 or code == 3:
+                        sub_c = np.float32(sub_c - np.float32(fs))
+                    h_qa[n_hsp] = qa_c; h_ta[n_hsp] = ta_c; h_dv[n_hsp] = sub_c
+                    n_hsp += 1
                 if code == 2 or code == 3:
                     n_fs += 1; n_gapopen += 1
                 step_i = qs_step if code == 1 else (2 if code == 2 else 4)
@@ -526,15 +550,119 @@ def fsw3_traceback_pair_numba(
         elif state == 4:
             q_start = ci; t_start = cj - 1; alen += 1
             keep_e = (packed & 0x08) != 0
+            if do_hc and n_hsp > 0:
+                h_dv[n_hsp - 1] = np.float32(h_dv[n_hsp - 1] - np.float32(ge if keep_e else go))
             if cj <= 1:
                 break
             cj -= 1; state = 4 if keep_e else 0
         else:
             q_start = ci; t_start = cj - 1; alen += 1
             keep_i = (packed & 0x10) != 0
+            if do_hc and n_hsp > 0:
+                h_dv[n_hsp - 1] = np.float32(h_dv[n_hsp - 1] - np.float32(ge if keep_i else go))
             if ci < qs_step:
                 break
             ci -= qs_step; state = 5 if keep_i else 0
+    if do_hc:
+        hsp_counts[0] = np.float32(1.0)
+    if do_hc and n_hsp > 1:
+        ALPHA = 17.969161926927114
+        GAMMA = 0.94586928298854656
+        LAM_REF = 0.91548740845250054
+        fwd = np.empty(n_hsp, dtype=np.float64)
+        nf = np.empty(n_hsp, dtype=np.float64)
+        wv = np.zeros(n_hsp, dtype=np.float64)
+        sf = 0.0; snf = 0.0
+        for i_s in range(n_hsp):
+            d_s = float(h_dv[n_hsp - 1 - i_s])
+            sf = GAMMA * sf + d_s; snf = GAMMA * snf + 1.0
+            fwd[i_s] = sf; nf[i_s] = snf
+        cq = np.zeros(20, dtype=np.float64); ct = np.zeros(20, dtype=np.float64)
+        sw = 0.0; sw2 = 0.0
+        sb = 0.0; snb = 0.0
+        for i_s in range(n_hsp - 1, -1, -1):
+            idx_s = n_hsp - 1 - i_s
+            d_s = float(h_dv[idx_s])
+            sb = GAMMA * sb + d_s; snb = GAMMA * snb + 1.0
+            sl = (fwd[i_s] + sb - d_s) / max(1.0, nf[i_s] + snb - 1.0)
+            w_s = (sl * sl) if sl > 0.0 else 0.0
+            qa_s = int(h_qa[idx_s]); ta_s = int(h_ta[idx_s])
+            if w_s > 0.0 and qa_s < 20 and ta_s < 20:
+                wv[i_s] = w_s; cq[qa_s] += w_s; ct[ta_s] += w_s
+                sw += w_s; sw2 += w_s * w_s
+        den_off = sw * sw - sw2
+        if sw > 0.0 and sw2 > 0.0 and den_off > 1e-12:
+            aa_bg = np.array([
+                0.082557790212029011, 0.013809667007465849, 0.05463824808962154,  0.067247070559990796,
+                0.038627039749064597, 0.070749521453165043, 0.02271590201942968,  0.059141397641435445,
+                0.058040626509228609, 0.096567601235306638, 0.024116881259112287, 0.040628440791634211,
+                0.047433205081428974, 0.039327528437583324, 0.055338736778140267, 0.066546581871472069,
+                0.053637545705691576, 0.068648055387608861, 0.011007705734132898, 0.029220454476458359,
+            ], dtype=np.float64)
+            n_eff = (sw * sw) / sw2
+            inv_sw = 1.0 / sw
+            denom2 = (n_eff + ALPHA) * (n_eff + ALPHA)
+            c_off = (n_eff * n_eff) / denom2
+            c_cr = (n_eff * ALPHA) / denom2
+            c_bg = (ALPHA * ALPHA) / denom2
+            eg = np.empty((20, 20), dtype=np.float64)
+            m_grid = np.empty(44, dtype=np.float64)
+            for g_i in (0, 43):
+                lam = 0.05 + g_i * (1.75 / 43.0)
+                for a_s in range(20):
+                    for b_s in range(20):
+                        eg[a_s, b_s] = math.exp(lam * float(b62[a_s, b_s]))
+                m_all = 0.0; m_qbg = 0.0; m_bgt = 0.0; m_bg = 0.0; m_diag = 0.0
+                for a_s in range(20):
+                    s_t = 0.0; s_b = 0.0
+                    for b_s in range(20):
+                        s_t += ct[b_s] * eg[a_s, b_s]; s_b += aa_bg[b_s] * eg[a_s, b_s]
+                    m_all += cq[a_s] * s_t
+                    m_qbg += (cq[a_s] * inv_sw) * s_b
+                    m_bgt += aa_bg[a_s] * (s_t * inv_sw)
+                    m_bg += aa_bg[a_s] * s_b
+                for i_s in range(n_hsp):
+                    if wv[i_s] > 0.0:
+                        idx_s = n_hsp - 1 - i_s
+                        m_diag += (wv[i_s] * wv[i_s]) * eg[int(h_qa[idx_s]), int(h_ta[idx_s])]
+                m_off = max(0.0, (m_all - m_diag) / den_off)
+                m_grid[g_i] = c_off * m_off + c_cr * (m_qbg + m_bgt) + c_bg * m_bg
+            lam_star = 1.80
+            if m_grid[0] >= 1.0:
+                lam_star = 0.05
+            elif m_grid[43] >= 1.0:
+                lo_g = 0; hi_g = 43
+                while hi_g - lo_g > 1:
+                    mid_g = (lo_g + hi_g) >> 1
+                    lam = 0.05 + mid_g * (1.75 / 43.0)
+                    for a_s in range(20):
+                        for b_s in range(20):
+                            eg[a_s, b_s] = math.exp(lam * float(b62[a_s, b_s]))
+                    m_all = 0.0; m_qbg = 0.0; m_bgt = 0.0; m_bg = 0.0; m_diag = 0.0
+                    for a_s in range(20):
+                        s_t = 0.0; s_b = 0.0
+                        for b_s in range(20):
+                            s_t += ct[b_s] * eg[a_s, b_s]; s_b += aa_bg[b_s] * eg[a_s, b_s]
+                        m_all += cq[a_s] * s_t
+                        m_qbg += (cq[a_s] * inv_sw) * s_b
+                        m_bgt += aa_bg[a_s] * (s_t * inv_sw)
+                        m_bg += aa_bg[a_s] * s_b
+                    for i_s in range(n_hsp):
+                        if wv[i_s] > 0.0:
+                            idx_s = n_hsp - 1 - i_s
+                            m_diag += (wv[i_s] * wv[i_s]) * eg[int(h_qa[idx_s]), int(h_ta[idx_s])]
+                    m_off = max(0.0, (m_all - m_diag) / den_off)
+                    m_val = c_off * m_off + c_cr * (m_qbg + m_bgt) + c_bg * m_bg
+                    m_grid[mid_g] = m_val
+                    if m_val >= 1.0:
+                        hi_g = mid_g
+                    else:
+                        lo_g = mid_g
+                dm = m_grid[hi_g] - m_grid[lo_g]
+                l_lo = 0.05 + lo_g * (1.75 / 43.0)
+                l_hi = 0.05 + hi_g * (1.75 / 43.0)
+                lam_star = l_lo + (1.0 - m_grid[lo_g]) / dm * (l_hi - l_lo) if dm > 1e-12 else l_lo
+            hsp_counts[0] = np.float32(min(1.0, max(0.05, lam_star / LAM_REF)))
     return float(best), q_start, q_end, t_start, t_end, alen, n_ident, n_mismatch, n_gapopen, n_fs
 
 
@@ -605,6 +733,9 @@ if _cand is not None:
             ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_float,
             ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p,
         ]
+        if hasattr(_DUAL_LIB, "fsw3_v2_traceback_batch_hsp_cpp"):
+            _DUAL_LIB.fsw3_v2_traceback_batch_hsp_cpp.argtypes = _DUAL_LIB.fsw3_v2_traceback_batch_cpp.argtypes + [ctypes.c_void_p]
+            _DUAL_LIB.fsw3_v2_traceback_batch_hsp_cpp.restype = None
         _HAS_CPP_TB = True
         _HAS_CPP_FP32 = True
         if hasattr(_DUAL_LIB, "fsw3_trace_box_columns_batch_cpp"):
@@ -750,6 +881,12 @@ if _cand_cu is not None:
                     ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int32, ctypes.c_int64, ctypes.c_void_p, ctypes.c_void_p,
                 ]
                 _intervals.restype = ctypes.c_int
+            if hasattr(_CUDA_LIB, "parallax_cuda_fsw3_traceback_hsp_counts"):
+                _tb_hsp = _CUDA_LIB.parallax_cuda_fsw3_traceback_hsp_counts
+                _tb_hsp.argtypes = _CUDA_LIB.parallax_cuda_fsw3_traceback.argtypes + [
+                    ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                ]
+                _tb_hsp.restype = ctypes.c_int
             if hasattr(_CUDA_LIB, "parallax_cuda_fold_pairs"):
                 _fp_fn = _CUDA_LIB.parallax_cuda_fold_pairs
                 _fp_fn.argtypes = [ctypes.c_int64, ctypes.c_int, ctypes.c_int] + [ctypes.c_void_p] * 14 + [ctypes.c_double] * 6 + [ctypes.c_void_p] * 4
@@ -1622,16 +1759,48 @@ def fsw3_dual_score_batch_cuda(
                 out_j[sat] = sj_s
     return out_e, out_j
 
+@njit(parallel=True, fastmath=False, cache=True)
+def fsw3_traceback_batch_hsp_numba(
+    pair_q_idx, pair_t_idx, pair_q_off, pair_q_len,
+    q_offsets, q_aa_flat, q_3di_flat, q_alpha_flat, q_bias_flat,
+    t_offsets, t_aa_flat, t_3di_flat, t_rvq_flat, t_bias_flat, rvq_cb, b62, m3di,
+    go, ge, fs, stop_pen, q_stride=3, q_3di_prof_flat=_EMPTY_PROF, rvq_lut=_ONES_8,
+):
+    P = pair_q_idx.shape[0]
+    out = np.zeros((P, 9), dtype=np.int32)
+    hsp = np.ones((P, 1), dtype=np.float32)
+    has_tb = t_bias_flat.shape[0] == t_aa_flat.shape[0]
+    has_prof = q_3di_prof_flat.shape[0] == q_aa_flat.shape[0]
+    empty_tb = np.empty(0, dtype=np.uint8)
+    empty_pr = np.empty((0, 20), dtype=np.int8)
+    for k in prange(P):
+        qi = pair_q_idx[k]; ti = pair_t_idx[k]
+        qs = q_offsets[qi] + pair_q_off[k]; qe = qs + pair_q_len[k]
+        ts = t_offsets[ti]; te = t_offsets[ti + 1]
+        tb_s = t_bias_flat[ts:te] if has_tb else empty_tb
+        pr_s = q_3di_prof_flat[qs:qe] if has_prof else empty_pr
+        _, a_qs, a_qe, a_ts, a_te, alen, n_id, n_mm, n_go, n_fs = fsw3_traceback_pair_numba(
+            q_aa_flat[qs:qe], q_3di_flat[qs:qe], q_alpha_flat[qs:qe], q_bias_flat[qs:qe],
+            t_aa_flat[ts:te], t_3di_flat[ts:te], t_rvq_flat[ts:te], tb_s,
+            rvq_cb, b62, m3di, go, ge, fs, stop_pen, q_stride, pr_s, rvq_lut, hsp[k],
+        )
+        out[k, 0] = a_qs; out[k, 1] = a_qe; out[k, 2] = a_ts; out[k, 3] = a_te
+        out[k, 4] = alen; out[k, 5] = n_id; out[k, 6] = n_mm; out[k, 7] = n_go; out[k, 8] = n_fs
+    return out, hsp[:, 0]
+
+
 def fsw3_traceback_batch_fast(
     pair_q_idx, pair_t_idx, pair_q_off, pair_q_len,
     q_offsets, q_aa_flat, q_3di_flat, q_alpha_flat, q_bias_flat,
     t_offsets, t_aa_flat, t_3di_flat, t_rvq_flat, t_bias_flat, rvq_cb, b62, m3di,
     go, ge, fs, stop_pen, q_stride: int = 3, q_3di_prof_flat=None,
     q_tok_p3: dict | None = None, t_tok_p3: dict | None = None,
-) -> np.ndarray:
+    return_hsp_counts: bool = False,
+):
     P = len(pair_q_idx)
     if P == 0:
-        return np.zeros((0, 9), dtype=np.int32)
+        z = np.zeros((0, 9), dtype=np.int32)
+        return (z, np.ones(0, dtype=np.float32)) if return_hsp_counts else z
     if _DUAL_LIB is not None and _HAS_CPP_TB:
         rvq_T = np.ascontiguousarray(rvq_cb.reshape(64, 20).T, dtype=np.float32)
         b62_T = np.ascontiguousarray(b62.T, dtype=np.float32)
@@ -1670,19 +1839,40 @@ def fsw3_traceback_batch_fast(
                 int(q_stride), out_tb.ctypes.data,
             )
             return out_tb
-        _DUAL_LIB.fsw3_v2_traceback_batch_cpp(
-            int(P), pq.ctypes.data, pt.ctypes.data, po.ctypes.data, pl.ctypes.data,
-            q_offsets.ctypes.data, q_aa_flat.ctypes.data, q_3di_flat.ctypes.data,
-            q_alpha_flat.ctypes.data, q_bias_flat.ctypes.data,
-            t_offsets.ctypes.data, t_aa_flat.ctypes.data, t_3di_flat.ctypes.data,
-            t_rvq_flat.ctypes.data, tb_ptr,
-            rvq_T.ctypes.data, b62_T.ctypes.data, m3d_c.ctypes.data,
-            float(go), float(ge), float(fs), float(stop_pen), int(q_stride),
-            pr_ptr, out_tb.ctypes.data,
-        )
-        return out_tb
+        if return_hsp_counts and hasattr(_DUAL_LIB, "fsw3_v2_traceback_batch_hsp_cpp"):
+            out_hc = np.ones(P, dtype=np.float32)
+            _DUAL_LIB.fsw3_v2_traceback_batch_hsp_cpp(
+                int(P), pq.ctypes.data, pt.ctypes.data, po.ctypes.data, pl.ctypes.data,
+                q_offsets.ctypes.data, q_aa_flat.ctypes.data, q_3di_flat.ctypes.data,
+                q_alpha_flat.ctypes.data, q_bias_flat.ctypes.data,
+                t_offsets.ctypes.data, t_aa_flat.ctypes.data, t_3di_flat.ctypes.data,
+                t_rvq_flat.ctypes.data, tb_ptr,
+                rvq_T.ctypes.data, b62_T.ctypes.data, m3d_c.ctypes.data,
+                float(go), float(ge), float(fs), float(stop_pen), int(q_stride),
+                pr_ptr, out_tb.ctypes.data, out_hc.ctypes.data,
+            )
+            return out_tb, out_hc
+        if not return_hsp_counts:
+            _DUAL_LIB.fsw3_v2_traceback_batch_cpp(
+                int(P), pq.ctypes.data, pt.ctypes.data, po.ctypes.data, pl.ctypes.data,
+                q_offsets.ctypes.data, q_aa_flat.ctypes.data, q_3di_flat.ctypes.data,
+                q_alpha_flat.ctypes.data, q_bias_flat.ctypes.data,
+                t_offsets.ctypes.data, t_aa_flat.ctypes.data, t_3di_flat.ctypes.data,
+                t_rvq_flat.ctypes.data, tb_ptr,
+                rvq_T.ctypes.data, b62_T.ctypes.data, m3d_c.ctypes.data,
+                float(go), float(ge), float(fs), float(stop_pen), int(q_stride),
+                pr_ptr, out_tb.ctypes.data,
+            )
+            return out_tb
     tb_arr = t_bias_flat if (t_bias_flat is not None and len(t_bias_flat) == len(t_3di_flat)) else np.empty(0, dtype=np.uint8)
     pr_arr = q_3di_prof_flat if q_3di_prof_flat is not None else _EMPTY_PROF
+    if return_hsp_counts:
+        return fsw3_traceback_batch_hsp_numba(
+            pair_q_idx, pair_t_idx, pair_q_off, pair_q_len,
+            q_offsets, q_aa_flat, q_3di_flat, q_alpha_flat, q_bias_flat,
+            t_offsets, t_aa_flat, t_3di_flat, t_rvq_flat, tb_arr, rvq_cb, b62, m3di,
+            go, ge, fs, stop_pen, int(q_stride), pr_arr, _ACTIVE_RVQ_CONF_LUT,
+        )
     return fsw3_traceback_batch_numba(
         pair_q_idx, pair_t_idx, pair_q_off, pair_q_len,
         q_offsets, q_aa_flat, q_3di_flat, q_alpha_flat, q_bias_flat,
@@ -1774,11 +1964,17 @@ def fsw3_traceback_batch_cuda(
     q_gpu: dict, t_gpu: dict, t_offsets_cpu: np.ndarray, rvq_cb, b62, m3di,
     go, ge, fs, stop_pen, use_jnt: bool, q_stride: int = 3,
     witness: np.ndarray | None = None,
-) -> np.ndarray:
+    return_hsp_counts: bool = False,
+):
     import math
     P = len(pair_q_idx)
     if P == 0:
-        return np.zeros((0, 9), dtype=np.int32)
+        z = np.zeros((0, 9), dtype=np.int32)
+        return (z, np.ones(0, dtype=np.float32)) if return_hsp_counts else z
+    if return_hsp_counts:
+        return _trace_rows_cuda(pair_q_idx, pair_t_idx, pair_q_off, pair_q_len, q_gpu, t_gpu,
+                                t_offsets_cpu, rvq_cb, b62, m3di, go, ge, fs, stop_pen, use_jnt, q_stride,
+                                return_hsp_counts=True)
     if witness is not None:
         if not (q_stride == 1 and use_jnt and witness.shape == (P, 3) and witness.dtype == np.int32):
             raise ValueError('Unexpected path summary')
@@ -1801,7 +1997,8 @@ def _trace_rows_cuda(
     pair_q_idx, pair_t_idx, pair_q_off, pair_q_len,
     q_gpu: dict, t_gpu: dict, t_offsets_cpu: np.ndarray, rvq_cb, b62, m3di,
     go, ge, fs, stop_pen, use_jnt: bool, q_stride: int = 3,
-) -> np.ndarray:
+    return_hsp_counts: bool = False,
+):
     import math
     P = len(pair_q_idx)
     dev = q_gpu["q_aa"].device
@@ -1822,6 +2019,7 @@ def _trace_rows_cuda(
     cells = pl_np.astype(np.int64) * lt_np
 
     out_tb = np.zeros((P, 9), dtype=np.int32)
+    out_hc = np.ones(P, dtype=np.float32) if return_hsp_counts else None
     tb_ptr = t_gpu["t_bias"].data_ptr() if (t_gpu["t_bias"] is not None and t_gpu["t_bias"].numel() > 0) else 0
     qp_t = q_gpu.get("q_3di_prof")
     qp_ptr = qp_t.data_ptr() if (qp_t is not None and qp_t.numel() > 0) else 0
@@ -1835,7 +2033,7 @@ def _trace_rows_cuda(
     # A unit-step local path fits the two-word summary if both spans are at
     # most 4096. Other lengths and translated inputs retain the same tiled
     # pointer walk. Both walk the exact tie-broken path, not a score proxy.
-    eligible = (walk is not None and q_stride == 1 and ge >= 0 and stop_pen <= 0 and qp_ptr % 4 == 0)
+    eligible = (not return_hsp_counts and walk is not None and q_stride == 1 and ge >= 0 and stop_pen <= 0 and qp_ptr % 4 == 0)
     compact = (pl_np <= 4096) & ~cta_mask if eligible else np.zeros(P, dtype=bool)
     with _TokV2WaveRunner(q_gpu, t_gpu, dev, bool(use_jnt)) as tok_run:
       if tok_run.active:
@@ -1964,7 +2162,18 @@ def _trace_rows_cuda(
                       out_tb[w_ord_p] = host
               continue
 
-          if use_walk:
+          hc_g = None
+          if return_hsp_counts and hasattr(_CUDA_LIB, "parallax_cuda_fsw3_traceback_hsp_counts"):
+              bnd_buf = (torch.empty(1, dtype=torch.float32, device=dev) if use_cta else
+                         torch.empty((workers, max_lq, 2), dtype=torch.float32, device=dev))
+              ckpt_buf = torch.empty((workers, max_ckpts, max_lq, 2), dtype=torch.float32, device=dev)
+              bt_buf = torch.empty((workers, max_lq, s_chk_strips * 32), dtype=torch.uint8, device=dev)
+              step_arena = torch.empty(workers * (((max_lq * 10 + 15) // 16) * 16), dtype=torch.uint8, device=dev)
+              hc_g = torch.ones(Ps, dtype=torch.float32, device=dev)
+              buffers = (bnd_buf.data_ptr(), ckpt_buf.data_ptr(), bt_buf.data_ptr())
+              extra = (step_arena.data_ptr(), hc_g.data_ptr(), st_ptr, 0)
+              launch_trace = _CUDA_LIB.parallax_cuda_fsw3_traceback_hsp_counts
+          elif use_walk:
               scratch = torch.empty(workers * work_bytes, dtype=torch.uint8, device=dev)
               offsets = None
               buffers = (scratch.data_ptr(), 0, 0)
@@ -2023,7 +2232,7 @@ def _trace_rows_cuda(
           if rc != 0:
               raise RuntimeError(f"CUDA traceback kernel launch failed with error {rc}")
           if ord_g is not None and Ps == P:
-              if use_walk or intervals is not None:
+              if hc_g is None and (use_walk or intervals is not None):
                   if bool((out_g[:, 4] < 0).any().item()):
                       del scratch, offsets
                       raise RuntimeError("CUDA traceback scratch size mismatch")
@@ -2033,16 +2242,24 @@ def _trace_rows_cuda(
               out_uns = torch.empty((P, 9), dtype=torch.int32, device=dev)
               out_uns.scatter_(0, ord_g.unsqueeze(1).expand(-1, 9), out_g)
               out_tb = out_uns.cpu().numpy()
+              if hc_g is not None:
+                  hc_uns = torch.empty(P, dtype=torch.float32, device=dev)
+                  hc_uns.scatter_(0, ord_g, hc_g)
+                  out_hc = hc_uns.cpu().numpy()
+                  del hc_g, hc_uns, step_arena
           else:
               host = out_g.cpu().numpy()
-              if use_walk or intervals is not None:
+              if hc_g is None and (use_walk or intervals is not None):
                   del scratch, offsets
                   if (host[:, 4] < 0).any():
                       raise RuntimeError("CUDA traceback scratch size mismatch")
               else:
                   del bnd_buf, ckpt_buf, bt_buf
               out_tb[order] = host
-    return out_tb
+              if hc_g is not None:
+                  out_hc[order] = hc_g.cpu().numpy()
+                  del hc_g, step_arena
+    return (out_tb, out_hc) if return_hsp_counts else out_tb
 
 
 def fsw3_trace_box_columns_batch_fast(

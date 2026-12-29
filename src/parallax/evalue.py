@@ -1230,7 +1230,7 @@ def _solve_evo_two_sided_quad(
                     else:
                         lam_star = lam_grid[g - 1] + (-y0 / max(1e-15, y1 - y0)) * (lam_grid[g] - lam_grid[g - 1])
                     break
-        out[k] = lam0 * max(0.05, lam_star / lam_ref)
+        out[k] = lam0 * min(1.0, max(0.05, lam_star / lam_ref))
     return out
 
 
@@ -1277,31 +1277,56 @@ def _seq_rho_lags_nw(arr, start: int, length: int, step: int, K_max: int):
 def compute_symmetric_bartlett_tau_3di_pairs(
     pair_q_idx, pair_t_idx, pair_q_off, pair_q_len,
     q_offsets, q_3di_flat, t_offsets, t_3di_flat, is_protein: bool,
+    pair_ph_mask=np.empty(0, dtype=np.int32),
 ) -> np.ndarray:
-    """Exact symmetric pairwise Bartlett 3Di variance factor with Newey-West bandwidth."""
+    """Exact symmetric pairwise Bartlett 3Di variance factor mirroring host_arrays.cpp line-for-line."""
     P = pair_q_idx.shape[0]
     out = np.ones(P, dtype=np.float32)
     step = 1 if is_protein else 3
+    has_pm = pair_ph_mask.shape[0] == P
     for k in prange(P):
         si = int(pair_q_idx[k])
         ti = int(pair_t_idx[k])
         qs = int(q_offsets[si]) + int(pair_q_off[k])
-        Lq = int(pair_q_len[k])
+        raw_l = int(pair_q_len[k])
+        Lq = raw_l & 0x0FFFFFFF
         ts = int(t_offsets[ti])
         Lt = int(t_offsets[ti + 1]) - ts
         nq = (Lq + step - 1) // step if step > 1 else Lq
         n_min = min(nq, Lt)
         if n_min < 6:
             continue
-        # Automatic Newey-West / Andrews Bartlett lag bandwidth: floor(4 * (n / 100)^(2/9))
         K_bw = max(1, int(4.0 * ((float(n_min) / 100.0) ** (2.0 / 9.0))))
-        rq = _seq_rho_lags_nw(q_3di_flat, qs, Lq, step, K_bw)
         rt = _seq_rho_lags_nw(t_3di_flat, ts, Lt, 1, K_bw)
-        tau = 1.0
-        for lag in range(K_bw):
-            w = 1.0 - float(lag + 1) / float(K_bw + 1)
-            tau += 2.0 * w * rq[lag] * rt[lag]
-        out[k] = tau
+        if is_protein:
+            rq = _seq_rho_lags_nw(q_3di_flat, qs, Lq, 1, K_bw)
+            tau = 1.0
+            for lag in range(K_bw):
+                w = 1.0 - float(lag + 1) / float(K_bw + 1)
+                tau += 2.0 * w * (rq[lag] if rq[lag] > 0.0 else 0.0) * rt[lag]
+            out[k] = tau
+        else:
+            if has_pm:
+                pm = int(pair_ph_mask[k]) & 7
+            else:
+                pm = (raw_l >> 28) & 7
+            eff_mask = 1 if pm == 0 else pm
+            n_act = ((eff_mask & 1) != 0) + ((eff_mask & 2) != 0) + ((eff_mask & 4) != 0)
+            inv_act = (1.0 / float(n_act)) if n_act > 0 else 1.0
+            rq_avg = np.zeros(K_bw, dtype=np.float64)
+            for ph in range(3):
+                if (eff_mask & (1 << ph)) == 0 or Lq <= ph:
+                    continue
+                tmp_r = _seq_rho_lags_nw(q_3di_flat, qs + ph, Lq - ph, 3, K_bw)
+                for lag in range(K_bw):
+                    if tmp_r[lag] > 0.0:
+                        rq_avg[lag] += tmp_r[lag] * inv_act
+            tau = 1.0
+            inv_kp1 = 1.0 / float(K_bw + 1)
+            for lag in range(K_bw):
+                w = 1.0 - float(lag + 1) * inv_kp1
+                tau += 2.0 * w * rq_avg[lag] * rt[lag]
+            out[k] = tau
     return out
 
 
@@ -1398,12 +1423,16 @@ def _precompute_query_joint_mgf(
     uq_idx, uq_off, uq_len,
     q_offsets, q_aa_flat, q_3di_flat, q_prof_flat, q_bias_flat, has_prof: bool, has_tb: bool,
     m3di, aa_bg, bg3, al: float, inv_prof_scale: float, lam_grid, is_protein: bool,
+    q_alpha_flat=np.empty(0, dtype=np.float32),
+    uq_ph_out=np.empty(0, dtype=np.int32),
 ):
     UQ = uq_idx.shape[0]
     G = lam_grid.shape[0]
     PI_Q = np.zeros((UQ, 20), dtype=np.float64)
     E_Q3 = np.zeros((UQ, 20, G), dtype=np.float64)
     Q_OK = np.zeros(UQ, dtype=np.uint8)
+    has_q_alpha = q_alpha_flat.shape[0] == q_aa_flat.shape[0]
+    has_ph_out = uq_ph_out.shape[0] == UQ
     bg_3 = np.zeros((20, G), dtype=np.float64)
     for g in range(G):
         lg3 = al * lam_grid[g]
@@ -1426,7 +1455,26 @@ def _precompute_query_joint_mgf(
         qa_cnt = np.zeros(20, dtype=np.float64)
         e_q3 = np.zeros((20, G), dtype=np.float64)
         n_q = 0.0
-        for pos in range(0, Lq, step_p):
+        ph_mask = 1
+        n_ph = 1
+        if not is_protein:
+            ph_mask = 0
+            if has_q_alpha:
+                for ph in range(3):
+                    s_al = 0.0
+                    for pos_a in range(ph, Lq, 3):
+                        if int(q_aa_flat[qs + pos_a]) < 20:
+                            s_al += float(q_alpha_flat[qs + pos_a])
+                    if s_al > 0.0:
+                        ph_mask |= (1 << ph)
+            if ph_mask == 0:
+                ph_mask = 7
+            n_ph = ((ph_mask & 1) != 0) + ((ph_mask & 2) != 0) + ((ph_mask & 4) != 0)
+        if has_ph_out:
+            uq_ph_out[qi] = 0 if is_protein else ph_mask
+        for pos in range(0, Lq):
+            if not is_protein and ((ph_mask & (1 << (pos % 3))) == 0):
+                continue
             p = qs + pos
             qa_i = int(q_aa_flat[p])
             if qa_i >= 20:
@@ -1457,8 +1505,9 @@ def _precompute_query_joint_mgf(
                         e_q3[c, g] += math.exp(v)
         if n_q <= 0.0:
             continue
-        sq = math.sqrt(max(1.0, n_q))
-        bq = sq / (n_q + sq)
+        l_eff_q = n_q if is_protein else (n_q / float(n_ph))
+        sq = math.sqrt(max(1.0, l_eff_q))
+        bq = sq / (l_eff_q + sq)
         inv_n = (1.0 - bq) / n_q
         for a in range(20):
             PI_Q[qi, a] = (1.0 - bq) * (qa_cnt[a] / n_q) + bq * float(aa_bg[a])
@@ -1676,6 +1725,7 @@ def prescreen_evo_mgf_survivors(
     return surv.astype(bool)
 
 
+
 def solve_yu_altschul_batch_fast(
     pair_q_idx, pair_t_idx, pair_q_off, pair_q_len,
     q_offsets, q_aa_flat, t_offsets, t_aa_flat, t_rvq_flat,
@@ -1855,18 +1905,22 @@ def solve_joint_product_mgf_ya_fast(
         uniq_t64, t_offsets, t_aa_flat, t_3di_flat, trvq_arr, tb_arr,
         rcb_arr, b62_f64, bg64, bg3, al, _LAM_GRID_JNT, _ACTIVE_MGF_RVQ_LUT,
     )
+    qa_f32 = np.ascontiguousarray(q_alpha_flat, dtype=np.float32) if q_alpha_flat is not None else np.empty(0, dtype=np.float32)
+    uq_ph = np.zeros(len(uq_idx), dtype=np.int32)
     PI_Q, E_Q3, Q_OK = _precompute_query_joint_mgf(
         uq_idx, uq_off, uq_len,
         q_offsets, q_aa_flat, q_3di_flat, qp_arr, q_bias_flat, has_prof, has_tb,
         m3_f64, bg64, bg3, al, float(1.0 / PROF_3DI_SCALE), _LAM_GRID_JNT, bool(is_protein),
+        qa_f32, uq_ph,
     )
     y3 = _solve_joint_two_sided_quad_factored(
         inv_q64, inv_t64, PI_Q, E_Q3, Q_OK,
         E_Ta, P_T3, _LAM_GRID_JNT, lam_ref,
     )
+    pair_pm = np.empty(0, dtype=np.int32) if is_protein else np.ascontiguousarray(uq_ph[inv_q64], dtype=np.int32)
     tau3 = compute_symmetric_bartlett_tau_3di_pairs(
         pair_q_idx, pair_t_idx, pair_q_off, pair_q_len,
-        q_offsets, q_3di_flat, t_offsets, t_3di_flat, bool(is_protein),
+        q_offsets, q_3di_flat, t_offsets, t_3di_flat, bool(is_protein), pair_pm,
     )
     return (np.minimum(1.0, y3) / np.sqrt(np.maximum(1.0, tau3))).astype(np.float32)
 

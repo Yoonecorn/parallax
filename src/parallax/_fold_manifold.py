@@ -826,7 +826,8 @@ class UniversalFoldManifold:
                         send(target_lengths, np.int64), wq, valid, wt,
                         send(confidence, np.float64) if confidence is not None else None,
                         w_sub, v_sub, sub_len, sub_cf, q_off, p_off)
-                dots = torch.empty(n+extra, dtype=torch.float32, device=dev)
+                n_fr = 1 if wq.ndim == 2 else 3
+                dots = torch.empty(n * n_fr + extra, dtype=torch.float32, device=dev)
                 frames = torch.empty(n, dtype=torch.uint8, device=dev)
                 b = torch.empty(n, dtype=torch.float64, device=dev)
             except torch.cuda.OutOfMemoryError:
@@ -1208,8 +1209,8 @@ class UniversalFoldManifold:
         if scores is not None:
             tg = blk.get_target_fold_gate(c_cal) if getattr(blk, 'has_tok_store', False) else None
             return (scores * tg[pair_t]) if tg is not None else scores
-        cos_all = np.empty(P, dtype=np.float32)
-        best_f = np.zeros(P, dtype=np.int32)
+        cos3_all = np.empty((P, 3), dtype=np.float32)
+        val3_all = np.empty((P, 3), dtype=bool)
         P_CHUNK = 65536
         for ps in range(0, P, P_CHUNK):
             pe = min(P, ps + P_CHUNK)
@@ -1219,21 +1220,22 @@ class UniversalFoldManifold:
             val_p = valid.index_select(0, pw_t)
             wt_p = wt_u.index_select(0, inv_t)
             cos3 = (wq_p * wt_p.unsqueeze(1)).sum(dim=2)
-            cos3 = torch.where(val_p, torch.clamp(cos3, -1.0, 1.0), torch.full_like(cos3, -2.0))
-            mv, mf = cos3.max(dim=1)
-            cos_all[ps:pe] = torch.where(mv > -1.5, mv, torch.zeros_like(mv)).cpu().numpy()
-            best_f[ps:pe] = mf.cpu().numpy().astype(np.int32)
+            cos3 = torch.where(val_p, torch.clamp(cos3, -1.0, 1.0), torch.zeros_like(cos3))
+            cos3_all[ps:pe] = cos3.cpu().numpy()
+            val3_all[ps:pe] = val_p.cpu().numpy()
 
         ql = np.maximum(1.0, pair_win_nt_len.astype(np.float64) / 3.0)
         tl = np.maximum(1.0, (t_offsets[pair_t + 1] - t_offsets[pair_t]).astype(np.float64))
         rho = np.sqrt(np.minimum(ql, tl) / np.maximum(ql, tl))
+        z3 = (cos3_all.astype(np.float64) - self.mu_rev_cos) / max(1e-8, self.sigma_rev)
+        raw3 = np.where(val3_all, student_t_neg_log_surv2(z3.reshape(-1), self.nu_mle).reshape(P, 3), 0.0)
         if win_frame_conf is not None and len(win_frame_conf) == W:
-            c_win_best = np.asarray(win_frame_conf[pair_wid, best_f], dtype=np.float64)
-            c_win_best = np.where(np.isfinite(c_win_best), c_win_best, 0.0)
-            phi = np.minimum(1.0, np.maximum(0.0, c_win_best) / max(0.1, float(c_cal)))
-            rho = rho * phi
-        z = (cos_all.astype(np.float64) - self.mu_rev_cos) / max(1e-8, self.sigma_rev)
-        b_bx = rho * student_t_neg_log_surv2(z, self.nu_mle)
+            c3 = np.asarray(win_frame_conf[pair_wid], dtype=np.float64)
+            c3 = np.where(np.isfinite(c3), c3, 0.0)
+            phi3 = np.minimum(1.0, np.maximum(0.0, c3) / max(0.1, float(c_cal)))
+            b_bx = rho * np.max(phi3 * raw3, axis=1)
+        else:
+            b_bx = rho * np.max(raw3, axis=1)
         tg = blk.get_target_fold_gate(c_cal) if getattr(blk, 'has_tok_store', False) else None
         return (b_bx * tg[pair_t]) if tg is not None else b_bx
 

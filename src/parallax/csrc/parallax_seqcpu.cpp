@@ -41,7 +41,7 @@ using i64 = int64_t;
 
 #include "aa_dependence.hpp"
 
-struct Aligned { int i; u8 a; };
+struct Aligned { int i; u8 a; float dv = 0.0f; };
 using Path = std::vector<Aligned>;
 
 
@@ -213,7 +213,7 @@ static inline bool cpu_supports_avx2_runtime() {
 #endif
 }
 
-extern "C" int32_t parallax_seqcpu_abi_version() { return 12; }
+extern "C" int32_t parallax_seqcpu_abi_version() { return 13; }
 extern "C" int32_t parallax_seqcpu_has_avx2() { return cpu_supports_avx2_runtime() ? 1 : 0; }
 
 // =============================================================================
@@ -1064,7 +1064,7 @@ static bool follow_band_path(const u8* q, const u8* t, const BandRows& scores, i
         else if (step == 3 && i - 4 >= lo && get(i - 4, j - 1) + sub - fs == v) jump = 4;
         if (jump) {
             ++dst[4];
-            if (matched) matched->push_back({i, t[j]});
+            if (matched) matched->push_back({i, t[j], (float)v});
             if (q[i] < 20 && q[i] == t[j]) ++dst[5]; else ++dst[6];
             if (jump != step) ++dst[8];
             i -= jump; --j;
@@ -1653,6 +1653,7 @@ struct TraceOne {
             run_row_range(tile_lo, std::min(i_hi, tile_lo + tile_rows - 1), true, dm_b, dm_i, dm_j);
         }
 
+        i32 v_cur = best;
         while (ci >= i_lo && cj >= 0) {
             if (n_tiles > 1 && ci < tile_lo) {
                 cur_tile = (ci - i_lo) / tile_rows;
@@ -1672,7 +1673,9 @@ struct TraceOne {
                 if (hc <= 3) {
                     q_start = ci; t_start = cj; alen++;
                     const u8 qa_c = q[ci], ta_c = t[cj];
-                    if (matched) matched->push_back({ci, ta_c});
+                    if (matched) matched->push_back({ci, ta_c, (float)v_cur});
+                    const int sub_c = (qa_c < 20 && ta_c < 20) ? (int)B62_I8[qa_c][ta_c] : ((qa_c == 20 || ta_c == 20) ? stop_pen : -1);
+                    v_cur -= sub_c - ((hc >= 2) ? fs : 0);
                     if (qa_c < 20 && ta_c < 20 && qa_c == ta_c) n_id++;
                     else n_mis++;
                     if (hc == 2) { n_fs++; ci -= 2; }
@@ -1684,11 +1687,13 @@ struct TraceOne {
             } else if (mode == 1) {
                 q_start = ci; t_start = cj; alen++;
                 const bool ext = ((code >> 3) & 1u) != 0;
+                v_cur += ext ? ge : go;
                 cj -= 1;
                 if (!ext) mode = 0;
             } else {
                 q_start = ci; t_start = cj; alen++;
                 const bool ext = ((code >> 4) & 1u) != 0;
+                v_cur += ext ? ge : go;
                 ci -= step;
                 if (!ext) mode = 0;
             }
@@ -2171,7 +2176,7 @@ extern "C" void fast_cpu_b62_mgf_two_sided(
                     }
                 }
             }
-            out[k] = (float)(lam0 * std::max(0.05, lam_star / lam_ref));
+            out[k] = (float)(lam0 * std::min(1.0, std::max(0.05, lam_star / lam_ref)));
         }
     }
 }
@@ -3516,30 +3521,10 @@ struct PosteriorColumn {
 // targets in the database. The affinity is the squared Bhattacharyya
 // coefficient of two Poisson count laws. Work relative to the closest
 // available length, even when the source is much longer than all targets.
-extern "C" void fast_cpu_length_normalizer(i64 n, const i64* lengths, const i64* counts,
-                                             i64 m, const i64* query, double* out) {
-    i64 total = 0;
-    std::vector<double> root(n);
-    for (i64 j = 0; j < n; ++j) {
-        total += counts[j];
-        root[j] = std::sqrt((double)lengths[j]);
-    }
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static)
-#endif
-    for (i64 i = 0; i < m; ++i) {
-        const double r = std::sqrt((double)query[i]);
-        auto next = std::lower_bound(root.begin(), root.end(), r);
-        double gap = next == root.end() ? INFINITY : *next - r;
-        if (next != root.begin()) gap = std::min(gap, r - *(next-1));
-        const double shift = gap * gap;
-        double sum = 0.;
-        for (i64 j = 0; j < n; ++j) {
-            const double d = r - root[j];
-            sum += counts[j] * std::exp(shift - d*d);
-        }
-        out[i] = shift + std::log(total / sum);
-    }
+// Pair-intrinsic length affinity uses exp(-d*d) directly with zero DB-empirical
+// pooling, so bitscores remain strictly invariant to unrelated database targets.
+extern "C" void fast_cpu_length_normalizer(i64, const i64*, const i64*, i64 m, const i64*, double* out) {
+    if (m > 0 && out) std::fill_n(out, m, 0.0);
 }
 
 // If an HSP occupies w of n sites, there are n-w+1 possible left offsets.
@@ -3656,7 +3641,7 @@ struct ColumnVote : ResidueVotes {
 extern "C" void fast_cpu_peer_delta(i64 ns, const i64* starts, const i32* pt, const i32* qp, const i32* tp,
                                     const i64* qo, const u8* qa, int stride, const i64* to, const u8* ta,
                                     int band, int go, int ge, int fs, int stop_pen, const double* model,
-                                    const double* excess, double* result, const double* norm, double* update,
+                                    const double* excess, double* result, const double*, double* update,
                                     const i32* hits, const i64* starts_data, const u8* packed,
                                     const i32* bands = nullptr) {
     const double* root = model;
@@ -3737,7 +3722,7 @@ extern "C" void fast_cpu_peer_delta(i64 ns, const i64* starts, const i32* pt, co
                 for (i64 j : donors) {
                     if (j == k) continue;
                     const double d = length - std::sqrt((double)(to[pt[j] + 1] - to[pt[j]]));
-                    const double z = dose[j-first] * std::exp(norm[j] - d*d);
+                    const double z = dose[j-first] * std::exp(-d * d);
                     a += z;
                     c += z * placements[id].predict(placements[j-first]);
                     b += dose[j-first];
@@ -3972,12 +3957,121 @@ extern "C" void fast_cpu_sw_b62_reflected_stop(i64 n, const i32* pq, const i32* 
 // only for the amino acids that supplied substitution scores, not for other
 // phases or unaligned flanking repeats. Use paired columns from the actual
 // bounded traceback, not a second heuristic selection of frame or region.
-extern "C" void fast_cpu_local_alignment(i64 n, const i32* pq, const i32* pt, const i32* qp, const i32* tp,
-                                         const i64* qo, const u8* qa, int stride, const i64* to, const u8* ta,
-                                         int band, int go, int ge, int fs, int stop_pen, float* scores,
-                                         double* dependence, i32* offset, i32* span, i32* alignments,
-                                         i64* starts_data, u8* packed,
-                                         const i32* bands = nullptr) {
+// Exact C-infinity smooth Karlin-Altschul MGF ratio over the alignment's OWN
+// traced aligned residue counts (cq[0..19], ct[0..19]), Dirichlet-regularized
+// with derived Shannon effective alphabet size alpha = exp(H(pi0)) (~= 17.9692).
+static float solve_aligned_hsp_mgf_ratio(
+    const Path& path, const u8* q_seq,
+    const double* E, const double* aa_bg, double alpha,
+    const double* lam_grid, int G, double lam_ref
+) {
+    const size_t M = path.size();
+    if (M == 0 || G <= 0) return 1.0f;
+    // Exact symmetric bidirectional Laplace-EMA score-slope weighting along the
+    // engine's own traced alignment (scale = derived Shannon alpha = exp(H(pi0))):
+    // zero thresholds, zero pre-screens, exact Q <-> T & forward <-> reverse symmetry!
+    const double gamma = std::exp(-1.0 / alpha);
+    std::vector<double> dv(M), fwd(M), nf(M);
+    double prev_v = 0.0, sf = 0.0, snf = 0.0;
+    for (size_t k = 0; k < M; ++k) {
+        const double vk = (double)path[M - 1 - k].dv;
+        const double d = vk - prev_v;
+        prev_v = vk;
+        dv[k] = d;
+        sf = gamma * sf + d;
+        snf = gamma * snf + 1.0;
+        fwd[k] = sf;
+        nf[k] = snf;
+    }
+    double cq[20] = {}, ct[20] = {};
+    double sw = 0.0, sw2 = 0.0;
+    std::vector<double> wv(M, 0.0);
+    double sb = 0.0, snb = 0.0;
+    for (size_t k = M; k-- > 0;) {
+        sb = gamma * sb + dv[k];
+        snb = gamma * snb + 1.0;
+        const double slope = (fwd[k] + sb - dv[k]) / std::max(1.0, nf[k] + snb - 1.0);
+        const double w = (slope > 0.0) ? (slope * slope) : 0.0;
+        if (w <= 0.0) continue;
+        const auto& stp = path[M - 1 - k];
+        const u8 qa = q_seq[stp.i], ta = stp.a;
+        if (qa < 20 && ta < 20) {
+            wv[k] = w;
+            cq[qa] += w; ct[ta] += w;
+            sw += w; sw2 += w * w;
+        }
+    }
+    const double den_off = sw * sw - sw2;
+    if (sw <= 0.0 || sw2 <= 0.0 || den_off <= 1e-12) return 1.0f;
+    // Exact U-statistic off-diagonal Karlin-Altschul MGF (i != j): removes homologous self-coincidence bias!
+    const double n_eff = (sw * sw) / sw2;
+    const double inv_sw = 1.0 / sw;
+    const double denom2 = (n_eff + alpha) * (n_eff + alpha);
+    const double c_off = (n_eff * n_eff) / denom2;
+    const double c_cr  = (n_eff * alpha) / denom2;
+    const double c_bg  = (alpha * alpha) / denom2;
+    auto eval_m = [&](int g) -> double {
+        const double* eg = E + (size_t)g * 400;
+        double m_all = 0.0, m_qbg = 0.0, m_bgt = 0.0, m_bg = 0.0, m_diag = 0.0;
+        for (int a = 0; a < 20; ++a) {
+            const double* ega = eg + a * 20;
+            double s_t = 0.0, s_b = 0.0;
+            for (int b = 0; b < 20; ++b) { s_t += ct[b] * ega[b]; s_b += aa_bg[b] * ega[b]; }
+            m_all += cq[a] * s_t;
+            m_qbg += (cq[a] * inv_sw) * s_b;
+            m_bgt += aa_bg[a] * (s_t * inv_sw);
+            m_bg  += aa_bg[a] * s_b;
+        }
+        for (size_t k = 0; k < M; ++k) {
+            if (wv[k] <= 0.0) continue;
+            const auto& stp = path[M - 1 - k];
+            m_diag += (wv[k] * wv[k]) * eg[(int)q_seq[stp.i] * 20 + (int)stp.a];
+        }
+        const double m_off = std::max(0.0, (m_all - m_diag) / den_off);
+        return c_off * m_off + c_cr * (m_qbg + m_bgt) + c_bg * m_bg;
+    };
+    double lam_star = lam_grid[G - 1];
+    if (eval_m(0) >= 1.0) {
+        lam_star = lam_grid[0];
+    } else if (eval_m(G - 1) >= 1.0) {
+        int lo = 0, hi = G - 1;
+        while (hi - lo > 1) {
+            const int mid = (lo + hi) >> 1;
+            if (eval_m(mid) >= 1.0) hi = mid; else lo = mid;
+        }
+        const double ml = eval_m(lo), mh = eval_m(hi);
+        const double denom = mh - ml;
+        const double frac = (denom > 1e-12) ? ((1.0 - ml) / denom) : 0.0;
+        lam_star = lam_grid[lo] + frac * (lam_grid[hi] - lam_grid[lo]);
+    }
+    return (float)std::min(1.0, std::max(0.05, lam_star / lam_ref));
+}
+
+extern "C" void fast_cpu_local_alignment_mgf(i64 n, const i32* pq, const i32* pt, const i32* qp, const i32* tp,
+                                             const i64* qo, const u8* qa, int stride, const i64* to, const u8* ta,
+                                             int band, int go, int ge, int fs, int stop_pen, float* scores,
+                                             double* dependence, i32* offset, i32* span, i32* alignments,
+                                             i64* starts_data, u8* packed,
+                                             const i32* bands,
+                                             const double* b62, const double* aa_bg,
+                                             const double* lam_grid, int G, double lam_ref,
+                                             float* mgf_ratio_out) {
+    const bool do_mgf = (mgf_ratio_out != nullptr && b62 != nullptr && aa_bg != nullptr && lam_grid != nullptr && G > 0 && lam_ref > 0.0);
+    double alpha = 18.0;
+    std::vector<double> E_tab;
+    if (do_mgf) {
+        double ent = 0.0;
+        for (int a = 0; a < 20; ++a) if (aa_bg[a] > 0.0) ent -= aa_bg[a] * std::log(aa_bg[a]);
+        alpha = std::exp(ent);
+        E_tab.resize((size_t)G * 400);
+        for (int g = 0; g < G; ++g) {
+            const double lg = lam_grid[g];
+            double* eg = E_tab.data() + (size_t)g * 400;
+            for (int a = 0; a < 20; ++a)
+                for (int b = 0; b < 20; ++b)
+                    eg[a * 20 + b] = std::exp(lg * b62[a * 20 + b]);
+        }
+    }
     // The dependence estimate belongs to a raw interval of the input,
     // not to any one target's alignment. Record the phase counts during
     // traceback; share identical intervals only within this query.
@@ -4006,6 +4100,7 @@ extern "C" void fast_cpu_local_alignment(i64 n, const i32* pq, const i32* pt, co
             scores[k] = dst[9] * 0.34657359027997264f;
             const int step = stride;
             for (auto p : path) ++phases[k].used[(p.i - dst[0]) % step];
+            if (do_mgf) mgf_ratio_out[k] = solve_aligned_hsp_mgf_ratio(path, qa + qo[s], E_tab.data(), aa_bg, alpha, lam_grid, G, lam_ref);
         }
     }
     std::vector<i64> starts;
@@ -4046,6 +4141,18 @@ extern "C" void fast_cpu_local_alignment(i64 n, const i32* pq, const i32* pt, co
             }
         }
     }
+}
+
+extern "C" void fast_cpu_local_alignment(i64 n, const i32* pq, const i32* pt, const i32* qp, const i32* tp,
+                                         const i64* qo, const u8* qa, int stride, const i64* to, const u8* ta,
+                                         int band, int go, int ge, int fs, int stop_pen, float* scores,
+                                         double* dependence, i32* offset, i32* span, i32* alignments,
+                                         i64* starts_data, u8* packed,
+                                         const i32* bands = nullptr) {
+    fast_cpu_local_alignment_mgf(
+        n, pq, pt, qp, tp, qo, qa, stride, to, ta, band, go, ge, fs, stop_pen,
+        scores, dependence, offset, span, alignments, starts_data, packed, bands,
+        nullptr, nullptr, nullptr, 0, 0.0, nullptr);
 }
 
 // Both inputs are packed in descending score and canonical target order.
@@ -4470,7 +4577,7 @@ static double transfer_evidence(double l, double r, double u, double v) {
 extern "C" void fast_cpu_interval_likelihood(
     i64 n, const i32* pq, const i32* qi, const i32* lengths, const i32* aligned,
     const i64* raw, const i64* left, int stride, const double* h, i64 nh,
-    const double* scales, double rate, const double* transfer, const double* profile,
+    const double*, double rate, const double* transfer, const double* profile,
     double* out) {
     const auto end = [=](i64 k) { return k >= 0 && k < nh ? h[k] : 0.; };
     const double slope = std::tanh(rate / 2);
@@ -4494,7 +4601,7 @@ extern "C" void fast_cpu_interval_likelihood(
         const double choices = std::sqrt((m-ql)*(m-qr)*(l-tl)*(l-tr));
         const double joint = std::sqrt(choices*a*b) * slope * std::exp((-rate/2) * drift);
         const double d = std::sqrt(m) - std::sqrt(l);
-        const double full = joint * std::exp(scales[qi[i]] - d*d);
+        const double full = joint * std::exp(-d * d);
         const double direct = 1 + b + a + full;
         const double linked = t[0]*(1+b) + a*t[1] + full;
         // Prior odds of residue transfer are the geometric mean of the two

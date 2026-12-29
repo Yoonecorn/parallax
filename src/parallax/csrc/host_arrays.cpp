@@ -18,7 +18,7 @@ using i8 = int8_t;
 using i32 = int32_t;
 using i64 = int64_t;
 
-extern "C" i32 parallax_arrays_abi_version() { return 9; }
+extern "C" i32 parallax_arrays_abi_version() { return 10; }
 
 extern "C" void two_strand(i64 n, const u8* dna, const u8* map, const u8* complement,
                            const u8* c2aa, int unknown, u8* fc, u8* fa, u8* rc, u8* ra) {
@@ -469,7 +469,7 @@ extern "C" void evo_mgf_two_sided_cpp(
                 prev_m = s;
             }
         }
-        out[k] = (float)(lam0 * max(0.05, lam_star / lam_ref));
+        out[k] = (float)(lam0 * min(1.0, max(0.05, lam_star / lam_ref)));
     }
 }
 

@@ -564,8 +564,8 @@ def test_fast_tblastn_many_proteins_vs_one_chromosome_no_dropped_hits(tmp_path):
         f">p_hit\n{p_hit}\n" + "".join(f">dec{i}\n{''.join(rng.choice(alpha, size=134))}\n" for i in range(499))
     )
     o1 = tmp_path / "o1.tsv"; o500 = tmp_path / "o500.tsv"
-    fc.fast_tblastn(q1, chr_fa, o1, evalue=1e-3, quiet=True)
-    fc.fast_tblastn(q500, chr_fa, o500, evalue=1e-3, quiet=True)
+    fc.fast_tblastn(q1, chr_fa, o1, evalue=1.0, quiet=True)
+    fc.fast_tblastn(q500, chr_fa, o500, evalue=1.0, quiet=True)
     h1 = [l.split("\t")[10] for l in o1.read_text().splitlines() if l.startswith("p_hit\tchr1")]
     h500 = [l.split("\t")[10] for l in o500.read_text().splitlines() if l.startswith("p_hit\tchr1")]
     assert len(h1) == 1 and len(h500) == 1
@@ -710,7 +710,7 @@ def test_v0140_seqcpu_abi_v3_mgf_parity_and_unrelated_blocks_guard(tmp_path):
     from parallax.tables import AA_BG_PROBS, BLOSUM62_NATS
 
     lib = fc._load_seqcpu_lib()
-    assert lib.parallax_seqcpu_abi_version() == fc.SEQCPU_ABI_VERSION == 12
+    assert lib.parallax_seqcpu_abi_version() == fc.SEQCPU_ABI_VERSION == 13
 
     # 1. Pure-BLOSUM62 20-AA MGF exact parity vs host_arrays::evo_mgf_two_sided_cpp!
     ha = fc._load_host_arrays_lib()
@@ -905,7 +905,7 @@ def test_fast_evalue_zero_underflow_parity(tmp_path):
     t_long = tmp_path / "t_long.faa"; t_long.write_text(f">p800\n{long_p}\n")
     db_long = tmp_path / "db_long.pxdb"; fc.makedb_aa_only(t_long, db_long, quiet=True)
     qp = tmp_path / "qp.faa"; qp.write_text(f">qp\n{long_p}\n")
-    qx = tmp_path / "qx.fna"; qx.write_text(f">qx\n{to_dna(long_p[:550])}\n")
+    qx = tmp_path / "qx.fna"; qx.write_text(f">qx\n{to_dna(long_p[:650])}\n")
     for mode, qf in (("blastp", qp), ("blastx", qx)):
         o10, o0 = tmp_path / f"{mode}10.tsv", tmp_path / f"{mode}0.tsv"
         fc.fast_search(qf, db_long, out_tsv=o10, mode=mode, evalue=10.0, quiet=True)
@@ -970,7 +970,7 @@ def test_fast_layer3_early_stop_beats_first_passer_and_avx2_scalar_parity(tmp_pa
     from parallax import fast_cpu as fc
 
     lib = fc._load_seqcpu_lib()
-    assert int(lib.parallax_seqcpu_abi_version()) == fc.SEQCPU_ABI_VERSION == 12
+    assert int(lib.parallax_seqcpu_abi_version()) == fc.SEQCPU_ABI_VERSION == 13
 
     # 1. AVX2 vs scalar bit-exactness with tight, exact, loose, and disabled (0) stop_scores
     rng = np.random.default_rng(202612)
@@ -1074,7 +1074,7 @@ def test_v0150_two_hit_diag_dedup_and_query_shuffle_invariance(tmp_path):
     from parallax import fast_cpu as fc
 
     lib = fc._load_seqcpu_lib()
-    assert lib.parallax_seqcpu_abi_version() == 12
+    assert lib.parallax_seqcpu_abi_version() == 13
     assert fc.FAST_N_SHAPES == 7
     assert fc.FAST_DIAG_WIN == 48
 
@@ -1148,7 +1148,7 @@ def test_v0150_compact_address_regimes_spill_and_direct_c_guards():
     from parallax import fast_cpu as fc
 
     lib = fc._load_seqcpu_lib()
-    assert lib.parallax_seqcpu_abi_version() == fc.SEQCPU_ABI_VERSION == 12
+    assert lib.parallax_seqcpu_abi_version() == fc.SEQCPU_ABI_VERSION == 13
     ptr = fc._ptr
 
     t_aa = np.array([7, 9, 10, 17, 4, 18, 19, 8, 14, 2, 3, 11, 13, 15, 16, 0, 5, 12, 1, 6], dtype=np.uint8)

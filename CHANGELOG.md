@@ -1,5 +1,14 @@
 # Changelog
 
+## [1.3.2] - 2026-12-28
+
+### Fixed & Improved (ABI v22 / arrays v10 / seqcpu v13)
+- **Unified C1-Smooth Aligned-HSP U-Statistic Evolutionary MGF (Pre-Truncation):** Capped evolutionary Karlin-Altschul MGF ratio at 1.0 across all CPU/CUDA/Numba engines and replaced sequence-wide scaling with a single bidirectional Laplace-EMA score-energy off-diagonal ($i \neq j$) U-statistic MGF at derived Shannon scale $\alpha = e^{H(\pi_0)} \approx 17.97$, computed on the engine's own traced aligned columns before `max_target_seqs` ranking. Eliminates chimeric false positives (248.0 -> 0.0 in `--fast`, 200.2 -> 0.0 in default mode), drops all 558k GPU & 576k CPU Class-1 nulls and both 100k GPU Class-4 role-swap directions to 0/0 at E <= 1e-3, lifts Strict Disjoint Mean6 SF AUC1 from 0.51502 to 0.51890 (+0.39 pp) and Standard Open Mean6 SF AUC1 from 0.56883 to 0.57438 (+0.56 pp), and cuts Standard wrong-fold hits from 600 to 563.
+- **Pair-Intrinsic `--fast` Length Affinity:** Removed database-global length-normalizer pooling from `fast_cpu_length_normalizer` (`parallax_seqcpu.cpp`) for DB-size-invariant bitscores and monotone E-values.
+- **`fast_tblastn` Translated Assembly Search Space:** Switched `fast_tblastn` to `TranslatedSubjectSpace` and removed orphaned `_swapped_subject_area` (6/20 -> 0/20 paired chromosome-vs-contig inversions; AUROC by E-value 0.6975 -> 0.9175).
+- **Deterministic Linear Inverse-DF Prefilter Thinning:** Replaced hard `max_df` posting deletion across C++, Numba, and CUDA (using `atomicOr` overflow flags and unified sharded/unsharded image thinning) with deterministic 64-bit SplitMix64 content-hash retention (`p = max_df / c_global`), lifting conserved-family recall from 0/500 to 500/500 with exact 1-block == 4-block parity.
+- **Intrinsic Karlin-Altschul 3Di Equilibrium Background & Exact `blastx` Parity:** Adopted exact Karlin-Altschul equilibrium $\pi_0$ everywhere (including `calibrate_alp`), fixed post-gating frame selection in `_fold_manifold.py`, and matched Numba `blastx` active-phase joint MGF and Bartlett $\tau_3$ parity line-for-line (`0.00e+00` across all `ph_mask = 0..7`) with C++ and CUDA.
+
 ## [1.3.0] - 2026-12-27
 
 ### Added & Improved (Pure Python, Zero C++/CUDA Changes, Zero New Tuning Knobs)

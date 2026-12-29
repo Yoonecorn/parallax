@@ -22,6 +22,30 @@ pip install parallax-align
 
 ---
 
+## What's New in v1.3.2 (Unified Aligned-HSP Evolutionary Calibration, Search-Space Parity & Linear Inverse-DF Prefiltering)
+
+PARALLAX v1.3.2 resolves seven statistical, search-space, and prefiltering defects from first principles (ABI v22 / arrays v10 / seqcpu v13, zero new tuning knobs and zero empirical thresholds):
+
+- **Unified Smooth Aligned-HSP U-Statistic Evolutionary MGF (Pre-Truncation):** Caps the evolutionary Karlin-Altschul compositional scaling ratio at 1.0 and replaces sequence-wide compositional scaling with a single symmetric, continuous C1-smooth law evaluated directly on each engine's own traced aligned columns before final `max_target_seqs` ranking. Columns are weighted by bidirectional Laplace-EMA score energy at the derived Shannon effective alphabet scale $\alpha = e^{H(\pi_0)} \approx 17.97$ ($\gamma = e^{-1/\alpha}$) and solved via the off-diagonal U-statistic MGF ($i \neq j$), eliminating same-column homologous self-coincidence bias while preventing chimeric decoys from evicting true homologs. Chimeric null false positives drop from 248.0 to 0.0 in `--fast` and from 200.2 to 0.0 in default mode; 558k GPU and 576k CPU Class-1 nulls are all 0/0 at E <= 1e-3, and both 100k GPU Class-4 role-swap directions reach 0/0 at E <= 1e-3.
+- **Pair-Intrinsic `--fast` Length Affinity:** Removes database-global length-normalizer pooling from `--fast` (`fast_cpu_length_normalizer`), keeping pair-intrinsic length likelihood so bitscores stay invariant and E-values scale monotonically with database size.
+- **Translated Assembly Search-Space Parity (`fast_tblastn`):** Replaces per-subject area scaling with `TranslatedSubjectSpace`, matching default `tblastn` (paired chromosome-vs-contig E-value inversions drop from 6/20 to 0/20; AUROC by E-value rises from 0.6975 to 0.9175).
+- **Deterministic Linear Inverse-DF Prefilter Thinning:** Replaces hard `max_df` posting deletion across C++, Numba, and CUDA (using atomic `atomicOr` overflow signaling and consistent sharded/unsharded image thinning) with deterministic 64-bit SplitMix64 content-hash retention at probability `max_df / c_global`, restoring conserved-family recall from 0/500 to 500/500 with exact 1-block == 4-block posting parity.
+- **Intrinsic Karlin-Altschul 3Di Equilibrium Background & Exact `blastx` Parity:** Uses the exact Karlin-Altschul equilibrium 3Di background $\pi_0$ everywhere (including `calibrate_alp`), selects the fold-manifold frame after gating ($\max_f \phi_f \cdot \text{raw}_f$), and matches the Numba `blastx` active-phase MGF fallback line-for-line with C++.
+
+| Benchmark | v1.3.0 | v1.3.2 | Delta |
+| --- | ---: | ---: | ---: |
+| Strict Disjoint Mean6 SF AUC1 (n = 2) | 0.51502 | 0.51890 | +0.39 pp |
+| Strict Disjoint Mean6 Wrong-Fold Hits @ 1e-3 (n = 2) | 281 | 259 | -22 |
+| Standard Open Mean6 SF AUC1 (n = 2) | 0.56883 | 0.57438 | +0.56 pp |
+| Standard Open cath40_full F1 @ 1e-3 (n = 2) | 0.93911 | 0.94166 | +0.26 pp |
+| Standard Open Mean6 Wrong-Fold Hits @ 1e-3 (n = 2) | 600 | 563 | -37 |
+| CLI 10k x 558k Swiss-Prot Queries @ 1e-3 | 9981 | 9992 | +11 |
+| CLI 10k x 558k Swiss-Prot Peak VRAM (MiB) | 3417 | 3417 | +0 |
+| GPU Class-4 revQ -> real100kT Hits @ 1e-3 | 2 | 0 | -2 |
+| CPU --fast 576k rev_sprot_2000_bx Hits @ 1e-3 | 16 | 0 | -16 |
+| Chimeric Null fast_null_550_150 Mean FPs @ 1e-3 | 248.0 | 0.0 | -248.0 |
+| Conserved Family max_df Recall (of 500) | 0 | 500 | +500 |
+
 ## What's New in v1.3.0
 
 - **Unified Dual-Depth (Midpoint L12 + Final L24) Gotoh Token & Fold Manifold:** Extracts ProstT5 midpoint Layer-12 representations alongside final Layer-24 states in a single encoder pass, fusing both depths into a 64-D Gotoh residue token manifold (`univ_tok_dual_v3.npz`, 0 extra bytes/residue in `t_tok_pq4`) and a companion midpoint fold manifold (`univ_pq_fr_mid12_v1.npz`, +64 B/target in `t_pq_mid.npy`) via a Nyholt spectral effective-rank law (zero C++/CUDA changes, `ABI 21/9/12` unchanged, zero new tuning knobs, 100% zero-rebuild compatibility with v1.0–v1.2 `.pxdb` indexes).

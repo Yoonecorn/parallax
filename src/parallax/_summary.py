@@ -57,7 +57,7 @@ def _collect(blocks, n, params, device, ranges, capacity):
             writer[sl] = keys[0].view('>u8')
             left[sl], right[sl] = keys[1:]
             del aa, state, dev_keys, pages, offs
-    masks = tuple((total > max_df).cpu().numpy() for total in totals)
+    masks = tuple(total.to(torch.int64).cpu().numpy() for total in totals)
     return writer, (left, right), masks
 
 
@@ -81,7 +81,7 @@ def summarize(index, device, ranges, capacity):
 
 
 def publish(index, digests, masks):
-    masks = tuple(np.frombuffer(x.tobytes(), dtype=bool) for x in masks)
+    masks = tuple(np.frombuffer(x.tobytes(), dtype=x.dtype) for x in masks)
     params = choose_block_seed_params(index.total_aa)
     for b in index.blocks:
         b._census = params, masks, b.t_offsets, b.t_aa, b.t_3di

@@ -1,0 +1,215 @@
+{
+  "version": "1.3.2",
+  "base_version": "1.3.0",
+  "base_sha": "42d1dacbfc9fa21b22ae017368e101e65331d1ab",
+  "tested_src_sha": "a3524524c539728c78964a613b81d27b61d9eed3",
+  "abi": {
+    "native": 22,
+    "arrays": 10,
+    "seqcpu": 13
+  },
+  "l40s_gpu_pytest": {
+    "run_name": "r-8f234058",
+    "gpu": "L40S",
+    "tested_commit": "a3524524c539728c78964a613b81d27b61d9eed3",
+    "tar_sha256": "42d7427fc13e0770f48647669076ab070ed6aba4bb234fd6c8f11e182d4b4d52",
+    "nvcc_warnings": 0,
+    "returncode": 0,
+    "summary": "528 passed, 1 skipped, 1 warning in 833.96s (0:13:53)"
+  },
+  "gpu_h100_paired": {
+    "disjoint_n2_mean6_sf": [
+      0.51502,
+      0.5189
+    ],
+    "disjoint_n2_mean6_f1": [
+      0.68621,
+      0.665
+    ],
+    "disjoint_n2_decoys_1e3": [
+      4,
+      4
+    ],
+    "disjoint_n2_wrong_fold_1e3": [
+      281,
+      259
+    ],
+    "disjoint_n1_mean6_sf": [
+      0.48351,
+      0.48984
+    ],
+    "standard_n2_mean6_sf": [
+      0.56883,
+      0.57438
+    ],
+    "standard_n2_mean6_f1": [
+      0.87245,
+      0.86115
+    ],
+    "standard_n2_decoys_1e3": [
+      9,
+      9
+    ],
+    "standard_n2_wrong_fold_1e3": [
+      600,
+      563
+    ],
+    "cli_10k_558k": {
+      "v130": {
+        "bp10k_wall_s": 100.161,
+        "bp10k_peak_vram_mib": 3417,
+        "bp10k_vmhwm_mb": 10065.2,
+        "bp10k_q_1e3": 9981,
+        "bp10k_q_1e5": 9969,
+        "sulf_wall_s": 101.33,
+        "sulf_peak_vram_mib": 3555,
+        "sulf_vmhwm_mb": 10010.61,
+        "sulf_q_1e3": 1755,
+        "sulf_q_1e5": 1614
+      },
+      "v132": {
+        "bp10k_wall_s": 135.606,
+        "bp10k_peak_vram_mib": 3417,
+        "bp10k_vmhwm_mb": 10040.46,
+        "bp10k_q_1e3": 9992,
+        "bp10k_q_1e5": 9990,
+        "sulf_wall_s": 111.85,
+        "sulf_peak_vram_mib": 3777,
+        "sulf_vmhwm_mb": 10088.86,
+        "sulf_q_1e3": 1738,
+        "sulf_q_1e5": 1603
+      }
+    },
+    "class1_558k_q_1e3": {
+      "null_rev_sprot_2000.faa": [
+        0,
+        0
+      ],
+      "null_rev_sprot_2000.fna": [
+        2,
+        0
+      ],
+      "null_dinuc_2000.fna": [
+        0,
+        0
+      ],
+      "null_lowcomp_1000.fna": [
+        0,
+        0
+      ],
+      "polyg20_3300.fna": [
+        0,
+        0
+      ]
+    },
+    "class4_100k_q_1e3": {
+      "realQ_vs_rev100kT": [
+        0,
+        0
+      ],
+      "revQ_vs_real100kT": [
+        2,
+        0
+      ]
+    },
+    "class5_iid_q_1e3": {
+      "14578": 0,
+      "558661": 0,
+      "1117322": 0
+    }
+  },
+  "cpu_spot_fast_paired": {
+    "standard_mean6_sf": [
+      0.18046,
+      0.17604
+    ],
+    "standard_mean6_f1": [
+      0.7667,
+      0.74874
+    ],
+    "disjoint_mean6_sf": [
+      0.16551,
+      0.16238
+    ],
+    "disjoint_mean6_f1": [
+      0.66806,
+      0.65007
+    ],
+    "class1_576k_q_1e3": {
+      "dinuc_2000_bx": [
+        1,
+        0
+      ],
+      "lowcomp_1000_bx": [
+        0,
+        0
+      ],
+      "rev_sprot_2000_bp": [
+        1,
+        0
+      ],
+      "rev_sprot_2000_bx": [
+        16,
+        0
+      ],
+      "length_gradient_2000_bp": [
+        0,
+        0
+      ]
+    },
+    "class4_100k_q_1e3": {
+      "real1k_vs_rev100k": [
+        1,
+        1
+      ],
+      "rev1k_vs_real100k": [
+        2,
+        1
+      ]
+    }
+  },
+  "targeted_calibration_probes": {
+    "fast_null_350_150_mean_hits_1e3": [
+      88.8,
+      0.0
+    ],
+    "fast_null_550_150_mean_hits_1e3": [
+      248.0,
+      0.0
+    ],
+    "default_evo_550_150_mean_hits_1e3": [
+      200.2,
+      0.0
+    ],
+    "fast_auroc_twilight_vs_chimera": [
+      0.265,
+      0.7301
+    ],
+    "fast_tblastn_paired_inversions_of_20": [
+      6,
+      0
+    ],
+    "fast_tblastn_auroc_by_e": [
+      0.6975,
+      0.9175
+    ],
+    "conserved_family_recall_of_500": [
+      0,
+      500
+    ],
+    "fast_length_bitscore_drift_bits": [
+      13.5,
+      0.9
+    ],
+    "blastx_fold_zero_conf_frame_nats": [
+      0.0,
+      7.905
+    ],
+    "numba_blastx_q_ok": [
+      0,
+      1
+    ]
+  },
+  "h100_and_spot_binary_sha": "636e2aca7dccdcd9711e936b09e8a092aad0e31e",
+  "r2_delta_note": "R2 changed ONLY src/parallax/evalue.py (+8/-4 lines, pure-Python Numba fallback parity); 0 bytes diff in C++, CUDA, modes.py, engine.py, fast_cpu.py, prefilter.py, _fold_manifold.py, dp.py."
+}

@@ -103,7 +103,7 @@ def test_build_block_seed_csr_global_ban_masks_exact_parity():
         else:
             for ti in range(6):
                 tot_df[ti] += c_b[ti]
-    ban_masks = tuple(c > sp[4] for c in tot_df)
+    ban_masks = tuple(np.ascontiguousarray(c, dtype=np.int64) for c in tot_df)
 
     # Without ban_masks: total m6 postings across 3 blocks EXCEED 1-block (bug reproduced!)
     tot_m6_buggy = sum(int(build_block_seed_csr(bo, ba, b3, seed_params=sp)["m6_ind"][-1]) for bo, ba, b3 in blocks)

@@ -1361,13 +1361,120 @@ __global__ void __launch_bounds__(1024) fsw3_dual_cta_f32_kernel(
 // =============================================================================
 // 2. EXACT FP32 3-STATE GOTOH TRACEBACK: CHECKPOINTED WARP + CHECKPOINTED CTA-1024
 // =============================================================================
+struct _GpuHspRec {
+    uint8_t* qa;
+    uint8_t* ta;
+    float* dv;
+    const uint8_t* t_3di;
+    const uint16_t* t_rvq;
+    const float* sh_b62;
+    const float* sh_rvq;
+    float go, ge, fs, stop_pen;
+    int32_t cap;
+    int32_t count;
+};
+
+__device__ __constant__ double c_aa_bg_d[20] = {
+    0.082557790212029011, 0.013809667007465849, 0.05463824808962154,  0.067247070559990796,
+    0.038627039749064597, 0.070749521453165043, 0.02271590201942968,  0.059141397641435445,
+    0.058040626509228609, 0.096567601235306638, 0.024116881259112287, 0.040628440791634211,
+    0.047433205081428974, 0.039327528437583324, 0.055338736778140267, 0.066546581871472069,
+    0.053637545705691576, 0.068648055387608861, 0.011007705734132898, 0.029220454476458359,
+};
+
+__device__ __forceinline__ float _gpu_finalize_hsp_ema(const _GpuHspRec& rec) {
+    const int32_t M = rec.count;
+    if (M <= 1) return 1.0f;
+    const double ALPHA = 17.969161926927114;
+    const double GAMMA = 0.94586928298854656;
+    const double LAM_REF = 0.91548740845250054;
+    const double inv_1mg = 1.0 / (1.0 - GAMMA);
+    double cq[20], ct[20];
+    for (int a = 0; a < 20; ++a) { cq[a] = 0.0; ct[a] = 0.0; }
+    float* fwd_buf = rec.dv + rec.cap;
+    double sf = 0.0;
+    for (int32_t i = 0; i < M; ++i) {
+        const double d = (double)rec.dv[M - 1 - i];
+        sf = GAMMA * sf + d;
+        fwd_buf[i] = (float)sf;
+    }
+    double sw = 0.0, sw2 = 0.0;
+    double sb = 0.0, snb = 0.0;
+    for (int32_t i = M - 1; i >= 0; --i) {
+        const int32_t idx = M - 1 - i;
+        const double d = (double)rec.dv[idx];
+        sb = GAMMA * sb + d; snb = GAMMA * snb + 1.0;
+        const double nf_i = -expm1(-(double)(i + 1) / ALPHA) * inv_1mg;
+        const double sl = ((double)fwd_buf[i] + sb - d) / fmax(1.0, nf_i + snb - 1.0);
+        const double w = (sl > 0.0) ? (sl * sl) : 0.0;
+        const uint8_t qa = rec.qa[idx], ta = rec.ta[idx];
+        if (w > 0.0 && qa < 20 && ta < 20) {
+            fwd_buf[i] = (float)w;
+            cq[qa] += w; ct[ta] += w;
+            sw += w; sw2 += w * w;
+        } else {
+            fwd_buf[i] = 0.0f;
+        }
+    }
+    const double den_off = sw * sw - sw2;
+    if (sw <= 0.0 || sw2 <= 0.0 || den_off <= 1e-12) return 1.0f;
+    const double n_eff = (sw * sw) / sw2;
+    const double inv_sw = 1.0 / sw;
+    const double denom2 = (n_eff + ALPHA) * (n_eff + ALPHA);
+    const double c_off = (n_eff * n_eff) / denom2;
+    const double c_cr  = (n_eff * ALPHA) / denom2;
+    const double c_bg  = (ALPHA * ALPHA) / denom2;
+    auto eval_m = [&](int g) -> double {
+        const double lam = 0.05 + (double)g * (1.75 / 43.0);
+        double m_all = 0.0, m_qbg = 0.0, m_bgt = 0.0, m_bg = 0.0, m_diag = 0.0;
+        for (int a = 0; a < 20; ++a) {
+            double s_t = 0.0, s_b = 0.0;
+            for (int b = 0; b < 20; ++b) {
+                const double eab = exp(lam * (double)rec.sh_b62[a * 20 + b]);
+                s_t += ct[b] * eab;
+                s_b += c_aa_bg_d[b] * eab;
+            }
+            m_all += cq[a] * s_t;
+            m_qbg += (cq[a] * inv_sw) * s_b;
+            m_bgt += c_aa_bg_d[a] * (s_t * inv_sw);
+            m_bg  += c_aa_bg_d[a] * s_b;
+        }
+        for (int32_t i = 0; i < M; ++i) {
+            const double w = (double)fwd_buf[i];
+            if (w <= 0.0) continue;
+            const int32_t idx = M - 1 - i;
+            const int qa = (int)rec.qa[idx], ta = (int)rec.ta[idx];
+            m_diag += (w * w) * exp(lam * (double)rec.sh_b62[qa * 20 + ta]);
+        }
+        const double m_off = fmax(0.0, (m_all - m_diag) / den_off);
+        return c_off * m_off + c_cr * (m_qbg + m_bgt) + c_bg * m_bg;
+    };
+    double lam_star = 1.80;
+    if (eval_m(0) >= 1.0) {
+        lam_star = 0.05;
+    } else if (eval_m(43) >= 1.0) {
+        int lo = 0, hi = 43;
+        while (hi - lo > 1) {
+            const int mid = (lo + hi) >> 1;
+            if (eval_m(mid) >= 1.0) hi = mid; else lo = mid;
+        }
+        const double m_lo = eval_m(lo), m_hi = eval_m(hi);
+        const double dm = m_hi - m_lo;
+        const double l_lo = 0.05 + (double)lo * (1.75 / 43.0);
+        const double l_hi = 0.05 + (double)hi * (1.75 / 43.0);
+        lam_star = (dm > 1e-12) ? (l_lo + (1.0 - m_lo) / dm * (l_hi - l_lo)) : l_lo;
+    }
+    return (float)fmin(1.0, fmax(0.05, lam_star / LAM_REF));
+}
+
 template <int QS_STEP, bool FLAT_ROW>
 __device__ __forceinline__ int _walk_bt_block(
     const uint8_t* __restrict__ my_bt, int32_t max_lq_stride, int32_t blk_j0,
     const uint8_t* __restrict__ q_aa, const uint8_t* __restrict__ t_aa,
     int32_t& ci, int32_t& cj, int32_t& state,
     int32_t& q_start, int32_t& t_start,
-    int32_t& alen, int32_t& n_id, int32_t& n_mm, int32_t& n_go, int32_t& n_fs, int checkpoint_width = 0
+    int32_t& alen, int32_t& n_id, int32_t& n_mm, int32_t& n_go, int32_t& n_fs, int checkpoint_width = 0,
+    _GpuHspRec* hsp_rec = nullptr
 ) {
     while (ci >= 0 && cj >= blk_j0) {
         int32_t lj = cj - blk_j0;
@@ -1388,7 +1495,25 @@ __device__ __forceinline__ int _walk_bt_block(
             if (code == 0) return 1;
             if (code <= 3) {
                 q_start = ci; t_start = cj; ++alen;
-                if (q_aa[ci] == t_aa[cj] && q_aa[ci] < 20) ++n_id; else ++n_mm;
+                const uint8_t qa_c = q_aa[ci], ta_c = t_aa[cj];
+                if (qa_c == ta_c && qa_c < 20) ++n_id; else ++n_mm;
+                if (hsp_rec && hsp_rec->count < hsp_rec->cap) {
+                    float sub_c = (qa_c == 20 || ta_c == 20) ? hsp_rec->stop_pen : 0.0f;
+                    if (qa_c < 20 && ta_c < 20) {
+                        const uint16_t rv = hsp_rec->t_rvq[cj];
+                        const float rg = c_rvq_conf[(hsp_rec->t_3di[cj] >> 5) & 7];
+                        const float rsum = hsp_rec->sh_rvq[(int)qa_c * 64 + (rv & 15)]
+                                         + hsp_rec->sh_rvq[(int)qa_c * 64 + 16 + ((rv >> 4) & 15)]
+                                         + hsp_rec->sh_rvq[(int)qa_c * 64 + 32 + ((rv >> 8) & 15)]
+                                         + hsp_rec->sh_rvq[(int)qa_c * 64 + 48 + ((rv >> 12) & 15)];
+                        sub_c = hsp_rec->sh_b62[(int)qa_c * 20 + ta_c] + rg * rsum;
+                    }
+                    if (code == 2 || code == 3) sub_c -= hsp_rec->fs;
+                    const int32_t s_idx = hsp_rec->count++;
+                    hsp_rec->qa[s_idx] = qa_c;
+                    hsp_rec->ta[s_idx] = ta_c;
+                    hsp_rec->dv[s_idx] = sub_c;
+                }
                 if (code == 2 || code == 3) { ++n_fs; ++n_go; }
                 int32_t step_i = (code == 1) ? QS_STEP : ((code == 2) ? 2 : 4);
                 if (ci < step_i || cj == 0) return 1;
@@ -1398,11 +1523,13 @@ __device__ __forceinline__ int _walk_bt_block(
         } else if (state == 4) {
             q_start = ci; t_start = cj; ++alen;
             bool keep_e = (packed & 0x08) != 0;
+            if (hsp_rec && hsp_rec->count > 0) hsp_rec->dv[hsp_rec->count - 1] -= (keep_e ? hsp_rec->ge : hsp_rec->go);
             if (cj == 0) return 1;
             --cj; state = keep_e ? 4 : 0;
         } else {
             q_start = ci; t_start = cj; ++alen;
             bool keep_i = (packed & 0x10) != 0;
+            if (hsp_rec && hsp_rec->count > 0) hsp_rec->dv[hsp_rec->count - 1] -= (keep_i ? hsp_rec->ge : hsp_rec->go);
             if (ci < QS_STEP) return 1;
             ci -= QS_STEP; state = keep_i ? 5 : 0;
         }
@@ -1433,7 +1560,7 @@ __global__ void __launch_bounds__(128) fsw3_traceback_warp_ckpt_kernel(
     float go, float ge, float fs, float stop_pen, const int8_t* __restrict__ q_3di_prof_flat,
     int32_t* __restrict__ out_tb, uint8_t* __restrict__ arena,
     const int64_t* __restrict__ starts, int32_t n_slots, int64_t arena_bytes,
-    _CudaTokV2Ctx tok_ctx
+    _CudaTokV2Ctx tok_ctx, float* __restrict__ out_hsp_counts = nullptr
 ) {
     // Two-column diagonal tape traceback with exact sequential E recurrence (no __fmaf_rn),
     // exact zero-byte target confidence c_tconf_sqrt[(t_3di >> 5) & 7], and exact modulo row indexing.
@@ -1466,7 +1593,7 @@ __global__ void __launch_bounds__(128) fsw3_traceback_warp_ckpt_kernel(
         const int64_t qs = q_offsets[pair_q_idx[p]] + pair_q_off[p];
         const int64_t ts = t_offsets[pair_t_idx[p]];
         const int Lq = pair_q_len[p], Lt = (int)(t_offsets[pair_t_idx[p] + 1] - ts);
-        if (Lq < QS_STEP || Lt < 1) { if (lane < 9) out_tb[(int64_t)p * 9 + lane] = 0; continue; }
+        if (Lq < QS_STEP || Lt < 1) { if (lane < 9) out_tb[(int64_t)p * 9 + lane] = 0; if (lane == 0 && out_hsp_counts) out_hsp_counts[p] = 1.0f; continue; }
         const int32_t max_lq_stride = starts ? Lq : legacy_stride;
         const int64_t checks = starts ? (Lt - 1) / s_chk : max_ckpts;
         if (starts) {
@@ -1489,6 +1616,21 @@ __global__ void __launch_bounds__(128) fsw3_traceback_warp_ckpt_kernel(
         const uint8_t* t_aa = t_aa_flat + ts;
         int ci = Lq - 1, cj = Lt - 1, q_end = 0, t_end = 0, q_start = 0, t_start = 0;
         int alen = 0, n_id = 0, n_mm = 0, n_go = 0, n_fs = 0, state = 0;
+        _GpuHspRec hsp_rec{};
+        if (out_hsp_counts && arena) {
+            const int32_t step_cap = max_lq_stride;
+            const int64_t w_bytes = (((int64_t)step_cap * 10) + 15LL) & ~15LL;
+            uint8_t* w_base = arena + (int64_t)warp_id * w_bytes;
+            hsp_rec.dv = reinterpret_cast<float*>(w_base);
+            hsp_rec.qa = w_base + (int64_t)step_cap * 8;
+            hsp_rec.ta = hsp_rec.qa + step_cap;
+            hsp_rec.t_3di = t_3di_flat + ts;
+            hsp_rec.t_rvq = t_rvq_flat + ts;
+            hsp_rec.sh_b62 = sh_b62;
+            hsp_rec.sh_rvq = sh_rvq;
+            hsp_rec.go = go; hsp_rec.ge = ge; hsp_rec.fs = fs; hsp_rec.stop_pen = stop_pen;
+            hsp_rec.cap = step_cap; hsp_rec.count = 0;
+        }
         bool replay = false;
         int blk_j0 = 0;
         for (;;) {
@@ -1635,7 +1777,7 @@ __global__ void __launch_bounds__(128) fsw3_traceback_warp_ckpt_kernel(
             }
             if (write) {
                 int done = 0;
-                if (lane == 0) done = _walk_bt_block<QS_STEP, false>(my_bt, max_lq_stride, blk_j0, q_aa, t_aa, ci, cj, state, q_start, t_start, alen, n_id, n_mm, n_go, n_fs, s_chk);
+                if (lane == 0) done = _walk_bt_block<QS_STEP, false>(my_bt, max_lq_stride, blk_j0, q_aa, t_aa, ci, cj, state, q_start, t_start, alen, n_id, n_mm, n_go, n_fs, s_chk, (out_hsp_counts && arena) ? &hsp_rec : nullptr);
                 done = __shfl_sync(0xffffffffu, done, 0);
                 if (done) break;
                 ci = __shfl_sync(0xffffffffu, ci, 0); cj = __shfl_sync(0xffffffffu, cj, 0);
@@ -1647,6 +1789,9 @@ __global__ void __launch_bounds__(128) fsw3_traceback_warp_ckpt_kernel(
             int32_t* row = out_tb + (int64_t)p * 9;
             row[0] = q_start; row[1] = q_end; row[2] = t_start; row[3] = t_end;
             row[4] = alen; row[5] = n_id; row[6] = n_mm; row[7] = n_go; row[8] = n_fs;
+            if (out_hsp_counts) {
+                out_hsp_counts[p] = _gpu_finalize_hsp_ema(hsp_rec);
+            }
         }
         __syncwarp();
     }
@@ -1667,7 +1812,7 @@ __global__ void __launch_bounds__(1024) fsw3_traceback_cta_ckpt_kernel(
     float go, float ge, float fs, float stop_pen, const int8_t* __restrict__ q_3di_prof_flat,
     int32_t* __restrict__ out_tb, uint8_t* __restrict__ arena,
     const int64_t* __restrict__ starts, int32_t n_slots, int64_t arena_bytes,
-    _CudaTokV2Ctx tok_ctx
+    _CudaTokV2Ctx tok_ctx, float* __restrict__ out_hsp_counts = nullptr
 ) {
     __shared__ float sh_rvq[20 * 64], sh_b62[20 * 20], sh_m3di[20 * 20];
     __shared__ double sh_we[32], sh_wi[32];
@@ -1824,6 +1969,21 @@ __global__ void __launch_bounds__(1024) fsw3_traceback_cta_ckpt_kernel(
         int32_t ci = sh_ctrl[1], cj = sh_ctrl[2];
         int32_t q_end = ci, t_end = cj, q_start = ci, t_start = cj;
         int32_t alen = 0, n_id = 0, n_mm = 0, n_go = 0, n_fs = 0, state = 0;
+        _GpuHspRec hsp_rec{};
+        if (out_hsp_counts && arena) {
+            const int32_t step_cap = max_lq_stride;
+            const int64_t w_bytes = (((int64_t)step_cap * 10) + 15LL) & ~15LL;
+            uint8_t* w_base = arena + (int64_t)blockIdx.x * w_bytes;
+            hsp_rec.dv = reinterpret_cast<float*>(w_base);
+            hsp_rec.qa = w_base + (int64_t)step_cap * 8;
+            hsp_rec.ta = hsp_rec.qa + step_cap;
+            hsp_rec.t_3di = t_3di_flat + ts;
+            hsp_rec.t_rvq = t_rvq_flat + ts;
+            hsp_rec.sh_b62 = sh_b62;
+            hsp_rec.sh_rvq = sh_rvq;
+            hsp_rec.go = go; hsp_rec.ge = ge; hsp_rec.fs = fs; hsp_rec.stop_pen = stop_pen;
+            hsp_rec.cap = step_cap; hsp_rec.count = 0;
+        }
         const uint8_t* q_aa = q_aa_flat + qs; const uint8_t* t_aa = t_aa_flat + ts;
         int32_t cur_st = cj >> 10;
 
@@ -1909,7 +2069,7 @@ __global__ void __launch_bounds__(1024) fsw3_traceback_cta_ckpt_kernel(
             }
             __syncthreads();
             if (tid == 0) {
-                sh_ctrl[0] = _walk_bt_block<QS_STEP, true>(my_bt, max_lq_stride, blk_j0, q_aa, t_aa, ci, cj, state, q_start, t_start, alen, n_id, n_mm, n_go, n_fs);
+                sh_ctrl[0] = _walk_bt_block<QS_STEP, true>(my_bt, max_lq_stride, blk_j0, q_aa, t_aa, ci, cj, state, q_start, t_start, alen, n_id, n_mm, n_go, n_fs, 0, (out_hsp_counts && arena) ? &hsp_rec : nullptr);
                 sh_ctrl[1] = ci; sh_ctrl[2] = cj;
             }
             __syncthreads();
@@ -1919,6 +2079,9 @@ __global__ void __launch_bounds__(1024) fsw3_traceback_cta_ckpt_kernel(
             int32_t* row = out_tb + (int64_t)p * 9;
             row[0] = q_start; row[1] = q_end; row[2] = t_start; row[3] = t_end;
             row[4] = alen; row[5] = n_id; row[6] = n_mm; row[7] = n_go; row[8] = n_fs;
+            if (out_hsp_counts) {
+                out_hsp_counts[p] = _gpu_finalize_hsp_ema(hsp_rec);
+            }
         }
         __syncthreads();
     }
@@ -2153,6 +2316,78 @@ __device__ __forceinline__ int32_t visible_rank(const uint32_t* image, int width
     return int32_t(image[((uint32_t(width)+31u)>>5)+i] + __popc(m & (bit-1u)));
 }
 
+__device__ __forceinline__ uint64_t _gpu_splitmix64(uint64_t x) {
+    x += 0x9E3779B97F4A7C15ULL;
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
+    return x ^ (x >> 31);
+}
+
+__device__ __forceinline__ bool _gpu_keep_over_df(uint64_t seq_h, int32_t pos, int32_t key, uint32_t thr_u32) {
+    if (thr_u32 == 0xFFFFFFFFu) return true;
+    if (thr_u32 == 0u) return false;
+    uint64_t h = _gpu_splitmix64(
+        seq_h ^ ((uint64_t)(uint32_t)pos * 0x9E3779B97F4A7C15ULL) ^ ((uint64_t)(uint32_t)key * 0xBF58476D1CE4E5B9ULL)
+    );
+    return (uint32_t)(h >> 32) < thr_u32;
+}
+
+__global__ void target_digest64_kernel(
+    int32_t n_targets, const int64_t* __restrict__ offsets,
+    const uint8_t* __restrict__ aa, const uint8_t* __restrict__ s3d,
+    uint64_t* __restrict__ digests
+) {
+    int32_t ti = (int32_t)(blockIdx.x * blockDim.x + threadIdx.x);
+    if (ti >= n_targets) return;
+    int64_t ts = offsets[ti];
+    int32_t len = (int32_t)(offsets[ti + 1] - ts);
+    uint64_t h = 0xCBF29CE484222325ULL ^ (uint64_t)(uint32_t)len;
+    const uint8_t* a = aa + ts;
+    const uint8_t* s = s3d + ts;
+    for (int32_t p = 0; p < len; ++p) {
+        uint64_t b = (uint64_t)a[p] | ((uint64_t)(s[p] & 0x1Fu) << 8);
+        h ^= b;
+        h *= 0x100000001B3ULL;
+    }
+    digests[ti] = _gpu_splitmix64(h);
+}
+
+__global__ void inv_df_thr_kernel(
+    int32_t n_keys, const uint32_t* __restrict__ local_cnt,
+    const int64_t* __restrict__ global_df, int64_t max_df,
+    uint32_t* __restrict__ thr_out, int32_t* __restrict__ any_over_out
+) {
+    int32_t k = (int32_t)(blockIdx.x * blockDim.x + threadIdx.x);
+    if (k >= n_keys) return;
+    int64_t c = (local_cnt != nullptr) ? (int64_t)local_cnt[k] : 0;
+    int64_t ce = (global_df != nullptr && global_df[k] > c) ? global_df[k] : c;
+    if (max_df <= 0 || ce <= max_df) {
+        thr_out[k] = 0xFFFFFFFFu;
+    } else {
+        uint64_t r = ((uint64_t)max_df << 32) / (uint64_t)ce;
+        thr_out[k] = (r >= 0xFFFFFFFFULL) ? 0xFFFFFFFFu : ((r == 0ULL) ? 1u : (uint32_t)r);
+        if (any_over_out != nullptr) atomicOr(any_over_out, 1);
+    }
+}
+
+extern "C" int parallax_cuda_target_digest64(
+    int32_t n_targets, const int64_t* offsets, const uint8_t* aa, const uint8_t* s3d,
+    uint64_t* digests, cudaStream_t stream
+) {
+    if (n_targets <= 0) return 0;
+    target_digest64_kernel<<<(n_targets + 255) / 256, 256, 0, stream>>>(n_targets, offsets, aa, s3d, digests);
+    return (int)cudaGetLastError();
+}
+
+extern "C" int parallax_cuda_inv_df_thr(
+    int32_t n_keys, const uint32_t* local_cnt, const int64_t* global_df, int64_t max_df,
+    uint32_t* thr_out, int32_t* any_over_out, cudaStream_t stream
+) {
+    if (n_keys <= 0) return 0;
+    inv_df_thr_kernel<<<(n_keys + 255) / 256, 256, 0, stream>>>(n_keys, local_cnt, global_df, max_df, thr_out, any_over_out);
+    return (int)cudaGetLastError();
+}
+
 template <int TABLE, bool FILL>
 __global__ void build_seed_table_kernel(
     const int64_t* __restrict__ offsets, const uint8_t* __restrict__ aa,
@@ -2160,13 +2395,15 @@ __global__ void build_seed_table_kernel(
     int32_t w_m11, int32_t n_m11, int32_t w_3di, int32_t n_3di, int32_t stride,
     uint32_t* __restrict__ cursor, const int64_t* __restrict__ ind,
     uint32_t* __restrict__ pt, uint4* __restrict__ pages, int page_bits,
-    const uint32_t* __restrict__ image
+    const uint32_t* __restrict__ image,
+    const uint64_t* __restrict__ seq_hash, const uint32_t* __restrict__ key_thr
 ) {
     const int32_t ti = blockIdx.x;
     const int64_t start = offsets[ti];
     const int32_t len = (int32_t)(offsets[ti + 1] - start);
     const int32_t n_keys = TABLE < 4 ? n_m11 : n_3di;
     const uint32_t page0 = (uint32_t)ti + ((uint32_t)start >> page_bits);
+    const uint64_t sh = (seq_hash != nullptr) ? seq_hash[ti] : 0ULL;
     if constexpr (TABLE == 0 && !FILL) {
         for (int64_t local = ((int64_t)threadIdx.x << page_bits); local < len;
              local += ((int64_t)blockDim.x << page_bits)) {
@@ -2175,18 +2412,24 @@ __global__ void build_seed_table_kernel(
         }
     }
     for (int64_t pos = (int64_t)threadIdx.x * stride; pos < len; pos += (int64_t)blockDim.x * stride) {
-        int32_t key = _compute_seed_key(TABLE, (int32_t)pos, len, 1, aa + start, s3d + start,
+        int32_t orig_key = _compute_seed_key(TABLE, (int32_t)pos, len, 1, aa + start, s3d + start,
                                                aa2m11, w_m11, n_m11, w_3di, n_3di);
-        if ((uint32_t)key >= (uint32_t)n_keys) continue;
+        if ((uint32_t)orig_key >= (uint32_t)n_keys) continue;
+        if (key_thr != nullptr) {
+            uint32_t thr = key_thr[orig_key];
+            if (thr != 0xFFFFFFFFu && !_gpu_keep_over_df(sh, (int32_t)pos, orig_key, thr)) continue;
+        }
+        int32_t key = orig_key;
         if (image) {
             key = visible_rank(image, n_keys, key);
             if (key < 0) continue;
         }
         if constexpr (FILL) {
             const int64_t first = ind[key];
-            if (ind[key + 1] != first) {
+            const int64_t end = ind[key + 1];
+            if (end != first) {
                 const int64_t i = first + atomicAdd(cursor + key, 1u);
-                pt[i] = (page0 << page_bits) + (uint32_t)pos;
+                if (i < end) pt[i] = (page0 << page_bits) + (uint32_t)pos;
             }
         } else {
             atomicAdd(cursor + key, 1u);
@@ -2194,16 +2437,17 @@ __global__ void build_seed_table_kernel(
     }
 }
 
-extern "C" int parallax_cuda_build_seed_table_ranked(
+extern "C" int parallax_cuda_build_seed_table_thinned(
     int32_t n_targets, const int64_t* offsets, const uint8_t* aa,
     const uint8_t* s3d, const uint8_t* aa2m11,
     int32_t table, int32_t w_m11, int32_t n_m11, int32_t w_3di, int32_t n_3di, int32_t stride,
-    uint32_t* cursor, const int64_t* ind, uint32_t* pt, uint4* pages, int32_t page_bits, const uint32_t* image, cudaStream_t stream
+    uint32_t* cursor, const int64_t* ind, uint32_t* pt, uint4* pages, int32_t page_bits,
+    const uint32_t* image, const uint64_t* seq_hash, const uint32_t* key_thr, cudaStream_t stream
 ) {
     if (n_targets == 0) return 0;
     if (stride <= 0 || n_targets < 0 || (ind && !pt) || !pages || page_bits < 0 || page_bits > 31) return (int)cudaErrorInvalidValue;
 #define BUILD(T, FILL) build_seed_table_kernel<T, FILL><<<n_targets, 128, 0, stream>>>( \
-    offsets, aa, s3d, aa2m11, w_m11, n_m11, w_3di, n_3di, stride, cursor, ind, pt, pages, page_bits, image)
+    offsets, aa, s3d, aa2m11, w_m11, n_m11, w_3di, n_3di, stride, cursor, ind, pt, pages, page_bits, image, seq_hash, key_thr)
 #define TABLE_CASE(T) case T: if (ind) { BUILD(T, true); } else { BUILD(T, false); } break
     switch (table) {
         TABLE_CASE(0); TABLE_CASE(1); TABLE_CASE(2); TABLE_CASE(3); TABLE_CASE(4); TABLE_CASE(5);
@@ -2212,6 +2456,17 @@ extern "C" int parallax_cuda_build_seed_table_ranked(
 #undef TABLE_CASE
 #undef BUILD
     return (int)cudaGetLastError();
+}
+
+extern "C" int parallax_cuda_build_seed_table_ranked(
+    int32_t n_targets, const int64_t* offsets, const uint8_t* aa,
+    const uint8_t* s3d, const uint8_t* aa2m11,
+    int32_t table, int32_t w_m11, int32_t n_m11, int32_t w_3di, int32_t n_3di, int32_t stride,
+    uint32_t* cursor, const int64_t* ind, uint32_t* pt, uint4* pages, int32_t page_bits, const uint32_t* image, cudaStream_t stream
+) {
+    return parallax_cuda_build_seed_table_thinned(
+        n_targets, offsets, aa, s3d, aa2m11, table, w_m11, n_m11, w_3di, n_3di, stride,
+        cursor, ind, pt, pages, page_bits, image, nullptr, nullptr, stream);
 }
 
 extern "C" int parallax_cuda_build_seed_table_paged(
@@ -2275,7 +2530,7 @@ __global__ void pref_prep_tasks_kernel(
                     if (k_em < 0) return;
                 }
                 int64_t ls = indp[k_em], le = indp[k_em + 1], df = le - ls;
-                if (df > 0 && df <= max_df) {
+                if (df > 0) {
                     int32_t nc = (int32_t)((df + chunk_sz - 1) / chunk_sz);
                     int32_t base = atomicAdd(&n_tasks[sw], nc);
                     if (base + nc > max_tpw) {
@@ -3211,6 +3466,44 @@ int parallax_cuda_fsw3_walk(
     return int(cudaGetLastError());
 }
 
+int parallax_cuda_fsw3_traceback_hsp_counts(
+    int32_t P, const int32_t* pq, const int32_t* pt, const int32_t* po, const int32_t* pl,
+    const int64_t* qo, const uint8_t* qa, const uint8_t* q3, const float* qal, const float* qbi,
+    const int64_t* to, const uint8_t* ta, const uint8_t* t3, const uint16_t* trvq, const uint8_t* tbi,
+    void* bnd_buf, void* ckpt_buf, uint8_t* bt_buf,
+    int32_t max_lq, int32_t s_chk_strips, int32_t max_ckpts, int32_t n_blocks, int32_t* cursor, int32_t use_cta,
+    float go, float ge, float fs, float stop_pen,
+    int32_t use_jnt, int32_t q_stride, const int8_t* qprof, int32_t* out_tb,
+    uint8_t* step_arena, float* out_hsp_counts,
+    cudaStream_t stream, const _CudaTokV2Ctx* tok_ctx_host
+) {
+    if (P <= 0) return 0;
+    const auto err = cudaMemsetAsync(cursor, 0, sizeof(int32_t), stream);
+    if (err != cudaSuccess) return int(err);
+    const _CudaTokV2Ctx tok_ctx = _copy_tok_ctx(tok_ctx_host);
+    int key = ((use_jnt != 0) ? 4 : 0) | ((q_stride == 1) ? 2 : 0) | ((qprof != nullptr) ? 1 : 0);
+    if (!use_cta) {
+        #define LTWH(UJ, QS, HP) fsw3_traceback_warp_ckpt_kernel<UJ, QS, HP><<<n_blocks * 2, 128, 0, stream>>>(             P, pq, pt, po, pl, qo, qa, q3, qal, qbi, to, ta, t3, trvq, tbi,             (float2*)bnd_buf, (float2*)ckpt_buf, bt_buf, max_lq, s_chk_strips, max_ckpts, cursor,             go, ge, fs, stop_pen, qprof, out_tb, step_arena, nullptr, 0, 0, tok_ctx, out_hsp_counts)
+        switch (key) {
+            case 0: LTWH(false,3,false); break; case 1: LTWH(false,3,true); break;
+            case 2: LTWH(false,1,false); break; case 3: LTWH(false,1,true); break;
+            case 4: LTWH(true,3,false);  break; case 5: LTWH(true,3,true);  break;
+            case 6: LTWH(true,1,false);  break; default: LTWH(true,1,true); break;
+        }
+        #undef LTWH
+    } else {
+        #define LTCH(UJ, QS, HP) fsw3_traceback_cta_ckpt_kernel<UJ, QS, HP><<<n_blocks, 1024, 0, stream>>>(             P, pq, pt, po, pl, qo, qa, q3, qal, qbi, to, ta, t3, trvq, tbi,             (float2*)ckpt_buf, bt_buf, max_lq, max_ckpts, cursor, go, ge, fs, stop_pen, qprof, out_tb,             step_arena, nullptr, 0, 0, tok_ctx, out_hsp_counts)
+        switch (key) {
+            case 0: LTCH(false,3,false); break; case 1: LTCH(false,3,true); break;
+            case 2: LTCH(false,1,false); break; case 3: LTCH(false,1,true); break;
+            case 4: LTCH(true,3,false);  break; case 5: LTCH(true,3,true);  break;
+            case 6: LTCH(true,1,false);  break; default: LTCH(true,1,true); break;
+        }
+        #undef LTCH
+    }
+    return (int)cudaGetLastError();
+}
+
 int parallax_cuda_fsw3_traceback(
     int32_t P, const int32_t* pq, const int32_t* pt, const int32_t* po, const int32_t* pl,
     const int64_t* qo, const uint8_t* qa, const uint8_t* q3, const float* qal, const float* qbi,
@@ -3390,7 +3683,7 @@ int parallax_cuda_prefilter_unified(
         g_hist, g_nfin, g_fin_tid, g_fin_sc, d_overflow, s_b1, s_b2, cand_t, cand_s, nullptr, 0, 0);
 }
 
-int32_t parallax_native_abi_version() { return 21; }
+int32_t parallax_native_abi_version() { return 22; }
 
 } // extern "C"
 
@@ -3796,7 +4089,7 @@ __global__ void mgf_solve_evo_cuda_kernel(
             prev_m = s;
         }
     }
-    out[k] = (float)(lam0 * fmax(0.05, lam_star / lam_ref));
+    out[k] = (float)(lam0 * fmin(1.0, fmax(0.05, lam_star / lam_ref)));
 }
 
 // 1 block of 320 threads per unique query window uq; handles ANY G (loops stride 16 in g)!
@@ -4728,19 +5021,17 @@ __global__ void fold_pairs(int64_t count, int n4, int frames,
     if (p >= count) return;
     const float4* v = t + (int64_t)ti[p] * n4;
     const int64_t i = qi[p];
-    float best = -2.f;
-    int frame = 0;
     for (int f = 0; f < frames; ++f) {
         const int64_t k = i * frames + f;
-        if (!valid[k]) continue;
-        const float x = fold_dot(q + k * n4, v, n4);
-        if (x > best) { best = x; frame = f; }
+        const float x = valid[k] ? fold_dot(q + k * n4, v, n4) : -2.f;
+        if (!(threadIdx.x & 31)) dots[p * (int64_t)frames + f] = x;
     }
-    if (!(threadIdx.x & 31)) { dots[p] = best > -1.5f ? best : 0.f; chosen[p] = frame; }
+    if (!(threadIdx.x & 31)) chosen[p] = 0;
     if (!sub) return;
+    const int64_t sub_base = count * (int64_t)frames;
     for (int64_t j = q_off[i]; j < q_off[i+1]; ++j) {
         const float x = sub_valid[j] ? fold_dot(sub + j*n4, v, n4) : 0.f;
-        if (!(threadIdx.x & 31)) dots[count + p_off[p] + j - q_off[i]] = x;
+        if (!(threadIdx.x & 31)) dots[sub_base + p_off[p] + j - q_off[i]] = x;
     }
 }
 
@@ -4787,12 +5078,20 @@ __global__ void fold_calibrate(int64_t count, int frames, const int32_t* qi, con
     const int64_t p = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (p >= count) return;
     const int64_t i = qi[p];
+    (void)chosen;
     const double ql = fmax(1., (double)q_length[p] / frames), tl = fmax(1., (double)t_length[ti[p]]);
-    const double cf = conf ? conf[i*frames+chosen[p]] : law.cal;
-    double v = fold_nats(dots[p], ql, tl, cf, law);
+    double v = 0.;
+    for (int f = 0; f < frames; ++f) {
+        const float df = dots[p * (int64_t)frames + f];
+        if (df > -1.5f) {
+            const double cf = conf ? conf[i * (int64_t)frames + f] : law.cal;
+            v = fmax(v, fold_nats(df, ql, tl, cf, law));
+        }
+    }
     if (q_off && q_off[i] < q_off[i+1]) {
+        const int64_t sub_base = count * (int64_t)frames;
         for (int64_t j = q_off[i]; j < q_off[i+1]; ++j) {
-            const float sub = dots[count + p_off[p] + j - q_off[i]];
+            const float sub = dots[sub_base + p_off[p] + j - q_off[i]];
             v = fmax(v, fold_nats(sub, fmax(1.,length_sub[j]), tl, conf_sub[j], law));
         }
         v = fmax(0., v - log(1. + (double)(q_off[i+1] - q_off[i])));

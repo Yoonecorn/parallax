@@ -222,9 +222,9 @@ def test_composition_uses_exact_reachable_band_rows(stride):
 
 def test_legacy_cal_dict_rejected_and_joint_abi(tmp_path):
     """Fix 4 regression: legacy v0.18.0 cal dict without method tag MUST raise ValueError; ABI == 10."""
-    assert fc.SEQCPU_ABI_VERSION == 12
+    assert fc.SEQCPU_ABI_VERSION == 13
     lib = fc._load_seqcpu_lib()
-    assert int(lib.parallax_seqcpu_abi_version()) == 12
+    assert int(lib.parallax_seqcpu_abi_version()) == 13
     bundled = fc.load_bundled_fast_cal()
     assert bundled.get("method") == fc.FAST_CAL_METHOD
     legacy_cal = {
@@ -551,7 +551,7 @@ def test_interval_likelihood_uses_the_original_molecule(stride):
         # All physical subjects have the same length in this database;
         # the normalized likelihood of that length is exactly one.
         w = math.sqrt(math.sqrt((m-ql)*(m-qr)*(n-tl)*(n-tr)) * a*b)
-        w *= math.tanh(rate/2) * math.exp(-rate/2 * (abs(ql-tl)+abs(qr-tr)))
+        w *= math.tanh(rate/2) * math.exp(-rate/2 * (abs(ql-tl)+abs(qr-tr))) * math.exp(-((math.sqrt(m) - math.sqrt(n)) ** 2))
         covered = y - x + stride
         odds = math.sqrt(covered/raw * (t-s+1)/n)
         residue = (1+odds*math.exp(profile[i]))/(1+odds)
@@ -608,10 +608,8 @@ def test_length_prediction_has_unit_mean_on_physical_targets():
     fc._load_seqcpu_lib().fast_cpu_length_normalizer(
         len(lengths), fc._ptr(lengths), fc._ptr(copies), len(query), fc._ptr(query), fc._ptr(scale),
     )
-    d = np.sqrt(query[:, None]) - np.sqrt(lengths)
-    weights = np.exp(scale[:, None] - d*d)
-    assert np.isfinite(weights).all()
-    np.testing.assert_allclose(np.average(weights, axis=1, weights=copies), 1., rtol=2e-11)
+    # Pair-intrinsic length affinity sets DB-empirical normalizer scale identically to 0.0
+    np.testing.assert_array_equal(scale, np.zeros_like(scale))
 
 
 def test_partial_family_is_local_to_a_query_not_a_batch():
