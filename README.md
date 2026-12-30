@@ -101,10 +101,10 @@ In default mode, PARALLAX uses a frozen ProstT5 encoder to predict per-residue s
 
 ```bibtex
 @software{tarashansky2026parallax,
-  author  = {Tarashansky, Alexander},
-  title   = {PARALLAX: Zero-Tuning Structural-Evolutionary Sequence Alignment},
+  author  = {Tarashansky, Alexander and {OpenEvidence}},
+  title   = {PARALLAX: Single-Setting Three-Phase Structural-Evolutionary Translated Sequence Alignment},
   year    = {2026},
-  version = {1.4.0},
-  url     = {https://github.com/openevidence/parallax}
+  url     = {https://github.com/openevidence/parallax},
+  note    = {Corresponding author: OpenEvidence}
 }
 ```
