@@ -96,14 +96,16 @@ In default mode, PARALLAX uses a frozen ProstT5 encoder to predict per-residue s
 
 ## History, Citation & License
 
+- Reproduce open benchmarks & null controls: `python3 benchmarks/reproduce.py --quick` (offline) or `python3 benchmarks/reproduce.py --all --data-dir ./data`
 - Full release notes: [CHANGELOG.md](CHANGELOG.md) (archived per-version benchmark tables in [docs/BENCHMARK_HISTORY.md](docs/BENCHMARK_HISTORY.md)).
 - Released under the [MIT License](LICENSE).
 
 ```bibtex
 @software{tarashansky2026parallax,
   author  = {Tarashansky, Alexander and {OpenEvidence}},
-  title   = {PARALLAX: Single-Setting Three-Phase Structural-Evolutionary Translated Sequence Alignment},
+  title   = {PARALLAX: Zero-Tuning Structural-Evolutionary Sequence Alignment},
   year    = {2026},
+  version = {1.4.0},
   url     = {https://github.com/openevidence/parallax},
   note    = {Corresponding author: OpenEvidence}
 }
