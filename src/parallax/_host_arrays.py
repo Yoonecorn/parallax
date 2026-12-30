@@ -11,14 +11,34 @@ from . import tables as t, dp as d, evalue as e
 _I, _L, _D, _P = C.c_int32, C.c_int64, C.c_double, C.c_void_p
 ARRAYS_ABI_VERSION = 12
 _EXT = ".dylib" if sys.platform == "darwin" else ".so"
+
+
+def _load_arrays_cdll():
+    from ._native_loader import _native_cache_dir
+    cache_dir = _native_cache_dir(create=False)
+    cands = (
+        Path(__file__).parent / f"libparallax_arrays{_EXT}",
+        Path(__file__).parent / "_native" / f"libparallax_arrays{_EXT}",
+        cache_dir / f"libparallax_arrays{_EXT}",
+    )
+    for cand in cands:
+        if not cand.exists():
+            continue
+        try:
+            cand_lib = C.CDLL(str(cand))
+        except OSError:
+            continue
+        abi_fn = getattr(cand_lib, "parallax_arrays_abi_version", None)
+        if abi_fn is None:
+            continue
+        abi_fn.restype = _I
+        if int(abi_fn()) >= ARRAYS_ABI_VERSION:
+            return cand_lib
+    raise AttributeError(f"no libparallax_arrays with ABI >= {ARRAYS_ABI_VERSION}")
+
+
 try:
-    lib = C.CDLL(str(Path(__file__).parent / "_native" / f"libparallax_arrays{_EXT}"))
-    _abi_fn = getattr(lib, "parallax_arrays_abi_version", None)
-    if _abi_fn is None:
-        raise AttributeError(f"stale libparallax_arrays ABI < {ARRAYS_ABI_VERSION}")
-    _abi_fn.restype = _I
-    if int(_abi_fn()) < ARRAYS_ABI_VERSION:
-        raise AttributeError(f"stale libparallax_arrays ABI < {ARRAYS_ABI_VERSION}")
+    lib = _load_arrays_cdll()
     for name, types in [
         ("two_strand", [_L] + [_P] * 4 + [_I] + [_P] * 4),
         ("comp_bias_batch", [_L] + [_P] * 5 + [_D, _P, _I, _D, _D, _L, _I, _I, _P]),
@@ -295,6 +315,17 @@ class NameColumn:
 def target_names(block):
     """Internal read-only access. Do not materialize a public name list."""
     return block._name_data if hasattr(block, '_name_data') else block.names
+
+
+def target_titles(block):
+    """Internal read-only access to persisted target titles, falling back to names."""
+    td = getattr(block, '_title_data', None)
+    if td is not None:
+        return td
+    tl = getattr(block, 'titles', None)
+    if tl is not None:
+        return tl
+    return target_names(block)
 
 
 _TNAMES_BYTES_CACHE: list[tuple[list[str], bytes, np.ndarray]] = []

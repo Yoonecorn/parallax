@@ -793,6 +793,11 @@ if _cand is not None:
                 [ctypes.c_int32] + [ctypes.c_void_p] * 30 + [ctypes.c_float] * 7 + [ctypes.c_int32] + [ctypes.c_void_p] * 6
             )
             _DUAL_LIB.fsw3_tok_v2_trace_box_columns_batch_cpp.restype = None
+        if hasattr(_DUAL_LIB, "fsw3_trace_alignment_batch_cpp"):
+            _DUAL_LIB.fsw3_trace_alignment_batch_cpp.argtypes = (
+                [ctypes.c_int32] + [ctypes.c_void_p] * 28 + [ctypes.c_float] * 7 + [ctypes.c_int32] + [ctypes.c_void_p] * 15
+            )
+            _DUAL_LIB.fsw3_trace_alignment_batch_cpp.restype = None
         if hasattr(_DUAL_LIB, "parallax_cpu_set_rvq_conf_lut"):
             _DUAL_LIB.parallax_cpu_set_rvq_conf_lut.argtypes = [ctypes.c_void_p]
             _DUAL_LIB.parallax_cpu_set_rvq_conf_lut.restype = None
@@ -2701,6 +2706,191 @@ def fsw3_trace_box_columns_batch_fast(
         col_off.ctypes.data, col_cnt.ctypes.data, out_qp.ctypes.data, out_tp.ctypes.data,
     )
     return col_off, col_cnt, out_qp, out_tp
+
+
+def fsw3_trace_alignment_batch_fast(
+    pair_q_idx, pair_t_idx, pair_q_off, pair_q_len,
+    q_offsets, q_aa_flat, q_3di_flat, q_alpha_flat, q_bias_flat,
+    t_offsets, t_aa_flat, t_3di_flat, t_rvq_flat, t_bias_flat,
+    rvq_cb, b62_mat, m3di_mat,
+    go, ge, fs, stop_pen,
+    q_stride: int = 3,
+    q_3di_prof_flat: np.ndarray | None = None,
+    q_tok_p3: dict | None = None,
+    t_tok_p3: dict | None = None,
+    masks: list[list[tuple[int, int, int, int]]] | None = None,
+    want_strings: bool = True,
+    want_mgf: bool = False,
+    aln_cap_hint: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray | None, list[tuple[str, str, np.ndarray]] | None]:
+    """Unified native C++ OpenMP exact alignment string + Waterman-Eggert multi-HSP traceback.
+
+    Calls `fsw3_trace_alignment_batch_cpp` (the exact same `_fsw3_tb_forward_range_impl`
+    recurrence and state machine as primary traceback), guaranteeing 100% column-projection
+    invariance and native OpenMP speed across plain 3Di, `tok_v2`, and `sym_pp`.
+    """
+    pq = np.ascontiguousarray(pair_q_idx, dtype=np.int32)
+    pt = np.ascontiguousarray(pair_t_idx, dtype=np.int32)
+    pqo = np.ascontiguousarray(pair_q_off, dtype=np.int32)
+    pql = np.ascontiguousarray(pair_q_len, dtype=np.int32)
+    P = int(len(pq))
+    if P == 0:
+        return (
+            np.empty((0, 9), dtype=np.int32),
+            np.empty(0, dtype=np.float32),
+            np.empty(0, dtype=np.float32) if want_mgf else None,
+            [] if want_strings else None,
+        )
+    if _DUAL_LIB is None or not hasattr(_DUAL_LIB, "fsw3_trace_alignment_batch_cpp"):
+        raise RuntimeError(
+            "fsw3_trace_alignment_batch_cpp not available in libparallax_fast (ABI v26 required). "
+            "Run `parallax build-native` to compile the native library."
+        )
+
+    qo = np.ascontiguousarray(q_offsets, dtype=np.int64)
+    qa = np.ascontiguousarray(q_aa_flat, dtype=np.uint8)
+    q3 = np.ascontiguousarray(q_3di_flat, dtype=np.uint8)
+    qal = np.ascontiguousarray(q_alpha_flat, dtype=np.float32)
+    qbi = np.ascontiguousarray(q_bias_flat, dtype=np.float32)
+    to = np.ascontiguousarray(t_offsets, dtype=np.int64)
+    ta = np.ascontiguousarray(t_aa_flat, dtype=np.uint8)
+    t3 = np.ascontiguousarray(t_3di_flat, dtype=np.uint8)
+    tr = np.ascontiguousarray(t_rvq_flat, dtype=np.uint16)
+    tb = np.ascontiguousarray(t_bias_flat, dtype=np.uint8) if t_bias_flat is not None else None
+    tb_ptr = tb.ctypes.data if tb is not None else 0
+
+    qp_keep = np.ascontiguousarray(q_3di_prof_flat, dtype=np.int8) if q_3di_prof_flat is not None else None
+    qp_ptr = qp_keep.ctypes.data if qp_keep is not None else 0
+
+    rvq_T = np.ascontiguousarray(rvq_cb.reshape(64, 20).T, dtype=np.float32)
+    b62_T = np.ascontiguousarray(b62_mat[:20, :20].T, dtype=np.float32)
+    m3di_c = np.ascontiguousarray(m3di_mat[:20, :20], dtype=np.float32)
+
+    use_tok = (
+        q_tok_p3 is not None and t_tok_p3 is not None
+        and q_tok_p3.get("q_z_i8") is not None
+        and t_tok_p3.get("t_p3_vq") is not None
+        and (qp_keep is not None or q_tok_p3.get("q_dm_i8") is not None)
+    )
+    if use_tok:
+        qz = np.ascontiguousarray(q_tok_p3["q_z_i8"], dtype=np.int8)
+        qph = np.ascontiguousarray(q_tok_p3["q_phi_u8"], dtype=np.uint8)
+        qtb = np.ascontiguousarray(q_tok_p3["q_tok_bias_u8"], dtype=np.uint8)
+        tvq = np.ascontiguousarray(t_tok_p3["t_p3_vq"], dtype=np.uint8)
+        tpq = np.ascontiguousarray(t_tok_p3["t_tok_pq4"].view(np.uint32), dtype=np.uint32)
+        ttb = np.ascontiguousarray(t_tok_p3["t_tok_bias"], dtype=np.uint8)
+        cb_i8 = np.ascontiguousarray(q_tok_p3["cb_i8"], dtype=np.int8)
+        c256 = np.ascontiguousarray(q_tok_p3["c256_f32"], dtype=np.float32)
+        exp_l = np.ascontiguousarray(q_tok_p3["exp_prof_lut"], dtype=np.float32)
+        phi_t = np.ascontiguousarray(q_tok_p3["phi_t_lut8"], dtype=np.float32)
+        w_tok = float(q_tok_p3["w_tok"])
+        kappa_od = float(q_tok_p3["kappa_over_denom"])
+        psi_tok = float(q_tok_p3["psi_tok"])
+    else:
+        qz = qph = qtb = tvq = tpq = ttb = cb_i8 = c256 = exp_l = phi_t = None
+        w_tok = kappa_od = psi_tok = 0.0
+
+    qdm = np.ascontiguousarray(q_tok_p3["q_dm_i8"], dtype=np.int8) if (q_tok_p3 is not None and q_tok_p3.get("q_dm_i8") is not None) else None
+    qdp = np.ascontiguousarray(q_tok_p3["q_dp_i8"], dtype=np.int8) if (q_tok_p3 is not None and q_tok_p3.get("q_dp_i8") is not None) else None
+
+    if masks is not None:
+        m_off = np.zeros(P + 1, dtype=np.int32)
+        mq0_l, mq1_l, mt0_l, mt1_l = [], [], [], []
+        for k_i in range(P):
+            ml = masks[k_i] if k_i < len(masks) else ()
+            for (q0, q1, t0, t1) in ml:
+                mq0_l.append(int(q0)); mq1_l.append(int(q1))
+                mt0_l.append(int(t0)); mt1_l.append(int(t1))
+            m_off[k_i + 1] = len(mq0_l)
+        if len(mq0_l) > 0:
+            mq0_a = np.asarray(mq0_l, dtype=np.int32)
+            mq1_a = np.asarray(mq1_l, dtype=np.int32)
+            mt0_a = np.asarray(mt0_l, dtype=np.int32)
+            mt1_a = np.asarray(mt1_l, dtype=np.int32)
+        else:
+            m_off = mq0_a = mq1_a = mt0_a = mt1_a = None
+    else:
+        m_off = mq0_a = mq1_a = mt0_a = mt1_a = None
+
+    qs_step = 1 if int(q_stride) == 1 else 3
+    out_tb = np.zeros((P, 9), dtype=np.int32)
+    out_score = np.zeros(P, dtype=np.float32)
+    out_mgf = np.ones(P, dtype=np.float32) if want_mgf else None
+
+    def _run_once(caps: np.ndarray | None):
+        if want_strings and caps is not None:
+            aln_off = np.zeros(P + 1, dtype=np.int64)
+            np.cumsum(caps.astype(np.int64), out=aln_off[1:])
+            tot_c = int(aln_off[-1])
+            out_len = np.zeros(P, dtype=np.int32)
+            out_q = np.empty(max(1, tot_c), dtype=np.uint8)
+            out_t = np.empty(max(1, tot_c), dtype=np.uint8)
+            out_op = np.empty(max(1, tot_c), dtype=np.uint8)
+        else:
+            aln_off = out_len = out_q = out_t = out_op = None
+        _DUAL_LIB.fsw3_trace_alignment_batch_cpp(
+            int(P),
+            pq.ctypes.data, pt.ctypes.data, pqo.ctypes.data, pql.ctypes.data,
+            qo.ctypes.data, qa.ctypes.data, q3.ctypes.data, qal.ctypes.data, qbi.ctypes.data, qp_ptr,
+            qz.ctypes.data if qz is not None else 0,
+            qph.ctypes.data if qph is not None else 0,
+            qtb.ctypes.data if qtb is not None else 0,
+            to.ctypes.data, ta.ctypes.data, t3.ctypes.data, tr.ctypes.data, tb_ptr,
+            tvq.ctypes.data if tvq is not None else 0,
+            tpq.ctypes.data if tpq is not None else 0,
+            ttb.ctypes.data if ttb is not None else 0,
+            rvq_T.ctypes.data, b62_T.ctypes.data, m3di_c.ctypes.data,
+            cb_i8.ctypes.data if cb_i8 is not None else 0,
+            c256.ctypes.data if c256 is not None else 0,
+            exp_l.ctypes.data if exp_l is not None else 0,
+            phi_t.ctypes.data if phi_t is not None else 0,
+            float(go), float(ge), float(fs), float(stop_pen),
+            w_tok, kappa_od, psi_tok,
+            int(q_stride),
+            qdm.ctypes.data if qdm is not None else 0,
+            qdp.ctypes.data if qdp is not None else 0,
+            m_off.ctypes.data if m_off is not None else 0,
+            mq0_a.ctypes.data if mq0_a is not None else 0,
+            mq1_a.ctypes.data if mq1_a is not None else 0,
+            mt0_a.ctypes.data if mt0_a is not None else 0,
+            mt1_a.ctypes.data if mt1_a is not None else 0,
+            out_tb.ctypes.data,
+            out_score.ctypes.data,
+            out_mgf.ctypes.data if out_mgf is not None else 0,
+            aln_off.ctypes.data if aln_off is not None else 0,
+            out_len.ctypes.data if out_len is not None else 0,
+            out_q.ctypes.data if out_q is not None else 0,
+            out_t.ctypes.data if out_t is not None else 0,
+            out_op.ctypes.data if out_op is not None else 0,
+        )
+        return aln_off, out_len, out_q, out_t, out_op
+
+    if not want_strings:
+        _run_once(None)
+        return out_tb, out_score, out_mgf, None
+
+    if aln_cap_hint is not None and len(aln_cap_hint) == P:
+        caps = np.maximum(1, np.asarray(aln_cap_hint, dtype=np.int64))
+    else:
+        t_lens = np.maximum(1, to[pt + 1] - to[pt])
+        caps = np.maximum(1, (pql.astype(np.int64) // qs_step) + t_lens + 8)
+    aln_off, out_len, out_q, out_t, out_op = _run_once(caps)
+    if np.any(out_len > caps):
+        caps = np.maximum(caps, out_len.astype(np.int64) + 8)
+        aln_off, out_len, out_q, out_t, out_op = _run_once(caps)
+
+    aln_list: list[tuple[str, str, np.ndarray]] = []
+    for k_i in range(P):
+        al = int(out_len[k_i])
+        if al <= 0:
+            aln_list.append(("", "", np.empty(0, dtype=np.uint8)))
+        else:
+            o0 = int(aln_off[k_i])
+            q_s = out_q[o0 : o0 + al].tobytes().decode("ascii")
+            t_s = out_t[o0 : o0 + al].tobytes().decode("ascii")
+            op_a = out_op[o0 : o0 + al].copy()
+            aln_list.append((q_s, t_s, op_a))
+    return out_tb, out_score, out_mgf, aln_list
 
 
 class _ProfileColumns(NamedTuple):

@@ -2,7 +2,7 @@
 
 [![PyPI](https://img.shields.io/pypi/v/parallax-align.svg)](https://pypi.org/project/parallax-align/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-&nbsp; Python 3.10+ · [Release v1.4.1](https://github.com/openevidence/parallax/releases/tag/v1.4.1) · [Changelog](CHANGELOG.md)
+&nbsp; Python 3.10+ · [Release v1.4.3](https://github.com/openevidence/parallax/releases/tag/v1.4.3) · [Changelog](CHANGELOG.md)
 
 **PARALLAX** finds remote evolutionary and structural homologs directly from protein or raw DNA sequences—including short reads and frameshifted long reads—with zero dataset-specific tuning. One default covers `blastp`, `blastx`, `tblastn`, and `tblastx` and writes standard 12-column BLAST tabular (`outfmt 6`) output, alongside a pure-CPU `--fast` mode that requires no GPU or neural runtime.
 
@@ -105,7 +105,7 @@ In default mode, PARALLAX uses a frozen ProstT5 encoder to predict per-residue s
   author  = {Tarashansky, Alexander and {OpenEvidence}},
   title   = {PARALLAX: Zero-Tuning Structural-Evolutionary Sequence Alignment},
   year    = {2026},
-  version = {1.4.1},
+  version = {1.4.3},
   url     = {https://github.com/openevidence/parallax},
   note    = {Corresponding author: OpenEvidence}
 }

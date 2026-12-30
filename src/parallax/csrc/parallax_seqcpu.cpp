@@ -213,7 +213,27 @@ static inline bool cpu_supports_avx2_runtime() {
 #endif
 }
 
-extern "C" int32_t parallax_seqcpu_abi_version() { return 13; }
+extern "C" int32_t parallax_seqcpu_abi_version() { return 14; }
+extern "C" void fast_cpu_set_num_threads(int32_t n) {
+#ifdef _OPENMP
+    if (n > 0) omp_set_num_threads((int)n);
+#else
+    (void)n;
+#endif
+}
+extern "C" int32_t fast_cpu_get_max_threads() {
+#ifdef _OPENMP
+    return (int32_t)omp_get_max_threads();
+#else
+    return 1;
+#endif
+}
+static inline int dynamic_pow2_bins(int n_threads, int min_bins = 64, int max_bins = 4096) {
+    int target = std::max(min_bins, n_threads * 2);
+    int p = 1;
+    while (p < target && p < max_bins) p <<= 1;
+    return p;
+}
 extern "C" int32_t parallax_seqcpu_has_avx2() { return cpu_supports_avx2_runtime() ? 1 : 0; }
 
 // =============================================================================
@@ -369,7 +389,7 @@ static void _fast_cpu_prefilter_r11_w7_core(
     std::vector<i16> kth_thr((size_t)Nq, (i16)min_ungap);
 
     struct DiagEntry { u64 key; i32 last_j; i32 end_tp; i32 stamp; };
-    static constexpr int N_BINS = 64;
+    const int N_BINS = dynamic_pow2_bins(n_threads);
     struct ThrWork {
         std::vector<i32> seen_t;
         std::vector<i16> best_s;
@@ -380,7 +400,7 @@ static void _fast_cpu_prefilter_r11_w7_core(
         std::vector<DiagEntry> dtab;
         u32 dmask = 511u;
         u32 dused = 0u;
-        std::vector<std::pair<u32, Cand>> bins[N_BINS];
+        std::vector<std::vector<std::pair<u32, Cand>>> bins;
 
         inline DiagEntry* lookup_or_insert(u64 key, i32 stamp, int cur_j, int diag_win, bool& found) {
             if ((dused + 1u) * 2u >= (dmask + 1u)) {
@@ -426,10 +446,11 @@ static void _fast_cpu_prefilter_r11_w7_core(
         twork[t].hq.reserve(256);
         twork[t].dtab.assign(512u, {0ULL, -1000000, -1, -1});
         twork[t].dmask = 511u;
+        twork[t].bins.resize((size_t)N_BINS);
     }
 
     constexpr i64 T_CHUNK = 32768;
-    static constexpr int PB = 64;
+    const int PB = std::min((int)HS, dynamic_pow2_bins(n_threads));
     const u32 b_per_p = HS / (u32)PB;
     struct RawQSeed { u64 hot; u32 hv; u32 hi; };
     static_assert(sizeof(RawQSeed) == 16, "RawQSeed must stay 16 bytes");
@@ -1476,7 +1497,13 @@ struct TraceOne {
     std::vector<u8> tr{};
     std::vector<i32> H_ring{}, F_ring{}, ckpt_hf{};
 
-    void operator()(i32 qi, i32 ti, int aqp, int atp, i32* dst, Path* matched = nullptr, int pair_band = -2) {
+    void operator()(i32 qi, i32 ti, int aqp, int atp, i32* dst, Path* matched = nullptr, int pair_band = -2,
+                    std::vector<char>* out_q_rev = nullptr, std::vector<char>* out_t_rev = nullptr,
+                    std::vector<u8>* out_ops_rev = nullptr) {
+        static constexpr char AA_LUT[22] = {
+            'A','C','D','E','F','G','H','I','K','L','M','N','P','Q','R','S','T','V','W','Y','*','X'
+        };
+        const bool want_str = (out_q_rev != nullptr && out_t_rev != nullptr);
         const int step = q_stride;
         const u8* q = q_aa_flat + q_offsets[qi];
         const int Lq = (int)(q_offsets[qi + 1] - q_offsets[qi]);
@@ -1488,14 +1515,14 @@ struct TraceOne {
         if (cur_band < 0) cur_band = std::max(Lq / step + 1, Lt);
 
 #if defined(PARALLAX_X86_RUNTIME_AVX512)
-        if (wave_ok && cur_band >= 0 && cur_band < 64) {
+        if (!want_str && wave_ok && cur_band >= 0 && cur_band < 64) {
             const int v = trace_wave(q, Lq, t, Lt, scores, aqp, atp, cur_band, go, ge, mem, dst, matched);
             if (v < INT16_MAX) return;
             if (matched) matched->clear();
         }
 #endif
 #if defined(PARALLAX_X86_RUNTIME_AVX2)
-        if (avx2_ok && cur_band <= (INT32_MAX - 1) / 4) {
+        if (!want_str && avx2_ok && cur_band <= (INT32_MAX - 1) / 4) {
             const int v = step == 3
                 ? sw_band_prefix<true, 3>(q, Lq, t, Lt, scores, aqp, atp, cur_band, go, ge, fs, mem, dst, matched)
                 : sw_band_prefix<true, 1>(q, Lq, t, Lt, scores, aqp, atp, cur_band, go, ge, fs, mem, dst, matched);
@@ -1673,6 +1700,11 @@ struct TraceOne {
                 if (hc <= 3) {
                     q_start = ci; t_start = cj; alen++;
                     const u8 qa_c = q[ci], ta_c = t[cj];
+                    if (want_str) {
+                        out_q_rev->push_back(AA_LUT[qa_c < 22 ? qa_c : 21]);
+                        out_t_rev->push_back(AA_LUT[ta_c < 22 ? ta_c : 21]);
+                        if (out_ops_rev) out_ops_rev->push_back(hc);
+                    }
                     if (matched) matched->push_back({ci, ta_c, (float)v_cur});
                     const int sub_c = (qa_c < 20 && ta_c < 20) ? (int)B62_I8[qa_c][ta_c] : ((qa_c == 20 || ta_c == 20) ? stop_pen : -1);
                     v_cur -= sub_c - ((hc >= 2) ? fs : 0);
@@ -1686,12 +1718,24 @@ struct TraceOne {
                 else { n_go++; mode = 2; }
             } else if (mode == 1) {
                 q_start = ci; t_start = cj; alen++;
+                if (want_str) {
+                    const u8 ta_c = t[cj];
+                    out_q_rev->push_back('-');
+                    out_t_rev->push_back(AA_LUT[ta_c < 22 ? ta_c : 21]);
+                    if (out_ops_rev) out_ops_rev->push_back(4u);
+                }
                 const bool ext = ((code >> 3) & 1u) != 0;
                 v_cur += ext ? ge : go;
                 cj -= 1;
                 if (!ext) mode = 0;
             } else {
                 q_start = ci; t_start = cj; alen++;
+                if (want_str) {
+                    const u8 qa_c = q[ci];
+                    out_q_rev->push_back(AA_LUT[qa_c < 22 ? qa_c : 21]);
+                    out_t_rev->push_back('-');
+                    if (out_ops_rev) out_ops_rev->push_back(5u);
+                }
                 const bool ext = ((code >> 4) & 1u) != 0;
                 v_cur += ext ? ge : go;
                 ci -= step;
@@ -2961,7 +3005,7 @@ extern "C" i64 fast_cpu_prefilter_evidence(i64 Nq, const i64* q_offsets, const u
         }
     }
 
-    constexpr int N_BINS = 64;
+    const int N_BINS = dynamic_pow2_bins(n_threads);
     // Encode both coordinates in a word when possible. Otherwise use the
     // flat address and invert the frame boundaries, also for translated data.
     const u32 shift = bit_width_u32((u32)std::max(0, max_flen - 1));
@@ -2999,7 +3043,7 @@ extern "C" i64 fast_cpu_prefilter_evidence(i64 Nq, const i64* q_offsets, const u
         std::vector<u32> touched;
         std::vector<SeedCoord> target_seeds;
         std::vector<Probe> rows;
-        std::vector<std::pair<u32, Cand>> bins[N_BINS];
+        std::vector<std::vector<std::pair<u32, Cand>>> bins;
     };
     std::vector<ThrWork> twork(n_threads);
     for (auto& s : twork) {
@@ -3010,6 +3054,7 @@ extern "C" i64 fast_cpu_prefilter_evidence(i64 Nq, const i64* q_offsets, const u
         s.best_tp.resize(Nq);
         s.min_d.resize(Nq);
         s.max_d.resize(Nq);
+        s.bins.resize((size_t)N_BINS);
     }
     std::vector<u64> qwords(tot_f_aa);
 #ifdef _OPENMP
@@ -3130,16 +3175,16 @@ extern "C" i64 fast_cpu_prefilter_evidence(i64 Nq, const i64* q_offsets, const u
 #endif
     TripleSets triples;
     if (begin == 1 && finish == line_count) {
-        // Cost model only: estimate empty windows under independent uniform
-        // lookups, and amortize the single-threaded bitset build against block
-        // residue count and thread parallelism so small blocks skip cleanly.
+        // Thread-count-independent cost model: estimate empty windows under
+        // independent uniform lookups so scan layout and output are bit-exact
+        // across 1, 8, 60, 64, and 128 threads.
         double empty = 1.0;
         for (int s = 0; s < finish - begin; ++s) {
             empty *= double(holes_by_line[s]) / double(keys);
         }
         const double saved_per_res = double(finish - begin) * empty - 2.0;
         if (saved_per_res > 0.0 && Nt > 0 &&
-            double(t_offsets[Nt]) * saved_per_res > double(finish - begin) * double(keys) * 4.0 * double(n_threads)) {
+            double(t_offsets[Nt]) * saved_per_res > double(finish - begin) * double(keys) * 4.0) {
             triples.build(runs);
         }
     }
@@ -4622,4 +4667,336 @@ extern "C" void fast_cpu_interval_likelihood(
         out[i] = std::log(direct / 4) + transfer_evidence(
             std::log(linked / direct), residues, family, registration);
     }
+}
+
+// =============================================================================
+// Exact banded alignment string + opcode emission via TraceOne (100% column-
+// projection parity with fast_cpu_local_alignment_mgf on primary HSP #1).
+// =============================================================================
+extern "C" int32_t fast_cpu_trace_banded_strings_one(
+    const u8* q, int32_t Lq, int32_t q_stride,
+    const u8* t, int32_t Lt,
+    int32_t aqp, int32_t atp, int32_t band,
+    int32_t go, int32_t ge, int32_t fs, int32_t stop_pen,
+    i32* out_tb10,
+    char* out_qaln, char* out_taln, u8* out_ops, int32_t aln_cap
+) {
+    if (out_tb10) std::fill_n(out_tb10, 10, 0);
+    if (!q || !t || Lq <= 0 || Lt <= 0 || (q_stride != 1 && q_stride != 3)) return 0;
+    const i64 qo[2] = {0, (i64)Lq};
+    const i64 to[2] = {0, (i64)Lt};
+    i32 dst[10] = {0};
+    std::vector<char> q_rev, t_rev;
+    std::vector<u8> op_rev;
+    const size_t est = (size_t)std::min(Lq / q_stride + Lt + 16, 4096);
+    q_rev.reserve(est);
+    t_rev.reserve(est);
+    if (out_ops) op_rev.reserve(est);
+    TraceOne trace{qo, q, to, t, (int)q_stride, (int)band, (int)go, (int)ge, (int)fs, (int)stop_pen};
+    trace(0, 0, (int)aqp, (int)atp, dst, nullptr, (int)band, &q_rev, &t_rev, out_ops ? &op_rev : nullptr);
+    if (out_tb10) std::copy_n(dst, 10, out_tb10);
+    const int alen = (int)q_rev.size();
+    if (out_qaln && out_taln && aln_cap > 0 && alen > 0) {
+        const int copy_n = std::min(alen, (int)aln_cap);
+        for (int k = 0; k < copy_n; ++k) {
+            out_qaln[k] = q_rev[(size_t)(alen - 1 - k)];
+            out_taln[k] = t_rev[(size_t)(alen - 1 - k)];
+            if (out_ops) out_ops[k] = op_rev[(size_t)(alen - 1 - k)];
+        }
+    }
+    return alen;
+}
+
+// =============================================================================
+// Griewank-checkpointed Waterman-Eggert box-masked Gotoh (+ frameshift) HSP
+// extractor with exact alignment strings, step opcodes, and exact U-stat MGF.
+// Uses bounded O(sqrt(Lq)*Lt) checkpoint memory (never allocates Lq*Lt bytes).
+// =============================================================================
+extern "C" int32_t fast_cpu_sw_b62_masked_hsp_one(
+    const u8* q, int32_t Lq, int32_t q_stride,
+    const u8* t, int32_t Lt,
+    int32_t go, int32_t ge, int32_t fs, int32_t stop_pen,
+    int32_t n_masks,
+    const i32* mask_q0, const i32* mask_q1,
+    const i32* mask_t0, const i32* mask_t1,
+    i32* out_tb10,
+    char* out_qaln, char* out_taln, u8* out_ops, int32_t aln_cap,
+    const double* b62_d, const double* aa_bg,
+    const double* lam_grid, int32_t G, double lam_ref,
+    float* out_mgf,
+    double* out_tau
+) {
+    if (out_tb10) std::fill_n(out_tb10, 10, 0);
+    if (out_mgf) *out_mgf = 1.0f;
+    if (out_tau) *out_tau = 1.0;
+    if (!q || !t || Lq <= 0 || Lt <= 0 || (q_stride != 1 && q_stride != 3)) return 0;
+    static constexpr char AA_LUT[22] = {
+        'A','C','D','E','F','G','H','I','K','L','M','N','P','Q','R','S','T','V','W','Y','*','X'
+    };
+    const int step = (int)q_stride;
+    const i32 NEG = -100000000;
+    const size_t stride = (size_t)Lt;
+    const size_t ring_words = 10 * stride;
+    const bool use_mask = (n_masks > 0 && mask_q0 && mask_q1 && mask_t0 && mask_t1);
+
+    constexpr int TB_STRIP = 128;
+    constexpr int TB_SUPER = 4096;
+    const bool single = ((size_t)Lq * stride <= (size_t(4) << 20));
+    const int strip_rows = single ? (int)Lq : TB_STRIP;
+
+    std::vector<i32> ring(ring_words, 0);
+    std::fill(ring.begin() + 5 * stride, ring.end(), NEG);
+
+    std::vector<u8> bt_strip((size_t)strip_rows * stride, 0);
+    std::vector<i32> outer_ckpt, inner_ckpt;
+    if (!single) {
+        const size_t n_outer = (size_t)(((int)Lq + TB_SUPER - 1) / TB_SUPER);
+        outer_ckpt.resize(n_outer * ring_words);
+    }
+
+    auto run_range = [&](int i_begin, int i_end, int cur_lt, u8* bt_out,
+                         int ck_stride, i32* ck_buf,
+                         i32* best_io, int* bi_io, int* bj_io) {
+        i32* H_ring = ring.data();
+        i32* F_ring = ring.data() + 5 * stride;
+        i32 best = best_io ? *best_io : 0;
+        int bi = bi_io ? *bi_io : 0;
+        int bj = bj_io ? *bj_io : 0;
+        i32 row_mt0[32], row_mt1[32];
+
+        for (int i = i_begin; i < i_end; ++i) {
+            if (ck_stride > 0 && ck_buf != nullptr && ((i - i_begin) % ck_stride) == 0) {
+                const size_t slot = (size_t)((i - i_begin) / ck_stride);
+                std::memcpy(ck_buf + slot * ring_words, ring.data(), ring_words * sizeof(i32));
+            }
+            int n_rm = 0;
+            if (use_mask) {
+                for (int mm = 0; mm < n_masks; ++mm) {
+                    if (i >= mask_q0[mm] && i <= mask_q1[mm]) {
+                        if (n_rm < 32) { row_mt0[n_rm] = mask_t0[mm]; row_mt1[n_rm] = mask_t1[mm]; }
+                        ++n_rm;
+                    }
+                }
+            }
+            auto is_masked = [&](int j) -> bool {
+                if (n_rm == 0) return false;
+                if (n_rm <= 32) {
+                    for (int rm = 0; rm < n_rm; ++rm)
+                        if (j >= row_mt0[rm] && j <= row_mt1[rm]) return true;
+                    return false;
+                }
+                for (int mm = 0; mm < n_masks; ++mm)
+                    if (i >= mask_q0[mm] && i <= mask_q1[mm] && j >= mask_t0[mm] && j <= mask_t1[mm]) return true;
+                return false;
+            };
+
+            const int cur_s = i % 5;
+            i32* Hc = H_ring + (size_t)cur_s * stride;
+            i32* Fc = F_ring + (size_t)cur_s * stride;
+            const bool has_step = (i >= step);
+            const bool has_m2 = (step == 3 && i >= 2);
+            const bool has_m4 = (step == 3 && i >= 4);
+            const i32* Hm_step = has_step ? (H_ring + (size_t)((i - step) % 5) * stride) : nullptr;
+            const i32* Fm_step = has_step ? (F_ring + (size_t)((i - step) % 5) * stride) : nullptr;
+            const i32* Hm2 = has_m2 ? (H_ring + (size_t)((i - 2) % 5) * stride) : nullptr;
+            const i32* Hm4 = has_m4 ? (H_ring + (size_t)((i - 4) % 5) * stride) : nullptr;
+            u8* trow = bt_out ? (bt_out + (size_t)(i - i_begin) * stride) : nullptr;
+
+            const u8 qa = q[i];
+            const int8_t* brow = (qa < 20) ? B62_I8[qa] : nullptr;
+            const bool q_stop = (qa == 20);
+
+            i32 E = NEG; u8 e_ext = 0;
+            i32 prev_h_step = 0, prev_h2 = 0, prev_h4 = 0;
+
+            for (int j = 0; j < cur_lt; ++j) {
+                const i32 next_h_step = Hm_step ? Hm_step[j] : 0;
+                const i32 next_h2 = Hm2 ? Hm2[j] : 0;
+                const i32 next_h4 = Hm4 ? Hm4[j] : 0;
+
+                if (n_rm > 0 && is_masked(j)) {
+                    Hc[j] = 0;
+                    Fc[j] = NEG;
+                    if (trow) trow[j] = 0;
+                    E = NEG; e_ext = 0;
+                    prev_h_step = next_h_step;
+                    prev_h2 = next_h2;
+                    prev_h4 = next_h4;
+                    continue;
+                }
+
+                const u8 ta = t[j];
+                const int sub = (brow && ta < 20) ? (int)brow[ta] : ((q_stop || ta == 20) ? stop_pen : -1);
+                i32 diag = prev_h_step + sub; u8 d_code = 1;
+                if (Hm2) { i32 d2 = prev_h2 + sub - fs; if (d2 > diag) { diag = d2; d_code = 2; } }
+                if (Hm4) { i32 d4 = prev_h4 + sub - fs; if (d4 > diag) { diag = d4; d_code = 3; } }
+
+                i32 f_val = NEG; u8 f_ext = 0;
+                if (Hm_step) {
+                    i32 fo = next_h_step - go, fe = Fm_step[j] - ge;
+                    if (fe > fo) { f_val = fe; f_ext = 1; } else { f_val = fo; f_ext = 0; }
+                }
+                Fc[j] = f_val;
+
+                i32 h = 0; u8 h_code = 0;
+                if (diag > h) { h = diag; h_code = d_code; }
+                if (E > h) { h = E; h_code = 4; }
+                if (f_val > h) { h = f_val; h_code = 5; }
+                Hc[j] = h;
+                if (trow) trow[j] = (u8)(h_code | (e_ext << 3) | (f_ext << 4));
+                if (best_io && h > best) { best = h; bi = i; bj = j; }
+
+                i32 eo = h - go, ee = E - ge;
+                if (ee > eo) { E = ee; e_ext = 1; } else { E = eo; e_ext = 0; }
+                prev_h_step = next_h_step;
+                prev_h2 = next_h2;
+                prev_h4 = next_h4;
+            }
+        }
+        if (best_io) { *best_io = best; *bi_io = bi; *bj_io = bj; }
+    };
+
+    i32 best = 0; int bi = 0, bj = 0;
+    if (single) {
+        run_range(0, (int)Lq, (int)Lt, bt_strip.data(), 0, nullptr, &best, &bi, &bj);
+    } else {
+        run_range(0, (int)Lq, (int)Lt, nullptr, TB_SUPER, outer_ckpt.data(), &best, &bi, &bj);
+    }
+    if (best <= 0) return 0;
+
+    int loaded_super = single ? 0 : -1;
+    int loaded_strip = single ? 0 : -1;
+    int strip_i0 = 0;
+
+    int ci = bi, cj = bj, q_start = bi, t_start = bj;
+    int alen = 0, n_id = 0, n_mis = 0, n_go = 0, n_fs = 0, mode = 0;
+    const bool want_str = (out_qaln != nullptr && out_taln != nullptr && aln_cap > 0);
+    const bool want_mgf = (out_mgf != nullptr && b62_d != nullptr && aa_bg != nullptr && lam_grid != nullptr && G > 0 && lam_ref > 0.0);
+    const bool want_path = (want_mgf || out_tau != nullptr);
+    std::vector<char> q_rev, t_rev;
+    std::vector<u8> op_rev;
+    Path path;
+    if (want_str) { q_rev.reserve(256); t_rev.reserve(256); if (out_ops) op_rev.reserve(256); }
+    if (want_path) path.reserve(256);
+
+    i32 v_cur = best;
+    while (ci >= 0 && cj >= 0) {
+        if (!single) {
+            const int sup = ci / TB_SUPER;
+            const int stp = (ci - sup * TB_SUPER) / TB_STRIP;
+            if (sup != loaded_super) {
+                const int sup_i0 = sup * TB_SUPER;
+                const int sup_i1 = std::min(bi + 1, sup_i0 + TB_SUPER);
+                const size_t n_in = (size_t)((sup_i1 - sup_i0 + TB_STRIP - 1) / TB_STRIP);
+                if (inner_ckpt.size() < n_in * ring_words) inner_ckpt.resize(n_in * ring_words);
+                std::memcpy(ring.data(), outer_ckpt.data() + (size_t)sup * ring_words, ring_words * sizeof(i32));
+                run_range(sup_i0, sup_i1, cj + 1, nullptr, TB_STRIP, inner_ckpt.data(), nullptr, nullptr, nullptr);
+                loaded_super = sup;
+                loaded_strip = -1;
+            }
+            if (stp != loaded_strip) {
+                strip_i0 = sup * TB_SUPER + stp * TB_STRIP;
+                const int strip_i1 = std::min(bi + 1, strip_i0 + TB_STRIP);
+                std::memcpy(ring.data(), inner_ckpt.data() + (size_t)stp * ring_words, ring_words * sizeof(i32));
+                run_range(strip_i0, strip_i1, cj + 1, bt_strip.data(), 0, nullptr, nullptr, nullptr, nullptr);
+                loaded_strip = stp;
+            }
+        }
+        const u8 code = bt_strip[(size_t)(ci - strip_i0) * stride + (size_t)cj];
+        if (mode == 0) {
+            const u8 hc = code & 7u;
+            if (hc == 0) break;
+            if (hc <= 3) {
+                q_start = ci; t_start = cj; alen++;
+                const u8 qa_c = q[ci], ta_c = t[cj];
+                if (want_str) {
+                    q_rev.push_back(AA_LUT[qa_c < 22 ? qa_c : 21]);
+                    t_rev.push_back(AA_LUT[ta_c < 22 ? ta_c : 21]);
+                    if (out_ops) op_rev.push_back(hc);
+                }
+                if (want_path) path.push_back({ci, ta_c, (float)v_cur});
+                const int sub_c = (qa_c < 20 && ta_c < 20) ? (int)B62_I8[qa_c][ta_c] : ((qa_c == 20 || ta_c == 20) ? stop_pen : -1);
+                v_cur -= sub_c - ((hc >= 2) ? fs : 0);
+                if (qa_c < 20 && ta_c < 20 && qa_c == ta_c) n_id++;
+                else n_mis++;
+                if (hc == 2) { n_fs++; ci -= 2; }
+                else if (hc == 3) { n_fs++; ci -= 4; }
+                else { ci -= step; }
+                cj -= 1;
+            } else if (hc == 4) { n_go++; mode = 1; }
+            else { n_go++; mode = 2; }
+        } else if (mode == 1) {
+            q_start = ci; t_start = cj; alen++;
+            if (want_str) {
+                const u8 ta_c = t[cj];
+                q_rev.push_back('-');
+                t_rev.push_back(AA_LUT[ta_c < 22 ? ta_c : 21]);
+                if (out_ops) op_rev.push_back(4u);
+            }
+            const bool ext = ((code >> 3) & 1u) != 0;
+            v_cur += ext ? ge : go;
+            cj -= 1;
+            if (!ext) mode = 0;
+        } else {
+            q_start = ci; t_start = cj; alen++;
+            if (want_str) {
+                const u8 qa_c = q[ci];
+                q_rev.push_back(AA_LUT[qa_c < 22 ? qa_c : 21]);
+                t_rev.push_back('-');
+                if (out_ops) op_rev.push_back(5u);
+            }
+            const bool ext = ((code >> 4) & 1u) != 0;
+            v_cur += ext ? ge : go;
+            ci -= step;
+            if (!ext) mode = 0;
+        }
+    }
+
+    if (out_tau && !path.empty()) {
+        int used[3] = {0, 0, 0};
+        for (const auto& p : path) ++used[(p.i - q_start) % step];
+        int pairs = 0;
+        double variance = 0.0;
+        std::vector<u8> aa_tmp;
+        for (int r = 0; r < step; ++r) {
+            if (!used[r]) continue;
+            pairs += used[r];
+            const int lo = q_start + r;
+            const int width = (bi - lo) / step + 1;
+            aa_tmp.clear();
+            aa_tmp.reserve((size_t)std::max(0, width));
+            for (int ii = lo; ii <= bi; ii += step) aa_tmp.push_back(q[ii]);
+            variance += (double)used[r] * aa_dependence::tau_aa_fn<true>(aa_tmp.data(), (i64)aa_tmp.size(), 1, 20);
+        }
+        *out_tau = pairs ? (variance / (double)pairs) : 1.0;
+    }
+    if (want_mgf && !path.empty()) {
+        double ent = 0.0;
+        for (int a = 0; a < 20; ++a) if (aa_bg[a] > 0.0) ent -= aa_bg[a] * std::log(aa_bg[a]);
+        const double alpha = std::exp(ent);
+        std::vector<double> E_tab((size_t)G * 400);
+        for (int g = 0; g < G; ++g) {
+            const double lg = lam_grid[g];
+            double* eg = E_tab.data() + (size_t)g * 400;
+            for (int a = 0; a < 400; ++a) eg[a] = std::exp(lg * b62_d[a]);
+        }
+        *out_mgf = solve_aligned_hsp_mgf_ratio(path, q, E_tab.data(), aa_bg, alpha, lam_grid, (int)G, lam_ref);
+    }
+
+    if (out_tb10) {
+        out_tb10[0] = q_start; out_tb10[1] = bi;
+        out_tb10[2] = t_start; out_tb10[3] = bj;
+        out_tb10[4] = alen;    out_tb10[5] = n_id;
+        out_tb10[6] = n_mis;   out_tb10[7] = n_go;
+        out_tb10[8] = n_fs;    out_tb10[9] = best;
+    }
+    if (want_str && alen > 0) {
+        const int copy_n = std::min((int)q_rev.size(), (int)aln_cap);
+        for (int k = 0; k < copy_n; ++k) {
+            out_qaln[k] = q_rev[(size_t)(q_rev.size() - 1 - k)];
+            out_taln[k] = t_rev[(size_t)(t_rev.size() - 1 - k)];
+            if (out_ops) out_ops[k] = op_rev[(size_t)(op_rev.size() - 1 - k)];
+        }
+    }
+    return alen;
 }

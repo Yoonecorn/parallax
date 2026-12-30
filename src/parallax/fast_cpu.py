@@ -32,9 +32,33 @@ from typing import Iterator, NamedTuple
 
 import numpy as np
 
+from ._canonical_index import iter_canonical_target_blocks_with_titles
+from ._outfmt import (
+    A3MStreamWriter,
+    DEFAULT_OUTFMT_COLS,
+    InputFormatError,
+    SUPPORTED_OUTFMT_COLS,
+    attach_alignment_fields,
+    build_blastx_a3m_blocks,
+    build_protein_a3m_block,
+    dna_frame,
+    format_hit_line,
+    format_tblastn_frames,
+    format_tblastx_frames,
+    is_a3m_outfmt,
+    iter_sequences_strict,
+    iter_sequences_with_titles_strict,
+    needs_alignment_cols,
+    needs_title_cols,
+    open_text_in as _outfmt_open_text_in,
+    open_text_out as _outfmt_open_text_out,
+    parse_outfmt as _outfmt_parse_outfmt,
+    populate_union_qcovs,
+    sanitize_tsv_text,
+)
 from .tables import AA_BG_PROBS, BLOSUM62_NATS, get_codon_table
 
-SEQCPU_ABI_VERSION = 13
+SEQCPU_ABI_VERSION = 14
 FAST_CAL_METHOD = "sequence_b62_joint_renewal"
 FAST_GO = 11
 FAST_GE = 1
@@ -162,11 +186,8 @@ FAST_DEFAULT_CHUNK_NT = 5_000_000
 FAST_DEFAULT_CHUNK_AA = 1_666_666
 _TRACE_FIELDS = 10  # int32 columns in the native alignment result
 
-_DEFAULT_OUTFMT = [
-    "qseqid", "sseqid", "pident", "length", "mismatch", "gapopen",
-    "qstart", "qend", "sstart", "send", "evalue", "bitscore",
-]
-_VALID_OUTFMT_COLS = set(_DEFAULT_OUTFMT) | {"qlen", "slen", "qcovhsp", "frames"}
+_DEFAULT_OUTFMT = list(DEFAULT_OUTFMT_COLS)
+_VALID_OUTFMT_COLS = set(SUPPORTED_OUTFMT_COLS)
 
 _RC_TRANS = bytes.maketrans(b"ACGTUacgtuNn", b"TGCAAtgcaaNn")
 _BASE_LUT = np.full(256, 4, dtype=np.uint8)
@@ -186,31 +207,31 @@ _SEQCPU_LIB = None
 _HA_LIB = None
 
 
-def _parse_outfmt(outfmt: str | None) -> list[str]:
-    if not outfmt:
-        return list(_DEFAULT_OUTFMT)
-    toks = outfmt.strip().split()
-    if toks and toks[0] == "6":
-        toks = toks[1:]
-    if not toks:
-        return list(_DEFAULT_OUTFMT)
-    bad = [t for t in toks if t not in _VALID_OUTFMT_COLS]
-    if bad:
-        raise ValueError(f"Unsupported --outfmt column(s): {', '.join(bad)}. Supported: {', '.join(sorted(_VALID_OUTFMT_COLS))}")
-    return toks
+def _parse_outfmt(outfmt: str | list[str] | tuple[str, ...] | None) -> list[str]:
+    return list(_outfmt_parse_outfmt(outfmt))
 
 
 def _candidate_lib_paths(stem: str) -> list[Path]:
+    from ._native_loader import _native_cache_dir
     here = Path(__file__).resolve().parent
     exts = (".dylib", ".so") if sys.platform == "darwin" else (".so",)
     out: list[Path] = []
     for ext in exts:
         out.append(here / f"{stem}{ext}")
         out.append(here / "_native" / f"{stem}{ext}")
-    cache = Path(os.environ.get("XDG_CACHE_HOME") or (Path.home() / ".cache")) / "parallax" / "native"
+    cache = _native_cache_dir(create=False)
     for ext in exts:
         out.append(cache / f"{stem}{ext}")
     return out
+
+
+def set_fast_cpu_threads(threads: int | None) -> None:
+    if threads is None or int(threads) <= 0:
+        return
+    lib = _load_seqcpu_lib()
+    fn = getattr(lib, "fast_cpu_set_num_threads", None)
+    if fn is not None:
+        fn(int(threads))
 
 
 def _load_seqcpu_lib():
@@ -332,6 +353,25 @@ def _load_seqcpu_lib():
         lib.fast_cpu_b62_mgf_two_sided.restype = None
         lib.fast_cpu_set_force_scalar.argtypes = [_I]
         lib.fast_cpu_set_force_scalar.restype = None
+        lib.fast_cpu_set_num_threads.argtypes = [ctypes.c_int32]
+        lib.fast_cpu_set_num_threads.restype = None
+        lib.fast_cpu_get_max_threads.argtypes = []
+        lib.fast_cpu_get_max_threads.restype = ctypes.c_int32
+        lib.fast_cpu_trace_banded_strings_one.argtypes = [
+            _P, ctypes.c_int32, ctypes.c_int32, _P, ctypes.c_int32,
+            ctypes.c_int32, ctypes.c_int32, ctypes.c_int32,
+            ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32,
+            _P, _P, _P, _P, ctypes.c_int32,
+        ]
+        lib.fast_cpu_trace_banded_strings_one.restype = ctypes.c_int32
+        lib.fast_cpu_sw_b62_masked_hsp_one.argtypes = [
+            _P, ctypes.c_int32, ctypes.c_int32, _P, ctypes.c_int32,
+            ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32,
+            ctypes.c_int32, _P, _P, _P, _P,
+            _P, _P, _P, _P, ctypes.c_int32,
+            _P, _P, _P, ctypes.c_int32, _D, _P, _P,
+        ]
+        lib.fast_cpu_sw_b62_masked_hsp_one.restype = ctypes.c_int32
         _SEQCPU_LIB = lib
         return lib
     raise RuntimeError(
@@ -370,22 +410,11 @@ def _ptr(arr: np.ndarray | None) -> int:
 
 
 def _open_text_in(path: str | Path):
-    if str(path) == "-":
-        return sys.stdin, False
-    p = Path(path)
-    if p.suffix.lower() == ".gz":
-        return gzip.open(p, "rt"), True
-    return open(p, "rt"), True
+    return _outfmt_open_text_in(path)
 
 
 def _open_text_out(path: str | Path):
-    if str(path) == "-":
-        return sys.stdout, False
-    p = Path(path)
-    p.parent.mkdir(parents=True, exist_ok=True)
-    if p.suffix.lower() == ".gz":
-        return gzip.open(p, "wt"), True
-    return open(p, "wt"), True
+    return _outfmt_open_text_out(path)
 
 
 def _parse_header_name(header_body: str, rec_idx: int) -> str:
@@ -393,7 +422,18 @@ def _parse_header_name(header_body: str, rec_idx: int) -> str:
     return parts[0] if parts else f"seq_{rec_idx}"
 
 
-def iter_sequences_fast(path: str | Path, strict_format: bool = False) -> Iterator[tuple[str, str]]:
+def iter_sequences_with_titles_fast(path: str | Path) -> Iterator[tuple[str, str, str]]:
+    yield from iter_sequences_with_titles_strict(path)
+
+
+def iter_sequences_fast(path: str | Path, strict_format: bool = True) -> Iterator[tuple[str, str]]:
+    if strict_format:
+        yield from iter_sequences_strict(path)
+        return
+    yield from _iter_sequences_fast_legacy(path, strict_format=False)
+
+
+def _iter_sequences_fast_legacy(path: str | Path, strict_format: bool = False) -> Iterator[tuple[str, str]]:
     f, close = _open_text_in(path)
     rec_idx = 0
     saw_nonempty = False
@@ -517,17 +557,7 @@ def makedb_aa_only(
 ) -> dict:
     """Build a lightweight, target-order-invariant `aa_only` `.pxdb` index in pure CPU (~1.08 B/res)."""
     t0 = time.perf_counter()
-    # Read & validate all input sequences BEFORE modifying any existing index directory!
     from itertools import accumulate
-
-    # The uint8 lookup is also a byte translation table. Keep each payload
-    # as bytes for both the digest and the eventual file, without an array per item.
-    table = _AA_ASCII_LUT.tobytes()
-    items: list[tuple[bytes, int, str, bytes]] = []
-    for name, seq in iter_sequences_fast(fasta_path, strict_format=True):
-        data = seq.encode("ascii", "replace").translate(table)
-        h = hashlib.blake2b(data, digest_size=8).digest()
-        items.append((h, len(data), name, data))
 
     out = Path(out_dir)
     if (out / "blocks").exists() and not (out / "manifest.json").is_file():
@@ -535,16 +565,12 @@ def makedb_aa_only(
             f"Directory {out} already contains a 'blocks/' entry without a PARALLAX manifest.json. "
             "Refusing to overwrite an unrelated directory; pass a dedicated index path."
         )
-    if len(items) == 0 and (out / "manifest.json").is_file():
+    has_existing_nonempty = False
+    if (out / "manifest.json").is_file():
         old_man = json.loads((out / "manifest.json").read_text())
-        if int(old_man.get("total_targets", 0)) > 0:
-            raise ValueError(
-                f"Refusing to overwrite non-empty index {out} with empty input {fasta_path}. "
-                "Remove the existing directory explicitly if you intend to create an empty index."
-            )
+        has_existing_nonempty = int(old_man.get("total_targets", 0)) > 0
 
-    items.sort(key=lambda x: (x[0], x[1], x[2]))
-    # Create output directory via normal mkdir (respects umask, preserves symlinks, `.`, read-only parents, and bystander files!)
+    table = _AA_ASCII_LUT.tobytes()
     out.mkdir(parents=True, exist_ok=True)
     tok = f"{os.getpid()}_{secrets.token_hex(6)}"
     stage = out / f".pxdb_stage_{tok}"
@@ -554,40 +580,59 @@ def makedb_aa_only(
 
     try:
         (stage / "blocks").mkdir(parents=True, exist_ok=True)
-        total_targets = len(items)
-        total_aa = sum(x[1] for x in items)
+        total_targets = 0
+        total_aa = 0
         n_blocks = 0
-        cur_start = 0
-        while cur_start < total_targets or (total_targets == 0 and n_blocks == 0):
-            cur_aa = 0
-            cur_end = cur_start
-            while cur_end < total_targets and (cur_end == cur_start or cur_aa + items[cur_end][1] <= block_aa_limit):
-                cur_aa += items[cur_end][1]
-                cur_end += 1
-            sub = items[cur_start:cur_end]
-            bdir = stage / "blocks" / f"b{n_blocks:04d}"
+
+        for bid, blk_recs in iter_canonical_target_blocks_with_titles(
+            fasta_path, int(block_aa_limit), iter_sequences_with_titles_fast
+        ):
+            if not blk_recs and n_blocks > 0:
+                continue
+            bdir = stage / "blocks" / f"b{bid:04d}"
             bdir.mkdir(parents=True, exist_ok=True)
-            n_b = len(sub)
-            ends = accumulate((x[1] for x in sub), initial=0)
+            n_b = len(blk_recs)
+            encoded = [r[1].encode("ascii", "replace").translate(table) for r in blk_recs]
+            ends = accumulate((len(b) for b in encoded), initial=0)
             offsets = np.fromiter(ends, dtype=np.int64, count=n_b + 1)
             np.save(bdir / "t_offsets.npy", offsets)
-            # The NPY payload is a single contiguous vector. Write its pieces
-            # with no separators instead of allocating and copying a whole block.
             with (bdir / "t_aa.npy").open("wb", buffering=1 << 17) as fp:
                 np.lib.format.write_array_header_1_0(fp, {
                     "descr": np.dtype(np.uint8).str, "fortran_order": False,
                     "shape": (int(offsets[-1]),),
                 })
-                fp.writelines(x[3] for x in sub)
-            (bdir / "names.txt").write_text("\n".join(x[2] for x in sub) + ("\n" if sub else ""))
+                fp.writelines(encoded)
+            del encoded
+            (bdir / "names.txt").write_text("\n".join(r[0] for r in blk_recs) + ("\n" if blk_recs else ""))
+            (bdir / "titles.txt").write_text(
+                "\n".join(sanitize_tsv_text(r[2]) for r in blk_recs) + ("\n" if blk_recs else "")
+            )
             (bdir / "block_meta.json").write_text(json.dumps({
-                "block_id": n_blocks, "n_targets": n_b, "total_aa": int(offsets[-1]), "mode": "aa_only",
+                "block_id": bid, "n_targets": n_b, "total_aa": int(offsets[-1]), "mode": "aa_only",
             }, indent=2) + "\n")
             (bdir / ".done").write_text("ok\n")
+            total_targets += n_b
+            total_aa += int(offsets[-1])
             n_blocks += 1
-            cur_start = cur_end
-            if total_targets == 0:
-                break
+
+        if total_targets == 0:
+            if has_existing_nonempty:
+                raise ValueError(
+                    f"Refusing to overwrite non-empty index {out} with empty input {fasta_path}. "
+                    "Remove the existing directory explicitly if you intend to create an empty index."
+                )
+            if n_blocks == 0:
+                bdir = stage / "blocks" / "b0000"
+                bdir.mkdir(parents=True, exist_ok=True)
+                np.save(bdir / "t_offsets.npy", np.zeros(1, dtype=np.int64))
+                np.save(bdir / "t_aa.npy", np.empty(0, dtype=np.uint8))
+                (bdir / "names.txt").write_text("")
+                (bdir / "titles.txt").write_text("")
+                (bdir / "block_meta.json").write_text(json.dumps({
+                    "block_id": 0, "n_targets": 0, "total_aa": 0, "mode": "aa_only",
+                }, indent=2) + "\n")
+                (bdir / ".done").write_text("ok\n")
+                n_blocks = 1
 
         manifest = {
             "format_version": 2, "format_schema": 2, "scoring_version": 11,
@@ -808,7 +853,7 @@ def _pair_bonferroni_area_vec(
 
 
 def _format_hit_row(cols: list[str], rec: dict) -> str:
-    return "\t".join(str(rec[c]) for c in cols) + "\n"
+    return format_hit_line(rec, tuple(cols)) + "\n"
 
 
 def _window_spans(L: int, win: int, stride: int) -> list[tuple[int, int]]:
@@ -839,11 +884,11 @@ class _TargetBlocks:
     def __init__(self):
         self.parts = []
         self.names = []
+        self.titles = []
         self.maps = []
 
-    def add(self, a, b, path):
-        name = path / "names.txt"
-        raw = name.read_bytes()
+    def _load_label_file(self, path: Path, n_expected: int):
+        raw = path.read_bytes()
         text = raw.decode()
         if (text and not text.endswith("\n")) or any(
             c in text for c in "\r\v\f\x1c\x1d\x1e\x85\u2028\u2029"
@@ -851,12 +896,25 @@ class _TargetBlocks:
             cuts, data = _label_buffer(text.splitlines())
         else:
             cuts = np.r_[0, np.flatnonzero(np.frombuffer(raw, np.uint8) == 10) + 1].astype(np.int64)
-            data = np.memmap(name, np.uint8, "r") if raw else np.empty(0, np.uint8)
-        if len(cuts) != b - a + 1 or len(data) != cuts[-1]:
+            data = np.memmap(path, np.uint8, "r") if raw else np.empty(0, np.uint8)
+        if len(cuts) != n_expected + 1 or len(data) != cuts[-1]:
+            return None, None
+        return _Labels(cuts, np.asarray(data)), (data if isinstance(data, np.memmap) else None)
+
+    def add(self, a, b, path):
+        name = path / "names.txt"
+        lbl, data_mm = self._load_label_file(name, b - a)
+        if lbl is None:
             raise ValueError("Inconsistent sequence index")
+        t_path = path / "titles.txt"
+        tlbl, t_mm = (self._load_label_file(t_path, b - a) if t_path.is_file() else (None, None))
+        if tlbl is None:
+            tlbl = lbl
+            t_mm = None
         off, aa = (np.load(path / f, mmap_mode="r") for f in ("t_offsets.npy", "t_aa.npy"))
-        self.maps.append([m for m in (off, aa, data) if isinstance(m, np.memmap)])
-        self.names.append(_Labels(cuts, np.asarray(data)))
+        self.maps.append([m for m in (off, aa, data_mm, t_mm) if isinstance(m, np.memmap)])
+        self.names.append(lbl)
+        self.titles.append(tlbl)
         self.parts.append((a, b, off, aa))
 
     def drop(self, i):
@@ -865,16 +923,17 @@ class _TargetBlocks:
                 if len(m):
                     m._mmap.madvise(mmap.MADV_DONTNEED)
 
-    def take(self, lib, rows):
+    def take(self, lib, rows, *, use_titles: bool = False):
+        src_list = self.titles if use_titles else self.names
         if rows is None:
-            return self.names[0]
+            return src_list[0]
         lengths = np.empty(len(rows), np.int64)
         for i, (a, b, _, _) in enumerate(self.parts):
             left, right = np.searchsorted(rows, [a, b])
             ids = rows[left:right] - a
-            src = self.names[i].offsets
+            src = src_list[i].offsets
             lengths[left:right] = src[ids + 1] - src[ids]
-        return _Labels(*self.read(lib, lengths, rows, labels=True))
+        return _Labels(*self.read(lib, lengths, rows, labels=True, use_titles=use_titles))
 
     def __len__(self):
         return len(self.parts)
@@ -882,18 +941,19 @@ class _TargetBlocks:
     def __getitem__(self, i):
         return self.parts[i]
 
-    def read(self, lib, lengths, rows, labels=False):
+    def read(self, lib, lengths, rows, labels=False, *, use_titles: bool = False):
         """Gather sorted, distinct row numbers, one resident block at a time."""
         rows = np.ascontiguousarray(rows, dtype=np.int32)
         off = np.r_[0, np.cumsum(lengths if labels else lengths[rows], dtype=np.int64)]
         aa = np.empty(off[-1], np.uint8)
         if not len(aa):
             return off, aa
+        src_list = self.titles if use_titles else self.names
         for i, (a, b, src, seq) in enumerate(self.parts):
             left, right = np.searchsorted(rows, [a, b])
             if right > left:
                 if labels:
-                    src, seq = self.names[i]
+                    src, seq = src_list[i]
                 lib.fast_cpu_gather_targets(
                     right - left, a, _ptr(rows[left:]), _ptr(src), _ptr(seq), _ptr(off[left:]), _ptr(aa)
                 )
@@ -1603,6 +1663,8 @@ class _AlignmentRows(NamedTuple):
     target_order: np.ndarray
     donor_ok: np.ndarray | None = None
     mgf_path: np.ndarray | None = None
+    pair_bands: np.ndarray | None = None
+    c_band: int = FAST_UNSEEDED_BAND
 
 
 def _query_columns(recs, mode, genetic_code) -> _QueryColumns:
@@ -1757,7 +1819,7 @@ def _nominate(
     return pq, pt, pqp, ptp, donor_ok, dmin_c, dmax_c
 
 
-def _materialize(idx, lib, proposed):
+def _materialize(idx, lib, proposed, *, want_titles: bool = False):
     if len(proposed) == 7:
         pq, pt, qp, tp, donor, dmin, dmax = proposed
     else:
@@ -1766,11 +1828,14 @@ def _materialize(idx, lib, proposed):
     lengths, blocks, _, tie, _, _, _ = _catalog(idx, lib)
     pt, off, aa, ids = blocks.gather(lib, lengths, pt)
     labels = blocks.take(lib, ids)
+    titles = blocks.take(lib, ids, use_titles=True) if want_titles else None
     if ids is not None:
         tie = tie[ids]
     if dmin is not None and dmax is not None:
-        return pq, pt, qp, tp, off, aa, labels, tie, donor, dmin, dmax
-    return pq, pt, qp, tp, off, aa, labels, tie, donor
+        res_t = (pq, pt, qp, tp, off, aa, labels, tie, donor, dmin, dmax)
+    else:
+        res_t = (pq, pt, qp, tp, off, aa, labels, tie, donor)
+    return (res_t, titles) if want_titles else res_t
 
 
 def _align_nominations(lib, query, nominated, band: int | None = None, memo=None) -> _AlignmentRows:
@@ -1871,6 +1936,8 @@ def _align_nominations(lib, query, nominated, band: int | None = None, memo=None
         target_order,
         donor_ok,
         mgf_path,
+        pair_bands,
+        int(c_band),
     )
 
 
@@ -1944,7 +2011,10 @@ def _search_chunk(
     encode=False,
     row_budget=None,
     allow_peer_transfer: bool = True,
+    max_hsps: int = 1,
+    emit_aln_ops: bool = False,
 ):
+    want_titles = needs_title_cols(cols)
     query = _query_columns(recs, mode, genetic_code)
     tp0 = time.perf_counter()
     proposed = _nominate(
@@ -1958,6 +2028,7 @@ def _search_chunk(
         t_page = time.perf_counter()
         stop = len(recs)
         page = proposed
+        page_titles = None
         if proposed is not None:
             # Bound the number of integer traceback fields, not just inputs.
             # Group complete molecules; both orientations, all their windows
@@ -1969,11 +2040,18 @@ def _search_chunk(
                 stop = max(first + 1, int(query.strand_to_q[pq[last]]))
             end = np.searchsorted(pq, np.searchsorted(query.strand_to_q, stop))
             s = slice(begin, end)
-            page = _materialize(idx, lib, (pq[s], pt[s], qp[s], tp[s], donor[s], dmin[s], dmax[s])) if end > begin else None
+            if end > begin:
+                if want_titles:
+                    page, page_titles = _materialize(idx, lib, (pq[s], pt[s], qp[s], tp[s], donor[s], dmin[s], dmax[s]), want_titles=True)
+                else:
+                    page = _materialize(idx, lib, (pq[s], pt[s], qp[s], tp[s], donor[s], dmin[s], dmax[s]))
+            else:
+                page = None
         t_pref += time.perf_counter() - t_page
         hits, st = _score_page(
             recs, idx, lib, query, page, evalue, max_target_seqs, cols, cal_d,
             allow_multi_target_per_window, subject_lengths, encode, allow_peer_transfer,
+            max_hsps=max_hsps, t_titles=page_titles, emit_aln_ops=emit_aln_ops,
         )
         del page
         st["t_pref"] = t_pref
@@ -1983,8 +2061,42 @@ def _search_chunk(
         first = stop
 
 
+def _trace_banded_aln_one(lib, q_slice: np.ndarray, t_slice: np.ndarray, q_stride: int, aqp: int, atp: int, band: int):
+    """Exact primary alignment string + opcode emission from TraceOne."""
+    Lq = len(q_slice)
+    Lt = len(t_slice)
+    cap = max(32, (Lq // q_stride) + Lt + 16)
+    tb10 = np.zeros(10, dtype=np.int32)
+    q_buf = np.empty(cap, dtype=np.uint8)
+    t_buf = np.empty(cap, dtype=np.uint8)
+    op_buf = np.empty(cap, dtype=np.uint8)
+    alen = int(lib.fast_cpu_trace_banded_strings_one(
+        _ptr(q_slice), int(Lq), int(q_stride),
+        _ptr(t_slice), int(Lt),
+        int(aqp), int(atp), int(band),
+        FAST_GO, FAST_GE, FAST_FS, FAST_STOP_PEN,
+        _ptr(tb10), _ptr(q_buf), _ptr(t_buf), _ptr(op_buf), int(cap),
+    ))
+    if alen > cap:
+        cap = alen + 16
+        q_buf = np.empty(cap, dtype=np.uint8)
+        t_buf = np.empty(cap, dtype=np.uint8)
+        op_buf = np.empty(cap, dtype=np.uint8)
+        alen = int(lib.fast_cpu_trace_banded_strings_one(
+            _ptr(q_slice), int(Lq), int(q_stride),
+            _ptr(t_slice), int(Lt),
+            int(aqp), int(atp), int(band),
+            FAST_GO, FAST_GE, FAST_FS, FAST_STOP_PEN,
+            _ptr(tb10), _ptr(q_buf), _ptr(t_buf), _ptr(op_buf), int(cap),
+        ))
+    if alen <= 0:
+        return "", "", np.empty(0, dtype=np.uint8)
+    return q_buf[:alen].tobytes().decode("ascii"), t_buf[:alen].tobytes().decode("ascii"), op_buf[:alen].copy()
+
+
 def _score_page(recs, idx, lib, query, proposed, evalue, max_target_seqs, cols, cal_d,
-                allow_multi_target_per_window, subject_lengths, encode, allow_peer_transfer):
+                allow_multi_target_per_window, subject_lengths, encode, allow_peer_transfer,
+                max_hsps: int = 1, t_titles=None, emit_aln_ops: bool = False):
     (
         q_names, q_raw_lens, q_lens_aa, strand_to_q, strand_is_rc,
         strand_wstart, strand_wend, q_offsets, q_aa_flat, q_stride,
@@ -2010,7 +2122,7 @@ def _score_page(recs, idx, lib, query, proposed, evalue, max_target_seqs, cols, 
         pq, pt, pqp, ptp, p_qoff,
         p_qlen, tl_full, sc_fwd, tau, local_off,
         local_len, aligned, t_offsets, t_aa, t_names,
-        target_order, donor_ok, mgf_path,
+        target_order, donor_ok, mgf_path, pair_bands, c_band_used,
     ) = _align_nominations(lib, query, proposed, memo=memo)
     del proposed
     Nt, n_dp_total = len(t_offsets) - 1, len(pq)
@@ -2080,16 +2192,23 @@ def _score_page(recs, idx, lib, query, proposed, evalue, max_target_seqs, cols, 
 
     tb_pq = pq[sel_k]
     tb_out = aligned[sel_k]
-    del aligned, t_aa, sel_k
+    tb_pqp = pqp[sel_k]
+    tb_ptp = ptp[sel_k]
+    tb_bands = pair_bands[sel_k] if pair_bands is not None else None
+    del aligned, sel_k
     t_tb += time.perf_counter() - tb0
 
+    want_a3m = is_a3m_outfmt(cols)
+    want_aln = needs_alignment_cols(cols)
+    want_qcovs = ("qcovs" in cols)
     is_default_cols = (cols == _DEFAULT_OUTFMT)
+    max_hsps_i = max(1, int(max_hsps))
     sw_list = strand_wstart.tolist()
     we_list = strand_wend.tolist()
     rc_list = strand_is_rc.tolist()
-    tb_iter = struct.iter_unpack("=10i", memoryview(tb_out))
 
-    if encode and is_default_cols and np.all(tb_out[:, 4] > 0):
+    if encode and is_default_cols and max_hsps_i == 1 and (not want_a3m) and np.all(tb_out[:, 4] > 0):
+        del t_aa
         ws = strand_wstart[tb_pq]
         qstart = ws + tb_out[:, 0] + 1
         qend = ws + tb_out[:, 1] + q_stride
@@ -2099,7 +2218,7 @@ def _score_page(recs, idx, lib, query, proposed, evalue, max_target_seqs, cols, 
             qstart[rev] = we[rev] - tb_out[rev, 0]
             qend = np.minimum(np.asarray(q_raw_lens)[tb_qi], qend)
             qend[rev] = np.maximum(1, we[rev] - tb_out[rev, 1] - 2)
-        width = 160  # Enough for the ten numeric columns, with fallback on overflow.
+        width = 160
         lengths = label_offsets[tb_pt + 1] - label_offsets[tb_pt] - 1
         slots = np.r_[0, np.cumsum(lengths + width, dtype=np.int64)]
         text = np.empty(slots[-1], np.uint8)
@@ -2113,40 +2232,291 @@ def _score_page(recs, idx, lib, query, proposed, evalue, max_target_seqs, cols, 
                 "t_pref": t_pref, "t_dp": t_dp, "t_ev": t_ev, "t_tb": t_tb,
                 "n_dp": n_dp_total, "n_surv": n_surv_total,
             }
-    per_q_hits = [[] for _ in recs]
-    for qi, ti, ev_v, bs_v, si, (qs0, qe0, ts0, te0_t, alen, n_id, n_mis, n_go, n_fs, _) in zip(
-        tb_qi.tolist(), tb_pt.tolist(), tb_ev.tolist(), tb_bs.tolist(), tb_pq.tolist(), tb_iter
-    ):
-        if alen <= 0:
-            continue
-        pident = 100.0 * n_id / alen
+
+    def _build_hit_dict(qi: int, ti: int, si: int, ev_v: float, bs_v: float, tb10_row, qaln_s: str = "", taln_s: str = "", ops_a=None):
+        qs0, qe0, ts0, te0_t, alen, n_id, n_mis, n_go, n_fs, raw_sc = (int(x) for x in tb10_row)
+        pident = 100.0 * n_id / max(1, alen)
         tlen_aa = int(t_offsets[ti + 1] - t_offsets[ti])
         ws = sw_list[si]; we = we_list[si]
         if is_prot:
             qstart, qend = ws + qs0 + 1, ws + qe0 + 1
-            qcov = 100.0 * (abs(qend - qstart) + 1) / max(1, q_raw_lens[qi])
+            qcov = min(100.0, 100.0 * (abs(qend - qstart) + 1) / max(1, q_raw_lens[qi]))
+            qfr = 0
             frame_str = "0"
+            s_q0, s_q1 = ws + qs0, ws + qe0 + 1
         else:
             qlen_nt = q_raw_lens[qi]
             if not rc_list[si]:
                 qstart = ws + qs0 + 1
                 qend = min(qlen_nt, ws + qe0 + 3)
-                frame_str = str(((ws + qs0) % 3) + 1)
+                qfr = ((ws + qs0) % 3) + 1
+                s_q0, s_q1 = ws + qs0, min(qlen_nt, ws + qe0 + 3)
             else:
                 qstart = we - qs0
                 qend = max(1, we - (qe0 + 2))
-                frame_str = str(-(((qlen_nt - qstart) % 3) + 1))
-            qcov = 100.0 * (abs(qend - qstart) + 1) / max(1, qlen_nt)
-        row_dict = {
-            "qseqid": q_names[qi], "sseqid": t_names.at(ti),
-            "pident": f"{pident:.2f}", "length": alen, "mismatch": n_mis, "gapopen": n_go,
+                qfr = -(((qlen_nt - qstart) % 3) + 1)
+                s_q0 = qlen_nt - we + qs0
+                s_q1 = min(qlen_nt, qlen_nt - we + qe0 + 3)
+            frame_str = str(qfr)
+            qcov = min(100.0, 100.0 * (abs(qend - qstart) + 1) / max(1, qlen_nt))
+        scov = min(100.0, 100.0 * (te0_t - ts0 + 1) / max(1, tlen_aa))
+        sname = t_names.at(ti)
+        stitle = t_titles.at(ti) if t_titles is not None else sname
+        rd = {
+            "qseqid": q_names[qi], "sseqid": sname,
+            "stitle": stitle, "salltitles": stitle,
+            "pident": pident, "length": alen, "mismatch": n_mis, "gapopen": n_go,
             "qstart": qstart, "qend": qend, "sstart": ts0 + 1, "send": te0_t + 1,
-            "evalue": f"{ev_v:.2e}", "bitscore": f"{bs_v:.1f}",
-            "qlen": q_raw_lens[qi], "slen": tlen_aa, "qcovhsp": f"{min(100.0, qcov):.1f}", "frames": frame_str,
+            "evalue": ev_v, "bitscore": bs_v, "score": raw_sc,
+            "qlen": q_raw_lens[qi], "slen": tlen_aa,
+            "qcovhsp": qcov, "scovhsp": scov,
+            "frames": frame_str, "qframe": qfr, "sframe": 0,
+            "n_fs": n_fs, "frameshifts": n_fs,
+            "s_qstart": s_q0, "s_qend": s_q1,
+            "_ti": ti,
         }
-        tn = row_dict["sseqid"]
-        line = _format_hit_row(cols, row_dict)
-        per_q_hits[qi].append((ev_v, -bs_v, tn, line))
+        if want_aln and qaln_s:
+            attach_alignment_fields(rd, qaln_s, taln_s)
+            if ops_a is not None:
+                rd["_aln_ops"] = ops_a
+        return rd
+
+    # 1. Build primary HSP #1 dicts (using exact TraceOne strings when alignment columns are requested)
+    primary_by_q_t: dict[tuple[int, int], list[dict]] = {}
+    primary_order_by_q: list[list[tuple[int, int]]] = [[] for _ in recs]
+    global_masks: dict[tuple[int, int], list[tuple[bool, int, int, int, int]]] = {}
+
+    tb_iter = struct.iter_unpack("=10i", memoryview(tb_out))
+    for row_i, (qi, ti, ev_v, bs_v, si, tb_row) in enumerate(zip(
+        tb_qi.tolist(), tb_pt.tolist(), tb_ev.tolist(), tb_bs.tolist(), tb_pq.tolist(), tb_iter
+    )):
+        if tb_row[4] <= 0:
+            continue
+        qaln_s, taln_s, ops_a = "", "", None
+        if want_aln:
+            q_sl = q_aa_flat[int(q_offsets[si]) : int(q_offsets[si + 1])]
+            t_sl = t_aa[int(t_offsets[ti]) : int(t_offsets[ti + 1])]
+            b_use = int(tb_bands[row_i]) if tb_bands is not None else int(c_band_used)
+            qaln_s, taln_s, ops_a = _trace_banded_aln_one(
+                lib, q_sl, t_sl, q_stride, int(tb_pqp[row_i]), int(tb_ptp[row_i]), b_use,
+            )
+        rd = _build_hit_dict(qi, ti, si, ev_v, bs_v, tb_row, qaln_s, taln_s, ops_a)
+        key_qt = (qi, ti)
+        if key_qt not in primary_by_q_t:
+            primary_by_q_t[key_qt] = [rd]
+            primary_order_by_q[qi].append(key_qt)
+        else:
+            primary_by_q_t[key_qt].append(rd)
+        if max_hsps_i > 1:
+            is_rc_s = bool(rc_list[si])
+            ws = sw_list[si]; we = we_list[si]
+            qs0, qe0, ts0, te0_t = int(tb_row[0]), int(tb_row[1]), int(tb_row[2]), int(tb_row[3])
+            if is_prot:
+                g_lo, g_hi = ws + qs0, ws + qe0
+            elif not is_rc_s:
+                g_lo, g_hi = ws + qs0, ws + qe0 + 2
+            else:
+                # 0-based forward-genomic interval on reverse strand: [we - (qe0 + 3), we - qs0 - 1]
+                g_lo, g_hi = max(0, we - (qe0 + 3)), max(0, we - qs0 - 1)
+            global_masks.setdefault(key_qt, []).append((is_rc_s, g_lo, g_hi, ts0, te0_t))
+
+    # 2. Unified native Waterman-Eggert secondary HSPs (max_hsps > 1), calibrated via EXACT `_rank_evidence`!
+    if max_hsps_i > 1 and primary_by_q_t:
+        strands_by_q: list[list[int]] = [[] for _ in recs]
+        for s_i, q_i in enumerate(strand_to_q.tolist()):
+            strands_by_q[q_i].append(s_i)
+        b62_64 = np.ascontiguousarray(BLOSUM62_NATS, dtype=np.float64)
+        bg_64 = np.ascontiguousarray(AA_BG_PROBS, dtype=np.float64)
+        lam_grid = np.ascontiguousarray(_LAM_GRID_EVO, dtype=np.float64)
+        len_bank = _catalog(idx, lib)[-3:]
+        tss_sec = None
+        if subject_lengths is not None:
+            from .evalue import TranslatedSubjectSpace
+            tss_sec = TranslatedSubjectSpace(np.asarray(subject_lengths, dtype=np.int64))
+
+        active_keys = list(primary_by_q_t.keys())
+        for _hsp_round in range(1, max_hsps_i):
+            if not active_keys:
+                break
+            c_keys = []
+            c_si = []
+            c_ti = []
+            c_tb = []
+            c_sc = []
+            c_mgf = []
+            c_tau = []
+            c_aln = []
+            for key_qt in active_keys:
+                qi, ti = key_qt
+                t_sl = t_aa[int(t_offsets[ti]) : int(t_offsets[ti + 1])]
+                Lt = len(t_sl)
+                if Lt <= 0:
+                    continue
+                g_ms = global_masks.get(key_qt, [])
+                best_cand = None
+                for w_si in strands_by_q[qi]:
+                    q_sl = q_aa_flat[int(q_offsets[w_si]) : int(q_offsets[w_si + 1])]
+                    Lq = len(q_sl)
+                    if Lq < q_stride:
+                        continue
+                    is_rc_w = bool(rc_list[w_si])
+                    ws_w = sw_list[w_si]; we_w = we_list[w_si]
+                    mq0_l, mq1_l, mt0_l, mt1_l = [], [], [], []
+                    for (m_rc, g_lo, g_hi, mt0, mt1) in g_ms:
+                        if m_rc != is_rc_w:
+                            continue
+                        if is_prot or not is_rc_w:
+                            loc_lo = g_lo - ws_w
+                            loc_hi = g_hi - ws_w
+                        else:
+                            loc_lo = (we_w - 1 - g_hi) - 2
+                            loc_hi = we_w - 1 - g_lo
+                        if loc_hi < 0 or loc_lo >= Lq:
+                            continue
+                        mq0_l.append(max(0, loc_lo))
+                        mq1_l.append(min(Lq - 1, loc_hi))
+                        mt0_l.append(max(0, mt0))
+                        mt1_l.append(min(Lt - 1, mt1))
+                    n_m = len(mq0_l)
+                    mq0_a = np.asarray(mq0_l, dtype=np.int32) if n_m else None
+                    mq1_a = np.asarray(mq1_l, dtype=np.int32) if n_m else None
+                    mt0_a = np.asarray(mt0_l, dtype=np.int32) if n_m else None
+                    mt1_a = np.asarray(mt1_l, dtype=np.int32) if n_m else None
+                    tb10 = np.zeros(10, dtype=np.int32)
+                    mgf_one = np.ones(1, dtype=np.float32)
+                    tau_one = np.ones(1, dtype=np.float64)
+                    cap = max(32, (Lq // q_stride) + Lt + 16) if want_aln else 0
+                    q_buf = np.empty(cap, dtype=np.uint8) if cap else None
+                    t_buf = np.empty(cap, dtype=np.uint8) if cap else None
+                    op_buf = np.empty(cap, dtype=np.uint8) if cap else None
+                    alen_s = int(lib.fast_cpu_sw_b62_masked_hsp_one(
+                        _ptr(q_sl), int(Lq), int(q_stride),
+                        _ptr(t_sl), int(Lt),
+                        FAST_GO, FAST_GE, FAST_FS, FAST_STOP_PEN,
+                        int(n_m),
+                        _ptr(mq0_a) if mq0_a is not None else None,
+                        _ptr(mq1_a) if mq1_a is not None else None,
+                        _ptr(mt0_a) if mt0_a is not None else None,
+                        _ptr(mt1_a) if mt1_a is not None else None,
+                        _ptr(tb10),
+                        _ptr(q_buf) if q_buf is not None else None,
+                        _ptr(t_buf) if t_buf is not None else None,
+                        _ptr(op_buf) if op_buf is not None else None,
+                        int(cap),
+                        _ptr(b62_64), _ptr(bg_64), _ptr(lam_grid), int(len(lam_grid)), float(_B62_LAM_REF),
+                        _ptr(mgf_one), _ptr(tau_one),
+                    ))
+                    if want_aln and alen_s > cap:
+                        cap = alen_s + 16
+                        q_buf = np.empty(cap, dtype=np.uint8)
+                        t_buf = np.empty(cap, dtype=np.uint8)
+                        op_buf = np.empty(cap, dtype=np.uint8)
+                        alen_s = int(lib.fast_cpu_sw_b62_masked_hsp_one(
+                            _ptr(q_sl), int(Lq), int(q_stride),
+                            _ptr(t_sl), int(Lt),
+                            FAST_GO, FAST_GE, FAST_FS, FAST_STOP_PEN,
+                            int(n_m),
+                            _ptr(mq0_a) if mq0_a is not None else None,
+                            _ptr(mq1_a) if mq1_a is not None else None,
+                            _ptr(mt0_a) if mt0_a is not None else None,
+                            _ptr(mt1_a) if mt1_a is not None else None,
+                            _ptr(tb10),
+                            _ptr(q_buf), _ptr(t_buf), _ptr(op_buf), int(cap),
+                            _ptr(b62_64), _ptr(bg_64), _ptr(lam_grid), int(len(lam_grid)), float(_B62_LAM_REF),
+                            _ptr(mgf_one), _ptr(tau_one),
+                        ))
+                    raw_s = int(tb10[9])
+                    if alen_s <= 0 or raw_s <= 0:
+                        continue
+                    if best_cand is None or raw_s > best_cand[0]:
+                        qa_s = q_buf[:alen_s].tobytes().decode("ascii") if (want_aln and q_buf is not None) else ""
+                        ta_s = t_buf[:alen_s].tobytes().decode("ascii") if (want_aln and t_buf is not None) else ""
+                        op_s = op_buf[:alen_s].copy() if (want_aln and op_buf is not None) else None
+                        best_cand = (raw_s, w_si, tb10.copy(), float(mgf_one[0]), float(tau_one[0]), (qa_s, ta_s, op_s))
+                if best_cand is not None:
+                    raw_s, w_si, tb10, mgf_v, tau_v, aln_t = best_cand
+                    c_keys.append(key_qt)
+                    c_si.append(w_si)
+                    c_ti.append(ti)
+                    c_tb.append(tb10)
+                    c_sc.append(float(raw_s) * HALFBIT_TO_NAT)
+                    c_mgf.append(mgf_v)
+                    c_tau.append(tau_v)
+                    c_aln.append(aln_t)
+
+            if not c_keys:
+                break
+            sec_pq = np.asarray(c_si, dtype=np.int32)
+            sec_pt = np.asarray(c_ti, dtype=np.int32)
+            sec_tb = np.asarray(c_tb, dtype=np.int32)
+            sec_sc = np.asarray(c_sc, dtype=np.float32)
+            sec_mgf = np.asarray(c_mgf, dtype=np.float32)
+            sec_tau = np.asarray(c_tau, dtype=np.float64)
+            sec_loc_off = sec_tb[:, 0].astype(np.int32)
+            sec_loc_len = np.maximum(1, sec_tb[:, 1] - sec_tb[:, 0] + 1).astype(np.int32)
+            sec_tl = (t_offsets[sec_pt + 1] - t_offsets[sec_pt]).astype(np.int32)
+            if tss_sec is None:
+                sec_areas = _pair_bonferroni_area_vec(
+                    q_lens_aa[strand_to_q[sec_pq]], sec_tl.astype(np.float64),
+                    float(idx.total_aa), idx.total_targets, K0, h_ent, is_prot,
+                )
+            else:
+                sec_areas = tss_sec.areas(sec_pt, t_offsets, K0, h_ent)
+            # Score secondary HSPs through the EXACT SAME `_rank_evidence` path as primary HSP #1!
+            s_keep, s_ev, s_bits, _ = _rank_evidence(
+                lib, sec_pq, sec_pt, sec_loc_off, sec_tb[:, 2].astype(np.int32),
+                sec_loc_off, sec_loc_len, q_offsets, q_aa_flat, t_offsets, t_aa,
+                q_stride, strand_to_q, q_lens_aa, sec_tl, sec_sc, sec_areas,
+                lam0, K0, lam_rev, K_rev, evalue,
+                not allow_multi_target_per_window, sec_tau, sec_loc_off, sec_loc_len,
+                aligned=sec_tb, length_bank=len_bank, query=query,
+                allow_peer_transfer=False, mgf_path=sec_mgf,
+            )
+            next_active = []
+            for idx_k, ev_s, bs_s in zip(s_keep.tolist(), s_ev.tolist(), s_bits.tolist()):
+                key_qt = c_keys[idx_k]
+                qi, ti = key_qt
+                w_si = c_si[idx_k]
+                tb10 = c_tb[idx_k]
+                qa_s, ta_s, op_s = c_aln[idx_k]
+                rd_sec = _build_hit_dict(qi, ti, w_si, ev_s, bs_s, tb10, qa_s, ta_s, op_s)
+                primary_by_q_t[key_qt].append(rd_sec)
+                is_rc_w = bool(rc_list[w_si])
+                ws_w = sw_list[w_si]; we_w = we_list[w_si]
+                qs0, qe0, ts0, te0_t = int(tb10[0]), int(tb10[1]), int(tb10[2]), int(tb10[3])
+                if is_prot:
+                    g_lo, g_hi = ws_w + qs0, ws_w + qe0
+                elif not is_rc_w:
+                    g_lo, g_hi = ws_w + qs0, ws_w + qe0 + 2
+                else:
+                    g_lo, g_hi = max(0, we_w - (qe0 + 3)), max(0, we_w - qs0 - 1)
+                global_masks.setdefault(key_qt, []).append((is_rc_w, g_lo, g_hi, ts0, te0_t))
+                next_active.append(key_qt)
+            active_keys = next_active
+
+    del t_aa
+
+    per_q_hits = [[] for _ in recs]
+    for qi in range(n_q):
+        q_dicts: list[dict] = []
+        for key_qt in primary_order_by_q[qi]:
+            grp = primary_by_q_t[key_qt]
+            # Primary HSP #1 ALWAYS stays first for (qi, ti); sort secondary HSPs by (ev, -bits)
+            if len(grp) > 2:
+                grp[1:] = sorted(grp[1:], key=lambda d: (float(d["evalue"]), -float(d["bitscore"]), int(d["qstart"]), int(d["sstart"])))
+            q_dicts.extend(grp[:max_hsps_i])
+        if want_qcovs and q_dicts:
+            populate_union_qcovs(q_dicts, key_fn=lambda d: d["_ti"])
+        if want_a3m:
+            per_q_hits[qi] = q_dicts
+        else:
+            for d in q_dicts:
+                line = _format_hit_row(cols, d)
+                if emit_aln_ops:
+                    _ops_a = d.get("_aln_ops")
+                    _ops_s = "".join(str(int(v)) for v in _ops_a) if _ops_a is not None else ""
+                    line = line[:-1] + "\t" + _ops_s + "\n"
+                per_q_hits[qi].append((float(d["evalue"]), -float(d["bitscore"]), d["sseqid"], line))
     return per_q_hits, {"t_pref": t_pref, "t_dp": t_dp, "t_ev": t_ev, "t_tb": t_tb, "n_dp": n_dp_total, "n_surv": n_surv_total}
 
 
@@ -2188,10 +2558,13 @@ def fast_search(
     diag_win: int = FAST_DIAG_WIN,
     cal: dict | None = None,
     quiet: bool = False,
+    max_hsps: int = 1,
+    threads: int | None = None,
     _allow_multi_target_per_window: bool = False,
     _exact_prefix: bool = False,
     _subject_lengths=None,
     _allow_peer_transfer: bool = True,
+    _emit_aln_ops: bool = False,
 ) -> dict:
     """Search translated DNA or protein against a protein index in chunks.
 
@@ -2204,9 +2577,14 @@ def fast_search(
     Chunks are limited by both input symbols and the number of potential
     candidate slots, independently; whole queries are never split here.
     """
+    if isinstance(max_hsps, bool) or not isinstance(max_hsps, (int, np.integer)) or int(max_hsps) < 1:
+        raise ValueError(f"max_hsps must be a positive integer (got {max_hsps!r})")
     t0 = time.perf_counter()
     cols = _parse_outfmt(outfmt)
+    want_a3m = is_a3m_outfmt(cols)
     lib = _load_seqcpu_lib()
+    if threads is not None:
+        set_fast_cpu_threads(int(threads))
     idx = target_index if isinstance(target_index, FastAAIndex) else FastAAIndex(target_index)
     is_prot = (mode == "blastp")
     cal_root = cal if cal is not None else load_bundled_fast_cal()
@@ -2248,8 +2626,9 @@ def fast_search(
                         unique, idx, lib, mode, genetic_code, evalue, max_target_seqs, cols,
                         n_shapes, min_ungap, xdrop, top_k, cal_d,
                         allow_multi_target_per_window=_allow_multi_target_per_window,
-                        subject_lengths=_subject_lengths, encode=not _exact_prefix,
+                        subject_lengths=_subject_lengths, encode=(not _exact_prefix) and (not want_a3m) and (int(max_hsps) == 1),
                         row_budget=limit, allow_peer_transfer=_allow_peer_transfer,
+                        max_hsps=int(max_hsps), emit_aln_ops=_emit_aln_ops,
                     )
                     # A later name can refer to an earlier unique query. Keep
                     # only records still needed for expansion, in input order.
@@ -2277,13 +2656,27 @@ def fast_search(
                     half = len(recs) // 2
                     pending.extend((recs[half:], recs[:half]))
 
-    fout, close = (_open_text_out(out_tsv) if out_tsv is not None else (None, False))
+    a3m_writer = A3MStreamWriter(out_tsv, keep_in_mem=False) if want_a3m else None
+    fout, close = ((None, False) if want_a3m else (_open_text_out(out_tsv) if out_tsv is not None else (None, False)))
     try:
         for recs, unique, inverse, per_q_hits, st in batches():
             n_q_total += len(recs)
             t_pref += st["t_pref"]; t_dp += st["t_dp"]; t_ev += st["t_ev"]; t_tb += st["t_tb"]
             n_dp_total += st["n_dp"]; n_surv_total += st["n_surv"]
-            if fout is not None:
+            if want_a3m:
+                for (name, qseq), pos in zip(recs, inverse):
+                    qh = per_q_hits[pos]
+                    if not qh:
+                        continue
+                    n_rows += len(qh)
+                    if a3m_writer is not None:
+                        if is_prot:
+                            blk_s = build_protein_a3m_block(name, qseq, qh)
+                            a3m_writer.write_block(name, blk_s)
+                        else:
+                            for loc_tag, blk_s in build_blastx_a3m_blocks(name, qseq, qh, genetic_code=genetic_code):
+                                a3m_writer.write_block(loc_tag, blk_s)
+            elif fout is not None:
                 labels = [j for j, col in enumerate(cols) if col == "qseqid"]
                 for (name, _), pos in zip(recs, inverse):
                     block = per_q_hits[pos]
@@ -2298,13 +2691,14 @@ def fast_search(
                             fields = line[:-1].split("\t")
                             for j in labels:
                                 fields[j] = name
-                            line = "\t".join(fields)+"\n"
-                        # Role-restoring callers re-rank before TSV rounding.
+                            line = "\t".join(fields) + "\n"
                         if _exact_prefix:
                             fout.write(f"{ev!r}\t{-neg_bits!r}\t")
                         fout.write(line)
                         n_rows += 1
     finally:
+        if a3m_writer is not None:
+            a3m_writer.close()
         if close and fout is not None:
             fout.close()
 
@@ -2365,29 +2759,42 @@ def fast_tblastn(
     query_db: str | Path | None = None,
     outfmt: str | None = None,
     quiet: bool = False,
+    threads: int | None = None,
 ) -> dict:
     """Zero-torch fast CPU tblastn: protein query -> translated DNA subject with exact subject-size E-values."""
     cols = _parse_outfmt(outfmt)
+    want_a3m = is_a3m_outfmt(cols)
+    want_aln = needs_alignment_cols(cols)
+    if threads is not None:
+        set_fast_cpu_threads(int(threads))
     with tempfile.TemporaryDirectory(prefix="parallax_fast_tn_") as td:
         td_p = Path(td)
         q_path = _materialize_if_stdin(query_protein, td_p, "query_stdin.faa")
         s_path = _materialize_if_stdin(subject_nuc, td_p, "subj_stdin.fna")
-        q_recs = list(iter_sequences_fast(q_path))
-        s_recs = list(iter_sequences_fast(s_path))
-        q_order = [nm for nm, _ in q_recs]
+        q_recs_full = list(iter_sequences_with_titles_fast(q_path))
+        s_recs_full = list(iter_sequences_with_titles_fast(s_path))
+        q_recs = [(nm, sq) for nm, sq, _ in q_recs_full]
+        s_recs = [(nm, sq) for nm, sq, _ in s_recs_full]
+        s_title_map = {nm: ti for nm, _, ti in s_recs_full}
         n_q_prot = max(1, len(q_recs))
         s_lens_arr = [max(1, len(seq)) for _, seq in s_recs]
 
-        # Bound O(ns * n_q_prot) candidate-slot memory on long chromosomes with large protein batches:
-        # split query proteins into independent batches whenever max_contig_strands * n_q_prot > FAST_DEFAULT_CHUNK_NT.
-        # Because swapped tblastn placement and E-value area depend strictly on the DNA subject (never on other
-        # query proteins), batching produces bit-identical hits and E-values to searching 1 protein at a time!
+        # Key queries by unique synthetic ID when duplicate qseqids exist so duplicate IDs never clobber!
+        has_dup_q = (len({nm for nm, _ in q_recs}) != len(q_recs))
+        inner_outfmt = (
+            "qseqid sseqid pident length mismatch gapopen qstart qend sstart send evalue bitscore qlen slen frames score n_fs"
+            + (" qaln taln" if want_aln else "")
+        )
+
         max_s_strands = max((2 * max(1, (len(seq) - FAST_WIN_NT + FAST_STRIDE_NT - 1) // FAST_STRIDE_NT + 1) if len(seq) > FAST_WIN_NT else 2) for _, seq in s_recs) if s_recs else 2
         q_batch_cap = max(1, min(n_q_prot, max(64, FAST_DEFAULT_CHUNK_NT // max(1, max_s_strands))))
-        use_single_batch = (q_batch_cap >= n_q_prot)
+        use_single_batch = (q_batch_cap >= n_q_prot) and (not has_dup_q)
         raw_tsv = td_p / "swapped.tsv"
         s_lens_np = np.asarray(s_lens_arr, dtype=np.int64)
+        syn_to_qi: dict[str, int] = {}
         if use_single_batch:
+            for qi_i, (nm_i, _) in enumerate(q_recs):
+                syn_to_qi[nm_i] = qi_i
             q_fp = _file_fingerprint(q_path, "|mode=fast_tblastn_v2")
             q_idx = Path(query_db) if query_db else (td_p / "q.pxdb")
             if not _check_or_prepare_fast_cache(q_idx, q_fp, "fast_tblastn"):
@@ -2400,8 +2807,9 @@ def fast_tblastn(
                 s_path, q_idx, out_tsv=raw_tsv, mode="blastx",
                 genetic_code=genetic_code, evalue=evalue,
                 max_target_seqs=max(int(max_target_seqs), n_q_prot), top_k=n_q_prot,
-                outfmt="qseqid sseqid pident length mismatch gapopen qstart qend sstart send evalue bitscore qlen slen frames",
+                outfmt=inner_outfmt,
                 quiet=quiet,
+                threads=threads,
                 _allow_multi_target_per_window=True,
                 _subject_lengths=s_lens_np,
                 _exact_prefix=True,
@@ -2413,8 +2821,11 @@ def fast_tblastn(
                     b_recs = q_recs[b_off : b_off + q_batch_cap]
                     b_fa = td_p / f"qb_{b_off}.faa"
                     with open(b_fa, "wt") as _bf:
-                        for nm_b, sq_b in b_recs:
-                            _bf.write(f">{nm_b}\n{sq_b}\n")
+                        for local_i, (nm_b, sq_b) in enumerate(b_recs):
+                            qi_g = b_off + local_i
+                            syn_nm = f"__pxq{qi_g}" if has_dup_q else nm_b
+                            syn_to_qi[syn_nm] = qi_g
+                            _bf.write(f">{syn_nm}\n{sq_b}\n")
                     b_idx = td_p / f"qidx_{b_off}.pxdb"
                     makedb_aa_only(b_fa, b_idx, quiet=True)
                     b_tsv = td_p / f"sw_{b_off}.tsv"
@@ -2423,8 +2834,9 @@ def fast_tblastn(
                         s_path, b_idx, out_tsv=b_tsv, mode="blastx",
                         genetic_code=genetic_code, evalue=evalue,
                         max_target_seqs=max(int(max_target_seqs), b_n), top_k=b_n,
-                        outfmt="qseqid sseqid pident length mismatch gapopen qstart qend sstart send evalue bitscore qlen slen frames",
+                        outfmt=inner_outfmt,
                         quiet=True,
+                        threads=threads,
                         _allow_multi_target_per_window=True,
                         _subject_lengths=s_lens_np,
                         _exact_prefix=True,
@@ -2433,38 +2845,75 @@ def fast_tblastn(
                     with open(b_tsv, "rt") as _bi:
                         shutil.copyfileobj(_bi, _raw_out)
 
-        # Restore roles and rank subjects at the original floating precision.
-        by_q: dict[str, list[tuple[float, float, str, str]]] = {}
+        by_qi: list[list[dict]] = [[] for _ in q_recs]
         with open(raw_tsv, "rt") as _raw_fh:
             for ln in _raw_fh:
                 ln = ln.rstrip("\r\n")
                 if not ln.strip():
                     continue
                 c = ln.split("\t")
-                ev_bx_s, bs_x, s_id, q_id, pid, alen, mm, go, ss, se, qs, qe, _, bs_s, slen_nt_s, qlen_aa_s, fr = c
+                ev_bx_s, bs_x, s_id, syn_q = c[0], c[1], c[2], c[3]
+                qi_g = syn_to_qi.get(syn_q)
+                if qi_g is None:
+                    continue
                 ev_tn = float(ev_bx_s)
                 if ev_tn > evalue:
                     continue
-                qcov = 100.0 * (abs(int(qe) - int(qs)) + 1) / max(1, int(qlen_aa_s))
+                q_id = q_recs[qi_g][0]
+                pid, alen, mm, go = c[4], int(c[5]), int(c[6]), int(c[7])
+                ss, se, qs, qe = int(c[8]), int(c[9]), int(c[10]), int(c[11])
+                bs_s = c[13]
+                slen_nt, qlen_aa = int(c[14]), int(c[15])
+                raw_sc = int(c[17]) if len(c) > 17 else None
+                n_fs_i = int(c[18]) if len(c) > 18 else 0
+                sfr = dna_frame(ss, se, slen_nt)
+                fr_str = format_tblastn_frames(ss, se, slen_nt)
+                qcov = min(100.0, 100.0 * (abs(qe - qs) + 1) / max(1, qlen_aa))
+                scov = min(100.0, 100.0 * (abs(se - ss) + 1) / max(1, slen_nt))
+                stitle = s_title_map.get(s_id, s_id)
                 rd = {
-                    "qseqid": q_id, "sseqid": s_id, "pident": pid, "length": alen, "mismatch": mm, "gapopen": go,
+                    "qseqid": q_id, "sseqid": s_id, "stitle": stitle, "salltitles": stitle,
+                    "pident": pid, "length": alen, "mismatch": mm, "gapopen": go,
                     "qstart": qs, "qend": qe, "sstart": ss, "send": se,
-                    "evalue": f"{ev_tn:.2e}", "bitscore": bs_s,
-                    "qlen": qlen_aa_s, "slen": slen_nt_s, "qcovhsp": f"{min(100.0, qcov):.1f}", "frames": fr,
+                    "evalue": ev_tn, "bitscore": float(bs_x), **({"score": raw_sc} if raw_sc is not None else {}),
+                    "qlen": qlen_aa, "slen": slen_nt, "qcovhsp": qcov, "scovhsp": scov,
+                    "frames": fr_str, "qframe": 0, "sframe": sfr,
+                    "n_fs": n_fs_i, "frameshifts": n_fs_i,
+                    "_bs_fmt": bs_s,
                 }
-                by_q.setdefault(q_id, []).append((ev_tn, -float(bs_x), s_id, _format_hit_row(cols, rd)))
+                if want_aln and len(c) >= 21:
+                    # Swap inner (subject_dna -> query_protein) alignment strings to outer (query_protein -> subject_dna)!
+                    attach_alignment_fields(rd, c[20], c[19])
+                by_qi[qi_g].append(rd)
 
-        fout, close = _open_text_out(out_tsv)
         n_rows = 0
-        try:
-            for q_id in q_order:
-                hs = by_q.get(q_id, [])
-                hs.sort(key=lambda x: (x[0], x[1], x[2]))
-                for h in hs[:max_target_seqs]:
-                    fout.write(h[3]); n_rows += 1
-        finally:
-            if close:
-                fout.close()
+        if want_a3m:
+            with A3MStreamWriter(out_tsv, keep_in_mem=False) as a3m_w:
+                for qi_g, (q_id, q_seq) in enumerate(q_recs):
+                    hs = by_qi[qi_g]
+                    if not hs:
+                        continue
+                    hs.sort(key=lambda d: (float(d["evalue"]), -float(d["bitscore"]), str(d["sseqid"])))
+                    hs = hs[:max_target_seqs]
+                    n_rows += len(hs)
+                    a3m_w.write_block(q_id, build_protein_a3m_block(q_id, q_seq, hs))
+        else:
+            fout, close = _open_text_out(out_tsv)
+            try:
+                for qi_g in range(len(q_recs)):
+                    hs = by_qi[qi_g]
+                    if not hs:
+                        continue
+                    hs.sort(key=lambda d: (float(d["evalue"]), -float(d["bitscore"]), str(d["sseqid"])))
+                    hs = hs[:max_target_seqs]
+                    if "qcovs" in cols:
+                        populate_union_qcovs(hs)
+                    for d in hs:
+                        fout.write(_format_hit_row(cols, d))
+                        n_rows += 1
+            finally:
+                if close:
+                    fout.close()
         res["n_queries"] = len(q_recs)
         res["n_targets"] = len(s_recs)
         res["n_hits"] = n_rows
@@ -2481,15 +2930,33 @@ def fast_tblastx(
     subject_db: str | Path | None = None,
     outfmt: str | None = None,
     quiet: bool = False,
+    threads: int | None = None,
 ) -> dict:
     """Zero-torch fast CPU tblastx: 6-frame translated DNA -> 6-frame translated DNA (exact nt coords + fingerprinted cache)."""
     cols = _parse_outfmt(outfmt)
+    want_a3m = is_a3m_outfmt(cols)
+    want_aln = needs_alignment_cols(cols)
+    if threads is not None:
+        set_fast_cpu_threads(int(threads))
     codon_lut = get_codon_table(genetic_code)
     with tempfile.TemporaryDirectory(prefix="parallax_fast_tx_") as td:
         td_p = Path(td)
         q_path = _materialize_if_stdin(query_nuc, td_p, "query_stdin.fna")
         s_path = _materialize_if_stdin(subject_nuc, td_p, "subj_stdin.fna")
-        q_order = [nm for nm, _ in iter_sequences_fast(q_path)]
+        q_recs = list(iter_sequences_fast(q_path))
+        s_recs_full = list(iter_sequences_with_titles_fast(s_path))
+        s_title_map = {nm: ti for nm, _, ti in s_recs_full}
+        has_dup_q = (len({nm for nm, _ in q_recs}) != len(q_recs))
+        if has_dup_q:
+            q_syn_path = td_p / "q_syn.fna"
+            with open(q_syn_path, "wt") as _qf:
+                for qi_i, (_, sq_i) in enumerate(q_recs):
+                    _qf.write(f">__pxq{qi_i}\n{sq_i}\n")
+            syn_to_qi = {f"__pxq{qi_i}": qi_i for qi_i in range(len(q_recs))}
+            q_search_path = q_syn_path
+        else:
+            syn_to_qi = {nm_i: qi_i for qi_i, (nm_i, _) in enumerate(q_recs)}
+            q_search_path = q_path
 
         s_fp = _file_fingerprint(s_path, f"|gc={genetic_code}|mode=fast_tblastx_v4")
         s_idx_p = Path(subject_db) if subject_db else (td_p / "s.pxdb")
@@ -2508,7 +2975,7 @@ def fast_tblastx(
             any_tiled_subj = False
             s_faa = td_p / "subj_6f.faa"
             with open(s_faa, "w") as fout:
-                for s_idx, (nm, seq) in enumerate(iter_sequences_fast(s_path)):
+                for s_idx, (nm, seq, _) in enumerate(s_recs_full):
                     sb = seq.upper().encode("ascii", "replace")
                     s_nt = len(sb)
                     flip = sb.translate(_RC_TRANS)[::-1]
@@ -2537,29 +3004,43 @@ def fast_tblastx(
 
         raw_tsv = td_p / "tx_raw.tsv"
         tx_max_t = min(max(int(max_target_seqs) * 6, 512), max(int(max_target_seqs) * 6, min(len(frame_meta), 4096)))
+        inner_outfmt = (
+            "qseqid sseqid pident length mismatch gapopen qstart qend sstart send evalue bitscore qlen slen frames score n_fs"
+            + (" qaln taln" if want_aln else "")
+        )
         res = fast_search(
-            q_path, s_idx_p, out_tsv=raw_tsv, mode="blastx",
+            q_search_path, s_idx_p, out_tsv=raw_tsv, mode="blastx",
             genetic_code=genetic_code, evalue=evalue,
             max_target_seqs=tx_max_t,
-            outfmt="qseqid sseqid pident length mismatch gapopen qstart qend sstart send evalue bitscore qlen slen frames",
+            outfmt=inner_outfmt,
             quiet=quiet,
+            threads=threads,
             _exact_prefix=True,
             _allow_peer_transfer=(not any_tiled_subj),
+            _emit_aln_ops=want_a3m,
         )
-        best: dict[tuple[str, str], tuple[float, float, str]] = {}
+        best: dict[tuple[int, str], tuple[float, float, dict]] = {}
         with open(raw_tsv, "rt") as _raw_fh:
             for ln in _raw_fh:
                 ln = ln.rstrip("\r\n")
                 if not ln.strip():
                     continue
                 c = ln.split("\t")
-                ev_x, bs_x, q_id, syn_id, pid, alen, mm, go, qs, qe, ss_aa_s, se_aa_s, ev_s, bs_s, qlen_s, _, qfr = c
+                ev_x, bs_x, syn_q, syn_id = c[0], c[1], c[2], c[3]
+                qi_g = syn_to_qi.get(syn_q)
                 meta = frame_meta.get(syn_id)
-                if meta is None:
+                if qi_g is None or meta is None:
                     continue
+                q_id = q_recs[qi_g][0]
+                pid, alen, mm, go = c[4], int(c[5]), int(c[6]), int(c[7])
+                qs, qe = int(c[8]), int(c[9])
+                ss_aa_s, se_aa_s = int(c[10]), int(c[11])
+                qlen_i = int(c[14])
+                raw_sc = int(c[17]) if len(c) > 17 else None
+                n_fs_i = int(c[18]) if len(c) > 18 else 0
                 orig_s, s_nt, s_rc, f_i, left_nt, right_nt, rc_first = meta
-                ts0 = int(ss_aa_s) - 1
-                te0 = int(se_aa_s) - 1
+                ts0 = ss_aa_s - 1
+                te0 = se_aa_s - 1
                 if not s_rc:
                     c_start = left_nt + f_i + ts0 * 3 + 1
                     c_end = min(s_nt, left_nt + f_i + te0 * 3 + 3)
@@ -2572,38 +3053,63 @@ def fast_tblastx(
                 else:
                     sstart_nt = c_start
                     send_nt = c_end
-                if sstart_nt <= send_nt:
-                    sfr = f"+{((sstart_nt - 1) % 3) + 1}"
-                else:
-                    sfr = f"-{((s_nt - sstart_nt) % 3) + 1}"
-                qlen_i = int(qlen_s)
-                qcov = 100.0 * (abs(int(qe) - int(qs)) + 1) / max(1, qlen_i)
+                qfr_i = dna_frame(qs, qe, qlen_i)
+                sfr_i = dna_frame(sstart_nt, send_nt, s_nt)
+                fr_str = format_tblastx_frames(qs, qe, qlen_i, sstart_nt, send_nt, s_nt)
+                qcov = min(100.0, 100.0 * (abs(qe - qs) + 1) / max(1, qlen_i))
+                scov = min(100.0, 100.0 * (abs(send_nt - sstart_nt) + 1) / max(1, s_nt))
                 ev = float(ev_x); bs = float(bs_x)
+                stitle = s_title_map.get(orig_s, orig_s)
                 rd = {
-                    "qseqid": q_id, "sseqid": orig_s, "pident": pid, "length": alen, "mismatch": mm, "gapopen": go,
+                    "qseqid": q_id, "sseqid": orig_s, "stitle": stitle, "salltitles": stitle,
+                    "pident": pid, "length": alen, "mismatch": mm, "gapopen": go,
                     "qstart": qs, "qend": qe, "sstart": sstart_nt, "send": send_nt,
-                    "evalue": ev_s, "bitscore": bs_s, "qlen": qlen_s, "slen": s_nt,
-                    "qcovhsp": f"{min(100.0, qcov):.1f}", "frames": f"{qfr}/{sfr}",
+                    "evalue": ev, "bitscore": bs, **({"score": raw_sc} if raw_sc is not None else {}),
+                    "qlen": qlen_i, "slen": s_nt, "qcovhsp": qcov, "scovhsp": scov,
+                    "frames": fr_str, "qframe": qfr_i, "sframe": sfr_i,
+                    "n_fs": n_fs_i, "frameshifts": n_fs_i,
                 }
-                key = (q_id, orig_s)
+                if want_aln and len(c) >= 21:
+                    attach_alignment_fields(rd, c[19], c[20])
+                    if want_a3m and len(c) >= 22 and c[21]:
+                        rd["_aln_ops"] = np.fromiter((ord(ch) - 48 for ch in c[21]), dtype=np.uint8, count=len(c[21]))
+                key = (qi_g, orig_s)
                 prev = best.get(key)
                 if prev is None or ev < prev[0] or (ev == prev[0] and bs > prev[1]):
-                    best[key] = (ev, bs, _format_hit_row(cols, rd))
+                    best[key] = (ev, bs, rd)
 
-        by_q: dict[str, list[tuple[float, float, str, str]]] = {}
-        for (q_id, s_id), (ev, bs, line) in best.items():
-            by_q.setdefault(q_id, []).append((ev, -bs, s_id, line))
-        fout, close = _open_text_out(out_tsv)
+        by_qi: list[list[dict]] = [[] for _ in q_recs]
+        for (qi_g, _), (_, _, rd) in best.items():
+            by_qi[qi_g].append(rd)
         n_rows = 0
-        try:
-            for q_id in q_order:
-                hs = by_q.get(q_id, [])
-                hs.sort(key=lambda x: (x[0], x[1], x[2]))
-                for h in hs[:max_target_seqs]:
-                    fout.write(h[3]); n_rows += 1
-        finally:
-            if close:
-                fout.close()
+        if want_a3m:
+            with A3MStreamWriter(out_tsv, keep_in_mem=False) as a3m_w:
+                for qi_g, (q_id, q_dna) in enumerate(q_recs):
+                    hs = by_qi[qi_g]
+                    if not hs:
+                        continue
+                    hs.sort(key=lambda d: (float(d["evalue"]), -float(d["bitscore"]), str(d["sseqid"])))
+                    hs = hs[:max_target_seqs]
+                    n_rows += len(hs)
+                    for loc_tag, blk_s in build_blastx_a3m_blocks(q_id, q_dna, hs, genetic_code=genetic_code):
+                        a3m_w.write_block(loc_tag, blk_s)
+        else:
+            fout, close = _open_text_out(out_tsv)
+            try:
+                for qi_g in range(len(q_recs)):
+                    hs = by_qi[qi_g]
+                    if not hs:
+                        continue
+                    hs.sort(key=lambda d: (float(d["evalue"]), -float(d["bitscore"]), str(d["sseqid"])))
+                    hs = hs[:max_target_seqs]
+                    if "qcovs" in cols:
+                        populate_union_qcovs(hs)
+                    for d in hs:
+                        fout.write(_format_hit_row(cols, d))
+                        n_rows += 1
+            finally:
+                if close:
+                    fout.close()
         res["n_hits"] = n_rows
         return res
 

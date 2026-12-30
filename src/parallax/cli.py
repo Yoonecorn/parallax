@@ -87,10 +87,39 @@ def _find_macos_libomp() -> tuple[str, str] | None:
     return None
 
 
-def build_native(cxx: str = "auto", nvcc: str = "nvcc", cuda_arch: str = "auto"):
+def _is_dir_writable(d: Path) -> bool:
+    if not d.is_dir() or not os.access(d, os.W_OK | os.X_OK):
+        return False
+    probe = d / f".parallax_write_probe_{os.getpid()}"
+    try:
+        probe.write_bytes(b"")
+        probe.unlink(missing_ok=True)
+        return True
+    except OSError:
+        return False
+
+
+def _resolve_native_out_dir(pkg_dir: Path, user_cache: bool = False) -> Path:
+    """Return writable output directory for `parallax build-native` (auto-fallback to versioned user cache)."""
+    from ._native_loader import _native_cache_dir
+    if user_cache or not _is_dir_writable(pkg_dir):
+        return _native_cache_dir(create=True)
+    return pkg_dir
+
+
+def build_native(
+    cxx: str = "auto",
+    nvcc: str = "nvcc",
+    cuda_arch: str = "auto",
+    user_cache: bool = False,
+    pkg_dir: Path | None = None,
+):
     """Compile host-optimized C++ (AVX-512/AVX2/ARM64) and optional CUDA shared libraries."""
-    pkg_dir = Path(__file__).parent
-    csrc = pkg_dir / "csrc"
+    src_pkg = Path(pkg_dir) if pkg_dir is not None else Path(__file__).parent
+    csrc = src_pkg / "csrc"
+    out_dir = _resolve_native_out_dir(src_pkg, user_cache=user_cache)
+    ext = ".dylib" if sys.platform == "darwin" else ".so"
+
     if cxx == "auto":
         cxx_bin = shutil.which("clang++") or shutil.which("g++") if sys.platform == "darwin" else (shutil.which("g++") or shutil.which("clang++"))
     else:
@@ -98,42 +127,44 @@ def build_native(cxx: str = "auto", nvcc: str = "nvcc", cuda_arch: str = "auto")
 
     if cxx_bin:
         try:
-            obj = pkg_dir / "_parallax_fast.o"
-            out_so = pkg_dir / ("libparallax_fast.dylib" if sys.platform == "darwin" else "libparallax_fast.so")
             is_arm64 = platform.machine().lower() in ("arm64", "aarch64")
             arch_flags = ["-mcpu=native"] if (sys.platform == "darwin" and is_arm64) else ["-march=native"]
+            mac_omp = _find_macos_libomp() if sys.platform == "darwin" else None
+            ver_out = subprocess.run([cxx_bin, "--version"], capture_output=True, text=True).stdout.lower() if sys.platform == "darwin" else ""
+            libgomp = _find_shared_libgomp(cxx_bin) if sys.platform != "darwin" else None
 
-            if sys.platform == "darwin":
-                mac_omp = _find_macos_libomp()
-                if mac_omp is not None:
-                    omp_inc, omp_lib = mac_omp
-                    ver_out = subprocess.run([cxx_bin, "--version"], capture_output=True, text=True).stdout.lower()
-                    omp_flags = ["-Xpreprocessor", "-fopenmp"] if "clang" in ver_out else ["-fopenmp"]
-                    c_cmd = [cxx_bin, "-O3", "-std=c++17", *arch_flags, *omp_flags, f"-I{omp_inc}", "-fPIC", "-c", str(csrc / "parallax_fast.cpp"), "-o", str(obj)]
-                    l_cmd = [cxx_bin, "-shared", str(obj), f"-L{omp_lib}", "-lomp", f"-Wl,-rpath,{omp_lib}", "-o", str(out_so)]
-                else:
-                    c_cmd = [cxx_bin, "-O3", "-std=c++17", *arch_flags, "-fPIC", "-c", str(csrc / "parallax_fast.cpp"), "-o", str(obj)]
-                    l_cmd = [cxx_bin, "-shared", str(obj), "-o", str(out_so)]
-                subprocess.run(c_cmd, check=True)
-                subprocess.run(l_cmd, check=True)
-            else:
-                subprocess.run([cxx_bin, "-O3", "-std=c++17", *arch_flags, "-fopenmp", "-fPIC", "-c", str(csrc / "parallax_fast.cpp"), "-o", str(obj)], check=True)
-                libgomp = _find_shared_libgomp(cxx_bin)
-                if libgomp:
-                    link_cmd = [cxx_bin, "-shared", str(obj), libgomp, f"-Wl,-rpath,{Path(libgomp).parent}", "-o", str(out_so)]
-                else:
-                    link_cmd = [cxx_bin, "-shared", "-fopenmp", str(obj), "-o", str(out_so)]
-                subprocess.run(link_cmd, check=True)
-            obj.unlink(missing_ok=True)
-            print(f"Built {out_so}")
+            def _compile_cpp(src_file: Path, stem: str, extra_cflags: list[str]):
+                obj = out_dir / f"_{stem}_{os.getpid()}.o"
+                out_so = out_dir / f"{stem}{ext}"
+                try:
+                    if sys.platform == "darwin":
+                        if mac_omp is not None:
+                            omp_inc, omp_lib = mac_omp
+                            omp_flags = ["-Xpreprocessor", "-fopenmp"] if "clang" in ver_out else ["-fopenmp"]
+                            c_cmd = [cxx_bin, "-O3", "-std=c++17", *extra_cflags, *arch_flags, *omp_flags, f"-I{omp_inc}", "-fPIC", "-c", str(src_file), "-o", str(obj)]
+                            l_cmd = [cxx_bin, "-shared", str(obj), f"-L{omp_lib}", "-lomp", f"-Wl,-rpath,{omp_lib}", "-o", str(out_so)]
+                        else:
+                            c_cmd = [cxx_bin, "-O3", "-std=c++17", *extra_cflags, *arch_flags, "-fPIC", "-c", str(src_file), "-o", str(obj)]
+                            l_cmd = [cxx_bin, "-shared", str(obj), "-o", str(out_so)]
+                    else:
+                        c_cmd = [cxx_bin, "-O3", "-std=c++17", *extra_cflags, *arch_flags, "-fopenmp", "-fPIC", "-c", str(src_file), "-o", str(obj)]
+                        if libgomp:
+                            l_cmd = [cxx_bin, "-shared", str(obj), libgomp, f"-Wl,-rpath,{Path(libgomp).parent}", "-o", str(out_so)]
+                        else:
+                            l_cmd = [cxx_bin, "-shared", "-fopenmp", str(obj), "-o", str(out_so)]
+                    subprocess.run(c_cmd, check=True)
+                    subprocess.run(l_cmd, check=True)
+                finally:
+                    obj.unlink(missing_ok=True)
+                print(f"Built {out_so}")
+
+            _compile_cpp(csrc / "parallax_fast.cpp", "libparallax_fast", ["-fno-fast-math", "-ffp-contract=off"])
+            arr_src = csrc / "host_arrays.cpp"
+            if arr_src.is_file():
+                _compile_cpp(arr_src, "libparallax_arrays", ["-fno-fast-math", "-ffp-contract=off"])
             seq_src = csrc / "parallax_seqcpu.cpp"
             if seq_src.is_file():
-                seq_so = pkg_dir / ("libparallax_seqcpu.dylib" if sys.platform == "darwin" else "libparallax_seqcpu.so")
-                seq_flags = ["-O3", "-fno-fast-math", "-ffp-contract=off", "-std=c++17", "-fPIC", "-shared"]
-                if sys.platform != "darwin":
-                    seq_flags.append("-fopenmp")
-                subprocess.run([cxx_bin, *seq_flags, str(seq_src), "-o", str(seq_so)], check=True)
-                print(f"Built {seq_so}")
+                _compile_cpp(seq_src, "libparallax_seqcpu", ["-fno-fast-math", "-ffp-contract=off"])
         except subprocess.CalledProcessError as e:
             print(f"CPU C++ build failed ({e}); bundled/Numba fallback remains active.")
     else:
@@ -149,7 +180,7 @@ def build_native(cxx: str = "auto", nvcc: str = "nvcc", cuda_arch: str = "auto")
                 arch = f"sm_{active.major}{active.minor}"
             except (OSError, AttributeError, driver.DriverError):
                 arch = "sm_80"
-        out_cu = pkg_dir / "libparallax_cuda.so"
+        out_cu = out_dir / "libparallax_cuda.so"
         try:
             subprocess.run(
                 [nvcc_bin, "-O3", "--fmad=false", "-std=c++17", *(["-ccbin", str(cxx_bin)] if cxx_bin else []), f"-arch={arch}", "--shared", "-Xcompiler", "-fPIC", str(csrc / "fsw3_dual_cuda.cu"), "-o", str(out_cu)],
@@ -160,7 +191,11 @@ def build_native(cxx: str = "auto", nvcc: str = "nvcc", cuda_arch: str = "auto")
             print(f"CUDA build failed ({e}); CPU backend remains active.")
         else:
             from ._cuda_build import build_image
-            image = pkg_dir / "_native" / "encoder.fatbin"
+            if out_dir == src_pkg:
+                image = src_pkg / "_native" / "encoder.fatbin"
+                image.parent.mkdir(parents=True, exist_ok=True)
+            else:
+                image = out_dir / "encoder.fatbin"
             flags = ["-ccbin", str(cxx_bin)] if cxx_bin else []
             try:
                 build_image(nvcc_bin, csrc / "encoder.cu", image, flags)
@@ -208,10 +243,10 @@ def main(argv: list[str] | None = None):
     p_bx.add_argument("-o", "--out", required=True, help="Output BLAST tabular TSV (plain, .gz, or '-' for stdout)")
     p_bx.add_argument("-e", "--evalue", type=float, default=10.0, help="E-value threshold (default 10.0)")
     p_bx.add_argument("-k", "--max-target-seqs", type=int, default=500, help="Max target sequences per query")
-    p_bx.add_argument("--max-hsps", type=int, default=1, help="Max non-overlapping HSPs per (query, target)")
+    p_bx.add_argument("--max-hsps", type=_positive_int, default=1, help="Max non-overlapping HSPs per (query, target)")
     p_bx.add_argument("--genetic-code", type=int, default=1, help="NCBI genetic code table (default 1; e.g. 2, 4, 5, 6, 11)")
     p_bx.add_argument("-n", "--num-iterations", type=int, choices=[1, 2], default=2, help="Number of aligned-footprint 3Di profile iterations: 1 (single-pass) or 2 (default)")
-    p_bx.add_argument("--outfmt", default=None, help="Space-separated columns (default standard 12-col outfmt 6; optional qlen slen qcovhsp frames)")
+    p_bx.add_argument("--outfmt", default=None, help="Output format: '6 [cols...]' (standard 12-col + stitle, salltitles, qlen, slen, qcovhsp, qcovs, scovhsp, qaln, taln, cigar, btop, gaps, positive, ppos, score, frames, qframe, sframe, n_fs, staxids) or 'a3m'")
     p_bx.add_argument("--chunk-nt", type=int, default=None, help="Streaming query chunk size in nt (default: 3,000,000 structural; 10,000,000 --fast)")
     p_bx.add_argument("--threads", type=_positive_int, default=None, help="CPU thread limit")
     p_bx.add_argument("--model-dir", default=None)
@@ -227,6 +262,7 @@ def main(argv: list[str] | None = None):
     p_bp.add_argument("-o", "--out", required=True)
     p_bp.add_argument("-e", "--evalue", type=float, default=10.0)
     p_bp.add_argument("-k", "--max-target-seqs", type=int, default=500)
+    p_bp.add_argument("--max-hsps", type=_positive_int, default=1, help="Max non-overlapping HSPs per (query, target)")
     p_bp.add_argument("-n", "--num-iterations", type=int, choices=[1, 2], default=2, help="Number of aligned-footprint 3Di profile iterations: 1 (single-pass) or 2 (default)")
     p_bp.add_argument("--outfmt", default=None)
     p_bp.add_argument("--chunk-aa", type=int, default=None)
@@ -285,6 +321,7 @@ def main(argv: list[str] | None = None):
     p_bn.add_argument("--cxx", default="auto")
     p_bn.add_argument("--nvcc", default="nvcc")
     p_bn.add_argument("--cuda-arch", default="auto")
+    p_bn.add_argument("--user-cache", action="store_true", help="Compile into versioned $XDG_CACHE_HOME/parallax/native/ instead of site-packages")
 
     args = p.parse_args(argv)
     if args.cmd == "makedb" and args.devices:
@@ -297,12 +334,17 @@ def main(argv: list[str] | None = None):
     is_light = bool(getattr(args, "fast", False) or args.cmd == "download-db")
     # Start checksum I/O before importing torch, unless the user explicitly
     # asked for one CPU thread. Never touch model files on the --fast path.
-    if (not is_light and args.cmd != "build-native" and args.threads != 1
-            and (args.device == "auto" or args.device.startswith("cuda"))):
-        from ._checkpoint import overlap_digest
-        with overlap_digest(args.model_dir, parallel_compiler=args.threads is None or args.threads > 2):
-            return _run(args, is_light)
-    return _run(args, is_light)
+    from ._outfmt import InputFormatError
+    try:
+        if (not is_light and args.cmd != "build-native" and args.threads != 1
+                and (args.device == "auto" or args.device.startswith("cuda"))):
+            from ._checkpoint import overlap_digest
+            with overlap_digest(args.model_dir, parallel_compiler=args.threads is None or args.threads > 2):
+                return _run(args, is_light)
+        return _run(args, is_light)
+    except InputFormatError as exc:
+        print(f"parallax: error: {exc}", file=sys.stderr)
+        raise SystemExit(2)
 
 
 def _run(args, is_light):
@@ -320,7 +362,7 @@ def _run(args, is_light):
         path = download_db(args.name, dest_dir=args.out_dir, fast=args.fast, force=args.force, quiet=args.quiet)
         print(path)
     elif args.cmd == "build-native":
-        build_native(args.cxx, args.nvcc, args.cuda_arch)
+        build_native(args.cxx, args.nvcc, args.cuda_arch, user_cache=args.user_cache)
     elif args.cmd == "makedb":
         if args.fast:
             from .fast_cpu import makedb_aa_only
@@ -375,7 +417,9 @@ def _run_search(args, eff_query: str):
             fast_search(
                 eff_query, args.db, out_tsv=args.out, mode="blastx",
                 genetic_code=args.genetic_code, evalue=args.evalue,
-                max_target_seqs=args.max_target_seqs, outfmt=args.outfmt, chunk_size=(args.chunk_nt if args.chunk_nt is not None else DEFAULT_CHUNK_NT), quiet=args.quiet,
+                max_target_seqs=args.max_target_seqs, max_hsps=args.max_hsps,
+                outfmt=args.outfmt, chunk_size=(args.chunk_nt if args.chunk_nt is not None else DEFAULT_CHUNK_NT),
+                threads=args.threads, quiet=args.quiet,
             )
         else:
             from .engine import DEFAULT_STRUCTURAL_CHUNK_NT, search
@@ -384,7 +428,7 @@ def _run_search(args, eff_query: str):
                 evalue=args.evalue, max_target_seqs=args.max_target_seqs, max_hsps=args.max_hsps,
                 genetic_code=args.genetic_code, outfmt=args.outfmt,
                 chunk_nt=(args.chunk_nt if args.chunk_nt is not None else DEFAULT_STRUCTURAL_CHUNK_NT),
-                num_iterations=args.num_iterations,
+                num_iterations=args.num_iterations, threads=args.threads,
                 return_hits=False, quiet=args.quiet,
             )
     elif args.cmd == "blastp":
@@ -392,15 +436,19 @@ def _run_search(args, eff_query: str):
             from .fast_cpu import fast_search
             fast_search(
                 eff_query, args.db, out_tsv=args.out, mode="blastp",
-                evalue=args.evalue, max_target_seqs=args.max_target_seqs, outfmt=args.outfmt, chunk_size=args.chunk_aa, quiet=args.quiet,
+                evalue=args.evalue, max_target_seqs=args.max_target_seqs, max_hsps=args.max_hsps,
+                outfmt=args.outfmt, chunk_size=args.chunk_aa,
+                threads=args.threads, quiet=args.quiet,
             )
         else:
             from .modes import blastp
             blastp(
                 eff_query, args.db, out_tsv=args.out, model_dir=args.model_dir, device=args.device,
-                evalue=args.evalue, max_target_seqs=args.max_target_seqs, outfmt=args.outfmt,
+                evalue=args.evalue, max_target_seqs=args.max_target_seqs, max_hsps=args.max_hsps,
+                outfmt=args.outfmt,
                 chunk_aa=DEFAULT_CHUNK_NT // 3 if args.chunk_aa is None else args.chunk_aa,
-                num_iterations=args.num_iterations, return_hits=False, quiet=args.quiet,
+                num_iterations=args.num_iterations, threads=args.threads,
+                return_hits=False, quiet=args.quiet,
             )
     elif args.cmd == "tblastn":
         if args.fast:
@@ -408,14 +456,14 @@ def _run_search(args, eff_query: str):
             fast_tblastn(
                 eff_query, args.subject, out_tsv=args.out, genetic_code=args.genetic_code,
                 evalue=args.evalue, max_target_seqs=args.max_target_seqs,
-                query_db=args.query_db, outfmt=args.outfmt, quiet=args.quiet,
+                query_db=args.query_db, outfmt=args.outfmt, threads=args.threads, quiet=args.quiet,
             )
         else:
             from .modes import tblastn
             tblastn(
                 eff_query, args.subject, out_tsv=args.out, model_dir=args.model_dir, device=args.device,
                 evalue=args.evalue, max_target_seqs=args.max_target_seqs, genetic_code=args.genetic_code,
-                query_db=args.query_db, outfmt=args.outfmt, quiet=args.quiet,
+                query_db=args.query_db, outfmt=args.outfmt, threads=args.threads, quiet=args.quiet,
             )
     elif args.cmd == "tblastx":
         if args.fast:
@@ -423,14 +471,14 @@ def _run_search(args, eff_query: str):
             fast_tblastx(
                 eff_query, args.subject, out_tsv=args.out, genetic_code=args.genetic_code,
                 evalue=args.evalue, max_target_seqs=args.max_target_seqs,
-                subject_db=args.subject_db, outfmt=args.outfmt, quiet=args.quiet,
+                subject_db=args.subject_db, outfmt=args.outfmt, threads=args.threads, quiet=args.quiet,
             )
         else:
             from .modes import tblastx
             tblastx(
                 eff_query, args.subject, out_tsv=args.out, model_dir=args.model_dir, device=args.device,
                 evalue=args.evalue, max_target_seqs=args.max_target_seqs, genetic_code=args.genetic_code,
-                subject_db=args.subject_db, outfmt=args.outfmt, quiet=args.quiet,
+                subject_db=args.subject_db, outfmt=args.outfmt, threads=args.threads, quiet=args.quiet,
             )
 
 

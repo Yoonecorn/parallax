@@ -125,6 +125,45 @@ def _assembly_areas(query_lengths, strand_lengths, copies, total, k0, entropy):
     return result
 
 
+def _smooth_eff_len_numpy(L: np.ndarray, mu_hsp: np.ndarray) -> np.ndarray:
+    """Bit-exact pure-NumPy mirror of `_smooth_eff_len` (zero numba, zero scipy)."""
+    L_b, mu_b = np.broadcast_arrays(np.asarray(L, dtype=np.float64), np.asarray(mu_hsp, dtype=np.float64))
+    sig = np.sqrt(np.maximum(1.0, mu_b))
+    z = (L_b - mu_b) / sig
+    tail = L_b / np.maximum(1e-300, L_b + mu_b)
+    out = np.where(z > 8.0, (L_b - mu_b) + tail, tail)
+    mid = (mu_b > 1e-6) & (z >= -8.0) & (z <= 8.0)
+    if np.any(mid):
+        zm = z[mid]
+        Lm = L_b[mid]
+        mm = mu_b[mid]
+        sm = sig[mid]
+        phi = 0.3989422804014327 * np.exp(-0.5 * zm * zm)
+        erf_v = np.fromiter((math.erf(v) for v in (zm * 0.7071067811865475).tolist()), dtype=np.float64, count=zm.size)
+        Phi = 0.5 * (1.0 + erf_v)
+        out[mid] = (Lm - mm) * Phi + sm * phi + tail[mid]
+    return np.where(mu_b <= 1e-6, np.maximum(1.0, L_b), out)
+
+
+def _assembly_areas_numpy(query_lengths, strand_lengths, copies, total, k0, entropy):
+    """Exact pure-NumPy fallback for `_assembly_areas` when Numba is unavailable."""
+    q = np.maximum(1.0, np.asarray(query_lengths, dtype=np.float64))
+    sl = np.asarray(strand_lengths, dtype=np.float64)
+    cp = np.asarray(copies, dtype=np.float64)
+    mu = np.log(np.maximum(1.0, float(k0) * q * float(total))) / max(1e-6, float(entropy))
+    q_eff = _smooth_eff_len_numpy(q, mu)
+    result = np.empty(len(q), dtype=np.float64)
+    if len(sl) == 0:
+        result.fill(0.0)
+        return result
+    step = max(1, min(len(q), 65536 // max(1, len(sl))))
+    for i0 in range(0, len(q), step):
+        i1 = min(len(q), i0 + step)
+        s_eff = _smooth_eff_len_numpy(sl[None, :], mu[i0:i1, None])
+        result[i0:i1] = 2.0 * q_eff[i0:i1] * (s_eff @ cp)
+    return result
+
+
 class TranslatedSubjectSpace:
     """Effective search area of a nucleotide assembly searched with protein queries.
 
@@ -153,9 +192,14 @@ class TranslatedSubjectSpace:
             self._tables.clear()
         key = (k0, entropy)
         if key not in self._tables:
-            self._tables[key] = _assembly_areas(
-                self._lengths, self.strand_lengths, self.copies, self.total, k0, entropy,
-            )[self._inverse]
+            try:
+                self._tables[key] = _assembly_areas(
+                    self._lengths, self.strand_lengths, self.copies, self.total, k0, entropy,
+                )[self._inverse]
+            except ModuleNotFoundError:
+                self._tables[key] = _assembly_areas_numpy(
+                    self._lengths, self.strand_lengths, self.copies, self.total, k0, entropy,
+                )[self._inverse]
         return self._tables[key][target_ids]
 
 

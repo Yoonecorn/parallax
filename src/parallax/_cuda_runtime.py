@@ -82,6 +82,10 @@ def raw_device_count():
 def resolve_image() -> Path | None:
     if IMAGE.is_file():
         return IMAGE
+    from ._native_loader import _native_cache_dir
+    cache_img = _native_cache_dir(create=False) / "encoder.fatbin"
+    if cache_img.is_file():
+        return cache_img
     if os.environ.get("PARALLAX_NO_AUTO_CUDA") == "1" or raw_device_count() <= 0:
         return None
     csrc = Path(__file__).resolve().parent / "csrc"

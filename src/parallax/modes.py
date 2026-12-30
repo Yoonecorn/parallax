@@ -35,7 +35,24 @@ from .tables import (
 from .prefilter import choose_block_seed_params, prefilter_unified_fast
 from .dp import (
     derive_3di_ka_equilibrium, fsw3_dual_score_batch_cpu, fsw3_dual_score_batch_cuda,
-    fsw3_traceback_batch_fast, fsw3_traceback_batch_cuda, _CUDA_LIB,
+    fsw3_traceback_batch_fast, fsw3_traceback_batch_cuda, fsw3_trace_alignment_batch_fast, _CUDA_LIB,
+)
+from ._native_loader import set_native_cpu_threads
+from ._outfmt import (
+    A3MStreamWriter,
+    attach_alignment_fields,
+    build_blastx_a3m_blocks,
+    build_protein_a3m_block,
+    dna_frame,
+    format_tblastn_frames,
+    format_tblastx_frames,
+    is_a3m_outfmt,
+    iter_sequences_with_titles_strict,
+    needs_alignment_cols,
+    needs_score_col,
+    needs_title_cols,
+    populate_union_qcovs,
+    raw_nats_to_halfbits,
 )
 from ._fold_manifold import build_blastp_subwindow_spans, harmonic_upper_bound, merge_corroborated_channel
 from .evalue import (
@@ -45,7 +62,7 @@ from .evalue import (
     clamped_exp_evalue,
 )
 from ._host_arrays import (
-    target_names,
+    target_names, target_titles,
     dna_to_2strand_codons, compute_3di_comp_bias_cpu, compute_tau_batch_cpu,
     compute_pair_areas_batch_numba, score_survivors_batch_numba,
 )
@@ -254,6 +271,7 @@ def _blastp_chunk_against_block(
     cert_mult: float = 1.0,
     terminal: tuple[float, int] | None = None,
     copies: np.ndarray | None = None,
+    extra_sink: dict | None = None,
 ):
     Nq = len(q_names)
     win_q_idx = np.nonzero(q_aa_lens >= 3)[0].astype(np.int32)
@@ -1074,8 +1092,10 @@ def _blastp_chunk_against_block(
             traced_m |= wave_m
         valid &= traced_m
 
+    _sc_e_all, _sc_j_all = loc_meta[0], loc_meta[1]
     if not np.all(valid):
         fpq = fpq[valid]; fpt = fpt[valid]; f_ev = f_ev[valid]; f_bits = f_bits[valid]; tb_all = tb_all[valid]
+        f_chj = f_chj[valid]; _sc_e_all = _sc_e_all[valid]; _sc_j_all = _sc_j_all[valid]
     if len(fpq) == 0:
         t_accum["t_evalue_s"] += time.perf_counter() - t3
         return None
@@ -1087,6 +1107,20 @@ def _blastp_chunk_against_block(
         t_accum["t_evalue_s"] += time.perf_counter() - t3
         return None
     fpq = fpq[_keep_fin]; fpt = fpt[_keep_fin]; f_ev = f_ev[_keep_fin]; f_bits = f_bits[_keep_fin]; tb_all = tb_all[_keep_fin]
+    if extra_sink is not None:
+        _ch_k = f_chj[_keep_fin]
+        _sc_k = np.where(_ch_k, _sc_j_all[_keep_fin], _sc_e_all[_keep_fin])
+        _tb_snap = requests.expand(tb_all) if _is_def else tb_all
+        _smap = extra_sink.setdefault((1 if pass2_joint_only else 0, int(blk.block_id)), {})
+        for _q_i, _t_i, _cj_i, _sc_i, _tb_r, _ev_i, _bs_i in zip(
+            fpq.tolist(), fpt.tolist(), _ch_k.tolist(), _sc_k.tolist(), _tb_snap.tolist(), f_ev.tolist(), f_bits.tolist()
+        ):
+            _smap[(_q_i, _t_i)] = (
+                bool(_cj_i), float(_sc_i),
+                (_tb_r[0], _tb_r[1], _tb_r[2], _tb_r[3], _tb_r[4], _tb_r[5], _tb_r[6], _tb_r[7]),
+                float(_ev_i), float(_bs_i),
+            )
+        extra_sink["cal"] = (cal_e, cal_j, float(bonf))
     f_sl = (ha["t_offsets"][fpt + 1] - ha["t_offsets"][fpt]).astype(np.int32)
     t_accum["t_evalue_s"] += time.perf_counter() - t3
     return (fpq, fpt, f_ev, f_bits, tb_all, f_sl, target_names(blk))
@@ -1109,6 +1143,8 @@ def blastp(
     use_layer2_comp: bool = True,
     use_layer3_rev: bool = True,
     num_iterations: int = 2,
+    max_hsps: int = 1,
+    threads: int | None = None,
     return_hits: bool = True,
     quiet: bool = False,
     return_stats: bool = False,
@@ -1116,6 +1152,10 @@ def blastp(
     """Streaming, block-sharded protein-to-protein PARALLAX blastp using native stride-1 DP/TB."""
     if isinstance(num_iterations, bool) or not isinstance(num_iterations, (int, np.integer)) or int(num_iterations) not in (1, 2):
         raise ValueError(f"num_iterations must be 1 or 2 (got {num_iterations!r})")
+    if isinstance(max_hsps, bool) or not isinstance(max_hsps, (int, np.integer)) or int(max_hsps) < 1:
+        raise ValueError(f"max_hsps must be a positive integer (got {max_hsps!r})")
+    if threads is not None:
+        set_native_cpu_threads(int(threads))
     t0 = time.perf_counter()
     own_model = models is None
     if own_model:
@@ -1149,11 +1189,19 @@ def blastp(
     dev = xp.device(models.device if use_gpu else "cpu")
     cal_e, cal_j = models.cal_evo_blastp, models.cal_joint_blastp
 
-    out_fh = None; close_out = False
-    if out_tsv is not None:
-        out_fh, close_out = _open_text_out(out_tsv)
-
+    want_a3m = is_a3m_outfmt(cols)
+    want_aln = needs_alignment_cols(cols)
+    want_score = needs_score_col(cols)
+    want_titles = needs_title_cols(cols)
+    want_qcovs = ("qcovs" in cols)
+    max_hsps_i = int(max_hsps)
+    need_extra = want_aln or want_score or (max_hsps_i > 1)
     keep_lines_in_mem = bool(return_hits) or (out_tsv is None)
+
+    a3m_writer = A3MStreamWriter(out_tsv, keep_in_mem=keep_lines_in_mem) if want_a3m else None
+    out_fh = None; close_out = False
+    if (not want_a3m) and (out_tsv is not None):
+        out_fh, close_out = _open_text_out(out_tsv)
     out_lines: list[str] = []
     n_hits_written = 0; n_queries_total = 0
     t_accum = {"t_encode_s": 0.0, "t_prefilter_s": 0.0, "t_align_s": 0.0, "t_evalue_s": 0.0, "n_dp_pairs": 0, "n_nom_survivors": 0}
@@ -1303,7 +1351,15 @@ def blastp(
             k_work = max(int(idx.n_targets), 1)
             multi_block = len(idx.blocks) > 1
             all_nm_full = tuple(target_names(b) for b in idx.blocks)
+            all_titles_full = tuple(target_titles(b) for b in idx.blocks) if want_titles else None
             dense_cache_p1: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+            extra_sink = {} if need_extra else None
+            pass_states: dict[int, tuple] = {}
+            if need_extra:
+                pass_states[0] = (
+                    s_offsets, q_aa_flat, q_3di_flat, q_alpha_joint, q_alpha_zero,
+                    q_bias, q_3di_prof, q_tok_bp, q_aa_lens, None,
+                )
 
             requests = (_TraceRequests(models.rvq_cb) if use_gpu and not multi_block and n_iters > 1
                         and use_joint_channel and q_3di_prof is not None else None)
@@ -1336,6 +1392,7 @@ def blastp(
                         seed_ev_cert=(float(inc_ev_eff) if (n_iters > 1 and save_dense) else 0.0),
                         cert_mult=(float(n_iters) if (n_iters > 1 and save_dense) else 1.0),
                         terminal=terminal, copies=p_copies,
+                        extra_sink=extra_sink,
                     )
                     if save_dense and d_out:
                         dense_cache_p1[0] = d_out[0]
@@ -1541,6 +1598,7 @@ def blastp(
                             seed_ev_cert=(float(inc_ev_eff) if (n_iters > 1 and save_dense) else 0.0),
                             cert_mult=(float(n_iters) if (n_iters > 1 and save_dense) else 1.0),
                             terminal=terminal, copies=p_copies,
+                            extra_sink=extra_sink,
                         )
                         if bh is not None:
                             p_parts.append((bi, bh))
@@ -1753,6 +1811,11 @@ def blastp(
                         )
                         if requests is not None and pr_res is not None and np.any(need_ov):
                             requests.fill(pr_res[5], np.flatnonzero(need_ov[pr_res[0]]))
+                        if need_extra:
+                            pass_states[1] = (
+                                act_off, act_aa, act_3di, act_al_j, act_al_z,
+                                act_bias, act_prof, act_tok_bp, act_lens, qi_to_ai_arr,
+                            )
                         del act_gpu, act_dense_by_bi, act_aa, act_3di, act_prof, act_tok_bp
                         del act_al_j, act_al_p, act_al_z, act_bias, act_pooled
                         from ._host_arrays import merge_profile_hits_fast
@@ -1950,89 +2013,418 @@ def blastp(
                             keep_f = _compact._within(fpq, max_target_seqs)
                             fpq = fpq[keep_f]; b_ids_arr = b_ids_arr[keep_f]; fpt = fpt[keep_f]
                             f_ev = f_ev[keep_f]; f_bits = f_bits[keep_f]; tb_all = tb_all[keep_f]; f_sl = f_sl[keep_f]
-                if inverse is not None and len(fpq):
-                    fpq, take = physical_protein_rows(fpq, Nq, inverse)
-                    b_ids_arr = b_ids_arr[take]
-                    fpt = fpt[take]
-                    f_ev = f_ev[take]
-                    f_bits = f_bits[take]
-                    tb_all = tb_all[take]
-                    f_sl = f_sl[take]
-                    del take
-                    q_names = names_in
-                    q_aa_lens = q_aa_lens[inverse]
-                b_ids = b_ids_arr if multi_block else None
+                if not need_extra:
+                    if inverse is not None and len(fpq):
+                        fpq, take = physical_protein_rows(fpq, Nq, inverse)
+                        b_ids_arr = b_ids_arr[take]
+                        fpt = fpt[take]
+                        f_ev = f_ev[take]
+                        f_bits = f_bits[take]
+                        tb_all = tb_all[take]
+                        f_sl = f_sl[take]
+                        del take
+                        q_names = names_in
+                        q_aa_lens = q_aa_lens[inverse]
+                    b_ids = b_ids_arr if multi_block else None
 
             if pass1_res is not None and len(fpq) > 0:
-                n_rows = len(fpq)
-                n_hits_written += n_rows
-                is_def12 = (tuple(cols) == ("qseqid", "sseqid", "pident", "length", "mismatch", "gapopen", "qstart", "qend", "sstart", "send", "evalue", "bitscore"))
-                _cpp_wrote = False
-                _can_cpp_tsv = False
-                if is_def12 and (not keep_lines_in_mem) and (out_tsv is not None) and str(out_tsv) != "-" and (not str(out_tsv).endswith(".gz")):
-                    if out_fh is None:
-                        _can_cpp_tsv = True
+                if not need_extra:
+                    n_rows = len(fpq)
+                    n_hits_written += n_rows
+                    is_def12 = (tuple(cols) == ("qseqid", "sseqid", "pident", "length", "mismatch", "gapopen", "qstart", "qend", "sstart", "send", "evalue", "bitscore"))
+                    _cpp_wrote = False
+                    _can_cpp_tsv = False
+                    if is_def12 and (not keep_lines_in_mem) and (out_tsv is not None) and str(out_tsv) != "-" and (not str(out_tsv).endswith(".gz")):
+                        if out_fh is None:
+                            _can_cpp_tsv = True
+                        else:
+                            try:
+                                _can_cpp_tsv = bool(out_fh.seekable() and stat.S_ISREG(os.fstat(out_fh.fileno()).st_mode))
+                            except (OSError, ValueError, AttributeError):
+                                _can_cpp_tsv = False
+                    if _can_cpp_tsv:
+                        from ._host_arrays import write_blastp_def12_tsv_fast
+                        if out_fh is not None:
+                            out_fh.flush()
+                        def writer(sl, trace):
+                            return write_blastp_def12_tsv_fast(
+                                str(out_tsv), True, fpq[sl], b_ids[sl] if b_ids is not None else None,
+                                fpt[sl], trace, f_ev[sl], f_bits[sl], q_names, all_names,
+                            )
+                        _cpp_wrote = (requests.write(tb_all, writer) if requests is not None
+                                      else writer(slice(None), tb_all))
+                        if _cpp_wrote and out_fh is not None:
+                            out_fh.seek(0, 2)
+                    if _cpp_wrote:
+                        return
+                    if requests is not None:
+                        tb_all = requests.expand(tb_all)
+                    q_l = fpq.tolist(); t_l = fpt.tolist(); ev_l = f_ev.tolist(); bs_l = f_bits.tolist()
+                    tb0 = (tb_all[:, 0] + 1).tolist(); tb1 = (tb_all[:, 1] + 1).tolist()
+                    tb2 = (tb_all[:, 2] + 1).tolist(); tb3 = (tb_all[:, 3] + 1).tolist()
+                    tb4 = tb_all[:, 4].tolist(); tb5 = tb_all[:, 5].tolist()
+                    tb6 = tb_all[:, 6].tolist(); tb7 = tb_all[:, 7].tolist()
+                    if is_def12:
+                        if b_ids is None:
+                            sn_arr = all_names[0]
+                            lines_blk = [
+                                f"{q_names[qi]}\t{sn_arr[ti]}\t{100.0 * nid / al:.2f}\t{al}\t{mm}\t{go}\t{qs}\t{qe}\t{ts}\t{te}\t{ev:.2e}\t{bs:.1f}"
+                                for qi, ti, al, nid, mm, go, qs, qe, ts, te, ev, bs
+                                in zip(q_l, t_l, tb4, tb5, tb6, tb7, tb0, tb1, tb2, tb3, ev_l, bs_l)
+                            ]
+                        else:
+                            bi_l = b_ids.tolist()
+                            lines_blk = [
+                                f"{q_names[qi]}\t{all_names[bi][ti]}\t{100.0 * nid / al:.2f}\t{al}\t{mm}\t{go}\t{qs}\t{qe}\t{ts}\t{te}\t{ev:.2e}\t{bs:.1f}"
+                                for qi, bi, ti, al, nid, mm, go, qs, qe, ts, te, ev, bs
+                                in zip(q_l, bi_l, t_l, tb4, tb5, tb6, tb7, tb0, tb1, tb2, tb3, ev_l, bs_l)
+                            ]
                     else:
-                        try:
-                            _can_cpp_tsv = bool(out_fh.seekable() and stat.S_ISREG(os.fstat(out_fh.fileno()).st_mode))
-                        except (OSError, ValueError, AttributeError):
-                            _can_cpp_tsv = False
-                if _can_cpp_tsv:
-                    from ._host_arrays import write_blastp_def12_tsv_fast
-                    if out_fh is not None:
-                        out_fh.flush()
-                    def writer(sl, trace):
-                        return write_blastp_def12_tsv_fast(
-                            str(out_tsv), True, fpq[sl], b_ids[sl] if b_ids is not None else None,
-                            fpt[sl], trace, f_ev[sl], f_bits[sl], q_names, all_names,
-                        )
-                    _cpp_wrote = (requests.write(tb_all, writer) if requests is not None
-                                  else writer(slice(None), tb_all))
-                    if _cpp_wrote and out_fh is not None:
-                        out_fh.seek(0, 2)
-                if _cpp_wrote:
+                        ql_l = q_aa_lens[fpq].tolist(); sl_l = f_sl.tolist()
+                        bi_l = b_ids.tolist() if b_ids is not None else [0] * n_rows
+                        lines_blk = [
+                            format_hit_line({
+                                "qseqid": q_names[qi], "sseqid": all_names[bi][ti],
+                                "stitle": all_titles_full[bi][ti] if all_titles_full is not None else all_names[bi][ti],
+                                "pident": 100.0 * nid / al, "length": al, "mismatch": mm, "gapopen": go,
+                                "qstart": qs, "qend": qe, "sstart": ts, "send": te,
+                                "evalue": ev, "bitscore": bs, "qlen": ql, "slen": sl,
+                                "qcovhsp": min(100.0, 100.0 * (qe - qs + 1) / max(1, ql)),
+                                "scovhsp": min(100.0, 100.0 * (te - ts + 1) / max(1, sl)),
+                                "frames": "0", "qframe": 0, "sframe": 0, "n_fs": 0,
+                            }, cols)
+                            for qi, bi, ti, al, nid, mm, go, qs, qe, ts, te, ev, bs, ql, sl
+                            in zip(q_l, bi_l, t_l, tb4, tb5, tb6, tb7, tb0, tb1, tb2, tb3, ev_l, bs_l, ql_l, sl_l)
+                        ]
+                    if out_fh is not None and lines_blk:
+                        out_fh.write("\n".join(lines_blk) + "\n")
+                    if keep_lines_in_mem:
+                        out_lines.extend(lines_blk)
                     return
+
+                # Unified native alignment emission + Waterman-Eggert multi-HSP path (zero pure-Python DP!)
                 if requests is not None:
                     tb_all = requests.expand(tb_all)
-                # Fast columnar buffered formatting (zero per-hit dict allocation, 100% byte-identical TSV!)
-                q_l = fpq.tolist(); t_l = fpt.tolist(); ev_l = f_ev.tolist(); bs_l = f_bits.tolist()
-                tb0 = (tb_all[:, 0] + 1).tolist(); tb1 = (tb_all[:, 1] + 1).tolist()
-                tb2 = (tb_all[:, 2] + 1).tolist(); tb3 = (tb_all[:, 3] + 1).tolist()
-                tb4 = tb_all[:, 4].tolist(); tb5 = tb_all[:, 5].tolist()
-                tb6 = tb_all[:, 6].tolist(); tb7 = tb_all[:, 7].tolist()
-                if is_def12:
-                    if b_ids is None:
-                        sn_arr = all_names[0]
-                        lines_blk = [
-                            f"{q_names[qi]}\t{sn_arr[ti]}\t{100.0 * nid / al:.2f}\t{al}\t{mm}\t{go}\t{qs}\t{qe}\t{ts}\t{te}\t{ev:.2e}\t{bs:.1f}"
-                            for qi, ti, al, nid, mm, go, qs, qe, ts, te, ev, bs
-                            in zip(q_l, t_l, tb4, tb5, tb6, tb7, tb0, tb1, tb2, tb3, ev_l, bs_l)
-                        ]
+                _bind_dp_confidence(models, idx, None)
+                n_u_rows = len(fpq)
+                bi_u_arr = b_ids_arr if multi_block else np.zeros(n_u_rows, dtype=np.int32)
+                p2_q2a = pass_states[1][9] if 1 in pass_states else None
+
+                # 1. Resolve exact winning (pass_slot, src_qi, ch_j, raw_score_nats) per unique-query primary hit
+                hit_slot = np.zeros(n_u_rows, dtype=np.int32)
+                hit_sqi = fpq.copy()
+                hit_chj = np.full(n_u_rows, bool(use_joint_channel), dtype=bool)
+                hit_raw = np.zeros(n_u_rows, dtype=np.float32)
+                for r_i in range(n_u_rows):
+                    qi_u = int(fpq[r_i]); bi_i = int(bi_u_arr[r_i]); ti_i = int(fpt[r_i])
+                    tb_sig = tuple(int(tb_all[r_i, k]) for k in range(8))
+                    fb_r = float(f_bits[r_i])
+                    fe_r = float(f_ev[r_i])
+                    rec1 = extra_sink.get((0, bi_i), {}).get((qi_u, ti_i))
+                    ai_u = int(p2_q2a[qi_u]) if (p2_q2a is not None and qi_u < len(p2_q2a) and int(p2_q2a[qi_u]) >= 0) else -1
+                    rec2 = extra_sink.get((1, bi_i), {}).get((ai_u, ti_i)) if ai_u >= 0 else None
+                    p1_exact = (rec1 is not None and rec1[2] == tb_sig and abs(rec1[4] - fb_r) <= 1e-4)
+                    p2_exact = (rec2 is not None and rec2[2] == tb_sig and abs(rec2[4] - fb_r) <= 1e-4)
+                    use_p2 = False
+                    if p2_exact and not p1_exact:
+                        use_p2 = True
+                    elif p1_exact and not p2_exact:
+                        use_p2 = False
+                    elif p1_exact and p2_exact:
+                        d1 = min(abs(rec1[3] - fe_r), abs(min(1e300, rec1[3] * float(n_iters)) - fe_r))
+                        d2 = abs(min(1e300, rec2[3] * float(n_iters)) - fe_r)
+                        use_p2 = (d2 < d1)
+                    elif rec2 is not None and rec2[2] == tb_sig and (rec1 is None or rec1[2] != tb_sig):
+                        use_p2 = True
+                    if use_p2 and rec2 is not None:
+                        hit_slot[r_i] = 1; hit_sqi[r_i] = ai_u; hit_chj[r_i] = rec2[0]; hit_raw[r_i] = rec2[1]
+                    elif rec1 is not None:
+                        hit_slot[r_i] = 0; hit_sqi[r_i] = qi_u; hit_chj[r_i] = rec1[0]; hit_raw[r_i] = rec1[1]
+
+                # 2. Emit exact native alignment strings directly from fsw3_trace_alignment_batch_fast
+                prim_alns: list[tuple[str, str]] = [("", "")] * n_u_rows
+                if want_aln:
+                    for sl_k in (0, 1):
+                        if sl_k not in pass_states:
+                            continue
+                        p_off, p_aa, p_3d, p_aj, p_az, p_bi, p_pr, p_tk, p_ln, _ = pass_states[sl_k]
+                        for bi_k in np.unique(bi_u_arr[hit_slot == sl_k]).tolist():
+                            blk_k = idx.blocks[int(bi_k)]
+                            ha_k = blk_k.get_host_arrays()
+                            _t_tk = ha_k if getattr(idx, "has_tok_store", False) else None
+                            for cj_k in (False, True):
+                                m_g = (hit_slot == sl_k) & (bi_u_arr == bi_k) & (hit_chj == cj_k)
+                                if not np.any(m_g):
+                                    continue
+                                r_ix = np.flatnonzero(m_g)
+                                pq_g = hit_sqi[r_ix].astype(np.int32)
+                                pt_g = fpt[r_ix].astype(np.int32)
+                                po_g = np.zeros(len(r_ix), dtype=np.int32)
+                                pl_g = p_ln[pq_g].astype(np.int32)
+                                go_g, ge_g = (CALIBRATED_GO_J, CALIBRATED_GE_J) if cj_k else (CALIBRATED_GO, CALIBRATED_GE)
+                                _tb_g, _sc_g, _, aln_g = fsw3_trace_alignment_batch_fast(
+                                    pq_g, pt_g, po_g, pl_g,
+                                    p_off, p_aa, p_3d, (p_aj if cj_k else p_az), p_bi,
+                                    ha_k["t_offsets"], ha_k["t_aa"], ha_k["t_3di"], ha_k["t_rvq"], ha_k["t_bias"],
+                                    models.rvq_cb, BLOSUM62_NATS, MAT3DI_NATS,
+                                    go_g, ge_g, 500.0, -500.0, q_stride=1,
+                                    q_3di_prof_flat=p_pr,
+                                    q_tok_p3=(p_tk if getattr(idx, "has_tok_store", False) else None),
+                                    t_tok_p3=_t_tk,
+                                    want_strings=True, want_mgf=False,
+                                    aln_cap_hint=(tb_all[r_ix, 4].astype(np.int64) + 8),
+                                )
+                                for loc_j, rr in enumerate(r_ix.tolist()):
+                                    prim_alns[rr] = (aln_g[loc_j][0], aln_g[loc_j][1])
+                                    if hit_raw[rr] <= 0.0:
+                                        hit_raw[rr] = float(_sc_g[loc_j])
+                            blk_k.release_transient()
+
+                # Build per-(unique_qi) primary hit dict groups
+                hits_by_uq: list[list[dict]] = [[] for _ in range(Nq)]
+                pair_groups: dict[tuple[int, int, int], list[dict]] = {}
+                pair_masks: dict[tuple[int, int, int], list[tuple[int, int, int, int]]] = {}
+                pair_meta: dict[tuple[int, int, int], tuple[int, int]] = {}
+                for r_i in range(n_u_rows):
+                    qi_u = int(fpq[r_i]); bi_i = int(bi_u_arr[r_i]); ti_i = int(fpt[r_i])
+                    ql_i = int(pass_states[0][8][qi_u]); sl_i = int(f_sl[r_i])
+                    qs_i, qe_i, ts_i, te_i = int(tb_all[r_i, 0]) + 1, int(tb_all[r_i, 1]) + 1, int(tb_all[r_i, 2]) + 1, int(tb_all[r_i, 3]) + 1
+                    al_i, nid_i, mm_i, go_i = int(tb_all[r_i, 4]), int(tb_all[r_i, 5]), int(tb_all[r_i, 6]), int(tb_all[r_i, 7])
+                    sname = all_names[bi_i][ti_i]
+                    stitle = all_titles_full[bi_i][ti_i] if all_titles_full is not None else sname
+                    hd = {
+                        "qseqid": q_names[qi_u], "sseqid": sname,
+                        "stitle": stitle, "salltitles": stitle,
+                        "pident": 100.0 * nid_i / max(1, al_i), "length": al_i,
+                        "mismatch": mm_i, "gapopen": go_i,
+                        "qstart": qs_i, "qend": qe_i, "sstart": ts_i, "send": te_i,
+                        "evalue": float(f_ev[r_i]), "bitscore": float(f_bits[r_i]),
+                        "score": raw_nats_to_halfbits(float(hit_raw[r_i])),
+                        "qlen": ql_i, "slen": sl_i,
+                        "qcovhsp": min(100.0, 100.0 * (qe_i - qs_i + 1) / max(1, ql_i)),
+                        "scovhsp": min(100.0, 100.0 * (te_i - ts_i + 1) / max(1, sl_i)),
+                        "frames": "0", "qframe": 0, "sframe": 0, "n_fs": 0, "frameshifts": 0,
+                        "_bt_key": (bi_i, ti_i),
+                    }
+                    if want_aln and prim_alns[r_i][0]:
+                        attach_alignment_fields(hd, prim_alns[r_i][0], prim_alns[r_i][1])
+                    pkey = (qi_u, bi_i, ti_i)
+                    pair_groups[pkey] = [hd]
+                    pair_masks[pkey] = [(int(tb_all[r_i, 0]), int(tb_all[r_i, 1]), int(tb_all[r_i, 2]), int(tb_all[r_i, 3]))]
+                    pair_meta[pkey] = (int(hit_slot[r_i]), int(hit_sqi[r_i]))
+                    hits_by_uq[qi_u].append(hd)
+
+                # 3. Unified native Waterman-Eggert secondary HSPs (max_hsps > 1), scored via EXACT `score_survivors_batch_numba`!
+                if max_hsps_i > 1 and pair_groups:
+                    cal_e_s, cal_j_s, bonf_s = extra_sink.get("cal", (cal_e, cal_j, 2.0 if use_joint_channel else 1.0))
+                    bg3_s, _, hw_j_s = derive_3di_ka_equilibrium(MAT3DI_NATS)
+                    w3_s = float(getattr(models, "w_3di_max", CALIBRATED_W_3DI_MAX))
+                    q_tau_by_slot: dict[int, np.ndarray] = {}
+                    for sl_k, st_tup in pass_states.items():
+                        q_tau_by_slot[sl_k] = compute_tau_batch_cpu(st_tup[0], st_tup[1], is_protein=True)
+
+                    active_pkeys = list(pair_groups.keys())
+                    for _h_rd in range(1, max_hsps_i):
+                        if not active_pkeys:
+                            break
+                        next_active_pkeys = []
+                        by_slot_blk: dict[tuple[int, int], list[tuple[int, int, int]]] = {}
+                        for pkey in active_pkeys:
+                            sl_k, _ = pair_meta[pkey]
+                            by_slot_blk.setdefault((sl_k, pkey[1]), []).append(pkey)
+
+                        for (sl_k, bi_k), pkeys_g in by_slot_blk.items():
+                            p_off, p_aa, p_3d, p_aj, p_az, p_bi, p_pr, p_tk, p_ln, _ = pass_states[sl_k]
+                            blk_k = idx.blocks[bi_k]
+                            ha_k = blk_k.get_host_arrays()
+                            _t_tk = ha_k if getattr(idx, "has_tok_store", False) else None
+                            _q_tk = p_tk if getattr(idx, "has_tok_store", False) else None
+                            _t_tau_k = blk_k.get_target_tau() if getattr(idx, "has_tok_store", False) else None
+
+                            pq_g = np.asarray([pair_meta[pk][1] for pk in pkeys_g], dtype=np.int32)
+                            pt_g = np.asarray([pk[2] for pk in pkeys_g], dtype=np.int32)
+                            po_g = np.zeros(len(pkeys_g), dtype=np.int32)
+                            pl_g = p_ln[pq_g].astype(np.int32)
+                            ms_g = [pair_masks[pk] for pk in pkeys_g]
+
+                            # Native masked traceback for evo channel (+ exact off-diagonal U-stat MGF)
+                            tb_e, sc_e, mgf_e, aln_e = fsw3_trace_alignment_batch_fast(
+                                pq_g, pt_g, po_g, pl_g,
+                                p_off, p_aa, p_3d, p_az, p_bi,
+                                ha_k["t_offsets"], ha_k["t_aa"], ha_k["t_3di"], ha_k["t_rvq"], ha_k["t_bias"],
+                                models.rvq_cb, BLOSUM62_NATS, MAT3DI_NATS,
+                                CALIBRATED_GO, CALIBRATED_GE, 500.0, -500.0, q_stride=1,
+                                q_3di_prof_flat=p_pr, q_tok_p3=_q_tk, t_tok_p3=_t_tk,
+                                masks=ms_g, want_strings=want_aln, want_mgf=True,
+                            )
+                            if use_joint_channel:
+                                tb_j, sc_j, _, aln_j = fsw3_trace_alignment_batch_fast(
+                                    pq_g, pt_g, po_g, pl_g,
+                                    p_off, p_aa, p_3d, p_aj, p_bi,
+                                    ha_k["t_offsets"], ha_k["t_aa"], ha_k["t_3di"], ha_k["t_rvq"], ha_k["t_bias"],
+                                    models.rvq_cb, BLOSUM62_NATS, MAT3DI_NATS,
+                                    CALIBRATED_GO_J, CALIBRATED_GE_J, 500.0, -500.0, q_stride=1,
+                                    q_3di_prof_flat=p_pr, q_tok_p3=_q_tk, t_tok_p3=_t_tk,
+                                    masks=ms_g, want_strings=want_aln, want_mgf=False,
+                                )
+                            else:
+                                tb_j, sc_j, aln_j = tb_e, np.zeros_like(sc_e), aln_e
+
+                            has_pos = (sc_e > 0.0) | (sc_j > 0.0)
+                            if not np.any(has_pos):
+                                blk_k.release_transient()
+                                continue
+                            pos_ix = np.flatnonzero(has_pos)
+                            pq_p = pq_g[pos_ix]; pt_p = pt_g[pos_ix]; po_p = po_g[pos_ix]; pl_p = pl_g[pos_ix]
+                            sc_ep = sc_e[pos_ix]; sc_jp = sc_j[pos_ix]
+                            mgf_ep = mgf_e[pos_ix]
+
+                            # Exact local-HSP joint MGF on secondary HSP's own box (shrunk identically to _recal_rows_bp)
+                            lam_3d_p = np.ones(len(pos_ix), dtype=np.float32)
+                            if use_joint_channel and use_layer2_comp:
+                                j_ok = np.flatnonzero(tb_j[pos_ix, 4] > 0)
+                                if len(j_ok):
+                                    tb_jv = tb_j[pos_ix[j_ok]]
+                                    jqo = np.maximum(0, tb_jv[:, 0]).astype(np.int32)
+                                    jql = np.maximum(1, np.minimum(pl_p[j_ok] - jqo, tb_jv[:, 1] - tb_jv[:, 0] + 1)).astype(np.int32)
+                                    tl_j = np.maximum(0, ha_k["t_offsets"][pt_p[j_ok] + 1] - ha_k["t_offsets"][pt_p[j_ok]])
+                                    jto = np.clip(tb_jv[:, 2].astype(np.int64), 0, tl_j).astype(np.int32)
+                                    jtl = np.clip(tb_jv[:, 3].astype(np.int64) - tb_jv[:, 2].astype(np.int64) + 1, 0, tl_j - jto.astype(np.int64)).astype(np.int32)
+                                    l3_full = solve_joint_product_mgf_ya_fast(
+                                        pq_p[j_ok], pt_p[j_ok], po_p[j_ok], pl_p[j_ok],
+                                        p_off, p_aa, p_3d, p_aj, p_bi,
+                                        ha_k["t_offsets"], ha_k["t_aa"], ha_k["t_3di"], ha_k["t_bias"],
+                                        BLOSUM62_NATS, MAT3DI_NATS, AA_BG_PROBS.astype(np.float64), bg3_s,
+                                        is_protein=True, q_3di_prof_flat=p_pr, t_rvq_flat=ha_k["t_rvq"], rvq_cb=models.rvq_cb, w_3di=w3_s,
+                                    )
+                                    l3_loc = solve_joint_product_mgf_ya_fast(
+                                        pq_p[j_ok], pt_p[j_ok], jqo, jql,
+                                        p_off, p_aa, p_3d, p_aj, p_bi,
+                                        ha_k["t_offsets"], ha_k["t_aa"], ha_k["t_3di"], ha_k["t_bias"],
+                                        BLOSUM62_NATS, MAT3DI_NATS, AA_BG_PROBS.astype(np.float64), bg3_s,
+                                        is_protein=True, q_3di_prof_flat=p_pr, t_rvq_flat=ha_k["t_rvq"], rvq_cb=models.rvq_cb,
+                                        w_3di=w3_s, pair_t_off=jto, pair_t_len=jtl,
+                                    )
+                                    l_min = np.minimum(jql, jtl).astype(np.float64)
+                                    wt_l = l_min / (l_min + float(hw_j_s))
+                                    lam_3d_p[j_ok] = np.minimum(l3_full, ((1.0 - wt_l) * l3_full + wt_l * l3_loc).astype(np.float32))
+
+                            # Exact reflected controls via native fsw3_dual_score_batch_cpu(..., rev_t=True)
+                            if use_layer3_rev:
+                                rev_ep, rev_jp = fsw3_dual_score_batch_cpu(
+                                    pq_p, pt_p, po_p, pl_p,
+                                    p_off, p_aa, p_3d, (p_aj if use_joint_channel else p_az), p_bi,
+                                    ha_k["t_offsets"], ha_k["t_aa"], ha_k["t_3di"], ha_k["t_rvq"], ha_k["t_bias"],
+                                    models.rvq_cb, BLOSUM62_NATS, MAT3DI_NATS,
+                                    CALIBRATED_GO, CALIBRATED_GE, 500.0, -500.0, True, use_joint_channel,
+                                    q_stride=1, q_3di_prof_flat=p_pr,
+                                    go_j=CALIBRATED_GO_J, ge_j=CALIBRATED_GE_J, fs_j=500.0, force_fp32=True,
+                                    q_tok_p3=_q_tk, t_tok_p3=_t_tk,
+                                )
+                            else:
+                                rev_ep = np.zeros(len(pos_ix), dtype=np.float32)
+                                rev_jp = np.zeros(len(pos_ix), dtype=np.float32)
+
+                            tau_p = np.maximum(q_tau_by_slot[sl_k][pq_p], _t_tau_k[pt_p]) if _t_tau_k is not None else q_tau_by_slot[sl_k][pq_p]
+                            ae_p = compute_pair_areas_batch_numba(pq_p, pt_p, p_ln, ha_k["t_offsets"], float(idx.total_aa), idx.n_targets, cal_e_s.K0, cal_e_s.h_entropy, True)
+                            aj_p = compute_pair_areas_batch_numba(pq_p, pt_p, p_ln, ha_k["t_offsets"], float(idx.total_aa), idx.n_targets, cal_j_s.K0, cal_j_s.h_entropy, True) if use_joint_channel else ae_p
+                            sub_p = np.arange(len(pos_ix), dtype=np.int64)
+
+                            # Call the EXACT SAME primary `score_survivors_batch_numba` function!
+                            ev_s, bt_s, cj_s = score_survivors_batch_numba(
+                                sub_p, pq_p, pt_p, pl_p, ha_k["t_offsets"],
+                                sc_ep, sc_jp, rev_ep, rev_jp, tau_p,
+                                mgf_ep, lam_3d_p, ae_p, aj_p,
+                                cal_e_s.lam0, cal_e_s.K0, cal_e_s.h_entropy, cal_e_s.lam_rev, cal_e_s.K_rev,
+                                cal_j_s.lam0, cal_j_s.K0, cal_j_s.h_entropy, cal_j_s.lam_rev, cal_j_s.K_rev,
+                                use_joint_channel, True, bonf_s,
+                            )
+                            for loc_p in range(len(pos_ix)):
+                                ev_v = float(ev_s[loc_p])
+                                if ev_v > float(evalue):
+                                    continue
+                                g_idx = int(pos_ix[loc_p])
+                                pkey = pkeys_g[g_idx]
+                                qi_u, bi_i, ti_i = pkey
+                                is_j_win = bool(cj_s[loc_p])
+                                tb_w = tb_j[g_idx] if is_j_win else tb_e[g_idx]
+                                sc_w = float(sc_j[g_idx] if is_j_win else sc_e[g_idx])
+                                al_w = int(tb_w[4])
+                                if al_w <= 0:
+                                    continue
+                                ql_i = int(pass_states[0][8][qi_u])
+                                sl_i = int(ha_k["t_offsets"][ti_i + 1] - ha_k["t_offsets"][ti_i])
+                                qs_i, qe_i, ts_i, te_i = int(tb_w[0]) + 1, int(tb_w[1]) + 1, int(tb_w[2]) + 1, int(tb_w[3]) + 1
+                                sname = all_names[bi_i][ti_i]
+                                stitle = all_titles_full[bi_i][ti_i] if all_titles_full is not None else sname
+                                hd_sec = {
+                                    "qseqid": q_names[qi_u], "sseqid": sname,
+                                    "stitle": stitle, "salltitles": stitle,
+                                    "pident": 100.0 * int(tb_w[5]) / max(1, al_w), "length": al_w,
+                                    "mismatch": int(tb_w[6]), "gapopen": int(tb_w[7]),
+                                    "qstart": qs_i, "qend": qe_i, "sstart": ts_i, "send": te_i,
+                                    "evalue": ev_v, "bitscore": float(bt_s[loc_p]),
+                                    "score": raw_nats_to_halfbits(sc_w),
+                                    "qlen": ql_i, "slen": sl_i,
+                                    "qcovhsp": min(100.0, 100.0 * (qe_i - qs_i + 1) / max(1, ql_i)),
+                                    "scovhsp": min(100.0, 100.0 * (te_i - ts_i + 1) / max(1, sl_i)),
+                                    "frames": "0", "qframe": 0, "sframe": 0, "n_fs": 0, "frameshifts": 0,
+                                    "_bt_key": (bi_i, ti_i),
+                                }
+                                if want_aln:
+                                    a_pair = aln_j[g_idx] if is_j_win else aln_e[g_idx]
+                                    if a_pair[0]:
+                                        attach_alignment_fields(hd_sec, a_pair[0], a_pair[1])
+                                pair_groups[pkey].append(hd_sec)
+                                pair_masks[pkey].append((int(tb_w[0]), int(tb_w[1]), int(tb_w[2]), int(tb_w[3])))
+                                next_active_pkeys.append(pkey)
+                            blk_k.release_transient()
+                        active_pkeys = next_active_pkeys
+
+                    # Rebuild hits_by_uq keeping primary HSP #1 first per (q, t), followed by sorted secondaries
+                    hits_by_uq = [[] for _ in range(Nq)]
+                    seen_pk: set[tuple[int, int, int]] = set()
+                    for r_i in range(n_u_rows):
+                        pkey = (int(fpq[r_i]), int(bi_u_arr[r_i]), int(fpt[r_i]))
+                        if pkey in seen_pk:
+                            continue
+                        seen_pk.add(pkey)
+                        grp = pair_groups[pkey]
+                        if len(grp) > 2:
+                            grp[1:] = sorted(grp[1:], key=lambda d: (float(d["evalue"]), -float(d["bitscore"]), int(d["qstart"]), int(d["sstart"])))
+                        hits_by_uq[pkey[0]].extend(grp[:max_hsps_i])
+
+                # 4. Expand deduplicated physical queries (keyed by integer query index, NEVER qseqid!) and stream output
+                phys_indices = inverse.tolist() if inverse is not None else list(range(Nq))
+                phys_names = names_in if inverse is not None else q_names
+                p0_off, p0_aa = pass_states[0][0], pass_states[0][1]
+                lines_blk: list[str] = []
+                for phys_i, uq_i in enumerate(phys_indices):
+                    qh = hits_by_uq[uq_i]
+                    if not qh:
+                        continue
+                    q_nm = phys_names[phys_i]
+                    if want_qcovs:
+                        populate_union_qcovs(qh, key_fn=lambda d: d["_bt_key"])
+                    n_hits_written += len(qh)
+                    if want_a3m:
+                        q_aa_u8 = p0_aa[int(p0_off[uq_i]) : int(p0_off[uq_i + 1])]
+                        q_str = "".join(AA_ALPHABET[int(a)] if int(a) < 20 else ("*" if int(a) == STOP_IDX else "X") for a in q_aa_u8)
+                        blk_s = build_protein_a3m_block(q_nm, q_str, qh)
+                        if a3m_writer is not None:
+                            a3m_writer.write_block(q_nm, blk_s)
                     else:
-                        bi_l = b_ids.tolist()
-                        lines_blk = [
-                            f"{q_names[qi]}\t{all_names[bi][ti]}\t{100.0 * nid / al:.2f}\t{al}\t{mm}\t{go}\t{qs}\t{qe}\t{ts}\t{te}\t{ev:.2e}\t{bs:.1f}"
-                            for qi, bi, ti, al, nid, mm, go, qs, qe, ts, te, ev, bs
-                            in zip(q_l, bi_l, t_l, tb4, tb5, tb6, tb7, tb0, tb1, tb2, tb3, ev_l, bs_l)
-                        ]
-                else:
-                    ql_l = q_aa_lens[fpq].tolist(); sl_l = f_sl.tolist()
-                    bi_l = b_ids.tolist() if b_ids is not None else [0] * n_rows
-                    lines_blk = [
-                        format_hit_line({
-                            "qseqid": q_names[qi], "sseqid": all_names[bi][ti],
-                            "pident": 100.0 * nid / al, "length": al, "mismatch": mm, "gapopen": go,
-                            "qstart": qs, "qend": qe, "sstart": ts, "send": te,
-                            "evalue": ev, "bitscore": bs, "qlen": ql, "slen": sl,
-                            "qcovhsp": 100.0 * (qe - qs + 1) / max(1, ql), "frames": "0",
-                        }, cols)
-                        for qi, bi, ti, al, nid, mm, go, qs, qe, ts, te, ev, bs, ql, sl
-                        in zip(q_l, bi_l, t_l, tb4, tb5, tb6, tb7, tb0, tb1, tb2, tb3, ev_l, bs_l, ql_l, sl_l)
-                    ]
-                if out_fh is not None and lines_blk:
-                    out_fh.write("\n".join(lines_blk) + "\n")
-                if keep_lines_in_mem:
-                    out_lines.extend(lines_blk)
+                        for d in qh:
+                            if d["qseqid"] != q_nm:
+                                d_out = {**d, "qseqid": q_nm}
+                            else:
+                                d_out = d
+                            lines_blk.append(format_hit_line(d_out, cols))
+                if not want_a3m:
+                    if out_fh is not None and lines_blk:
+                        out_fh.write("\n".join(lines_blk) + "\n")
+                    if keep_lines_in_mem:
+                        out_lines.extend(lines_blk)
 
         def release():
             if own_model:
@@ -2048,6 +2440,10 @@ def blastp(
                 run_chunk(encoded, exhausted)
                 del encoded
     finally:
+        if a3m_writer is not None:
+            a3m_writer.close()
+            if keep_lines_in_mem:
+                out_lines.extend(a3m_writer.blocks_mem)
         if out_fh is not None and close_out:
             out_fh.close()
 
@@ -2283,73 +2679,104 @@ def tblastn(
     max_target_seqs: int = 500,
     genetic_code: int = 1,
     outfmt: str | list[str] | tuple[str, ...] | None = None,
+    threads: int | None = None,
     return_hits: bool = True,
     quiet: bool = False,
     return_stats: bool = False,
     query_db: str | Path | ParallaxIndex | None = None,
 ):
-    """Protein-query vs nucleotide-subject PARALLAX tblastn: strand-symmetric fixed 18-kb/12-kb
-    whole-chromosome tiling (6-kb = 2,000-AA overlap), exact 3-channel Altschul-Gish nucleotide area,
-    query-independent retrieval & KA-pi0 MGF background (zero cross-query or multi-block drift for a
-    given query encoding; freshly encoded protein batches retain minor bfloat16 encoder padding noise),
-    and uncut-copy-preferring multi-copy HSP retention.
-    """
+    """Protein-query vs nucleotide-subject PARALLAX tblastn."""
+    if threads is not None:
+        set_native_cpu_threads(int(threads))
     t0 = time.perf_counter()
     if models is None:
         models = ParallaxModels(model_dir=model_dir, device=device, quiet=quiet)
     cols = parse_outfmt(outfmt)
+    want_a3m = is_a3m_outfmt(cols)
+    want_aln = needs_alignment_cols(cols)
+    want_score = needs_score_col(cols)
 
-    q_recs = read_sequences(query_protein_fasta)
-    s_recs = read_sequences(subject_nuc_fasta)
+    q_recs_full = list(iter_sequences_with_titles_strict(query_protein_fasta))
+    s_recs_full = list(iter_sequences_with_titles_strict(subject_nuc_fasta))
+    q_recs = [(nm, sq) for nm, sq, _ in q_recs_full]
+    s_recs = [(nm, sq) for nm, sq, _ in s_recs_full]
+    s_title_map = {nm: ti for nm, _, ti in s_recs_full}
     if not q_recs or not s_recs:
-        if out_tsv is not None:
+        if out_tsv is not None and not want_a3m:
             fh, cl = _open_text_out(out_tsv)
             if cl:
                 fh.close()
         return ([], {"mode": "tblastn", "n_queries": len(q_recs), "n_subjects": len(s_recs), "n_hits": 0, "t_total_s": 0.0}) if return_stats else []
 
-    q_len_map = {nm: len(seq) for nm, seq in q_recs}
+    has_dup_q = (len({nm for nm, _ in q_recs}) != len(q_recs)) and (query_db is None)
+    syn_to_qi = {f"__pxq{i}": i for i in range(len(q_recs))} if has_dup_q else {nm: i for i, (nm, _) in enumerate(q_recs)}
     space = TranslatedSubjectSpace(len(seq) for _, seq in s_recs)
 
-    max_q_nt = 3 * max(q_len_map.values())
+    max_q_nt = 3 * max(len(seq) for _, seq in q_recs)
     tile_nt, stride_nt = _compute_tile_geometry(max_q_nt)
     tiled_s, tile_meta, _ = _tile_long_nuc_records(s_recs, tile_nt=tile_nt, stride_nt=stride_nt)
     s_id_to_rec = {nm: i for i, (nm, _) in enumerate(s_recs)}
     s_tile_to_rec = {tid: s_id_to_rec[tile_meta[tid][0]] for tid, _ in tiled_s}
+
+    inner_cols = (
+        "qseqid sseqid pident length mismatch gapopen qstart qend sstart send evalue bitscore n_fs"
+        + (" score" if want_score else "")
+        + (" qaln taln" if want_aln else "")
+    )
 
     def _run_with_qidx(q_idx: ParallaxIndex, s_fasta_use: str | Path):
         inner_max_t = min(max(int(max_target_seqs), int(q_idx.n_targets)), max(int(max_target_seqs) * 8, 4096))
         raw_lines = search(
             s_fasta_use, q_idx, models=models, evalue=float(evalue),
             max_target_seqs=inner_max_t, genetic_code=genetic_code,
+            outfmt=inner_cols, threads=threads,
             keep_nonoverlapping_hsps=True, num_iterations=1, quiet=True,
             _nuc_area_override=("swapped_tblastn", space, int(max_target_seqs), s_tile_to_rec),
         )
-        per_q: dict[str, list[dict]] = {}
+        per_qi: list[list[dict]] = [[] for _ in q_recs]
         for line in raw_lines:
             c = line.split("\t")
-            t_id, q_id = c[0], c[1]
-            if t_id not in tile_meta or q_id not in q_len_map:
+            t_id, syn_q = c[0], c[1]
+            qi_g = syn_to_qi.get(syn_q)
+            if t_id not in tile_meta or qi_g is None:
                 continue
+            q_id, q_seq = q_recs[qi_g]
+            ql = len(q_seq)
             s_id, left_0b, tlen, sl, rc_first = tile_meta[t_id]
             ev_adj = float(c[10])
             if ev_adj <= evalue:
                 bits = float(c[11])
-                ql = q_len_map[q_id]
+                n_fs_i = int(c[12]) if len(c) > 12 else 0
+                idx_c = 13
+                raw_sc = int(c[idx_c]) if want_score else None
+                if want_score:
+                    idx_c += 1
                 qs_1b, qe_1b = int(c[8]), int(c[9])
                 cs_1b, ce_1b = int(c[6]), int(c[7])
                 ss_1b, se_1b = _map_tile_coords_to_orig(cs_1b, ce_1b, left_0b, sl, rc_first)
                 is_cut = _is_tile_edge_cut(cs_1b, ce_1b, left_0b, tlen, sl)
-                per_q.setdefault(q_id, []).append({
-                    "qseqid": q_id, "sseqid": s_id,
+                sfr = dna_frame(ss_1b, se_1b, sl)
+                stitle = s_title_map.get(s_id, s_id)
+                hd = {
+                    "qseqid": q_id, "sseqid": s_id, "stitle": stitle, "salltitles": stitle,
                     "pident": float(c[2]), "length": int(c[3]), "mismatch": int(c[4]), "gapopen": int(c[5]),
                     "qstart": qs_1b, "qend": qe_1b, "sstart": ss_1b, "send": se_1b,
                     "evalue": ev_adj, "bitscore": bits,
-                    "qlen": ql, "slen": sl, "qcovhsp": 100.0 * (abs(qe_1b - qs_1b) + 1) / max(1, ql),
-                    "frames": f"1/{'1' if ss_1b <= se_1b else '-1'}",
+                    "qlen": ql, "slen": sl,
+                    "qcovhsp": min(100.0, 100.0 * (abs(qe_1b - qs_1b) + 1) / max(1, ql)),
+                    "scovhsp": min(100.0, 100.0 * (abs(se_1b - ss_1b) + 1) / max(1, sl)),
+                    "frames": format_tblastn_frames(ss_1b, se_1b, sl),
+                    "qframe": 0, "sframe": sfr,
+                    "n_fs": n_fs_i, "frameshifts": n_fs_i,
                     "_tile_cut": is_cut,
-                })
-        return per_q
+                }
+                if raw_sc is not None:
+                    hd["score"] = raw_sc
+                if want_aln and len(c) >= idx_c + 2:
+                    # Swap inner (subject_dna -> query_protein) to outer (query_protein -> subject_dna)
+                    attach_alignment_fields(hd, c[idx_c + 1], c[idx_c])
+                per_qi[qi_g].append(hd)
+        return per_qi
 
     with tempfile.TemporaryDirectory(prefix="parallax_tblastn_") as tmpd:
         tmp_p = Path(tmpd)
@@ -2361,41 +2788,73 @@ def tblastn(
         if query_db is not None:
             q_idx = query_db if isinstance(query_db, ParallaxIndex) else ParallaxIndex(query_db)
         else:
+            q_fa_use: str | Path = query_protein_fasta
+            if has_dup_q:
+                q_fa_use = tmp_p / "q_syn.faa"
+                with open(q_fa_use, "w") as qfw:
+                    for qi_i, (_, sq_i) in enumerate(q_recs):
+                        qfw.write(f">__pxq{qi_i}\n{sq_i}\n")
             q_idx = index(
-                query_protein_fasta, tmp_p / "q_idx", models=models, quiet=True,
+                q_fa_use, tmp_p / "q_idx", models=models, quiet=True,
                 emb_center_mean=(models.fold_manifold.mu_raw_np if getattr(models, "fold_manifold", None) is not None else None),
             )
-        per_q = _run_with_qidx(q_idx, s_use)
+        per_qi = _run_with_qidx(q_idx, s_use)
 
     out_lines: list[str] = []
-    for q_id, _ in q_recs:
-        hits = _dedup_nonoverlapping_subject_hsps(per_q.get(q_id, []), max_keep=None)
-        by_subj: dict[str, list[dict]] = {}
-        for h in hits:
-            by_subj.setdefault(str(h["sseqid"]), []).append(h)
-        if len(by_subj) > int(max_target_seqs):
-            keep_sids = {
-                sid for sid, _ in sorted(
-                    by_subj.items(),
-                    key=lambda kv: (kv[1][0]["evalue"], -kv[1][0]["bitscore"], kv[0]),
-                )[: int(max_target_seqs)]
-            }
-            hits = [h for h in hits if str(h["sseqid"]) in keep_sids]
-        for h in hits:
-            out_lines.append(format_hit_line(h, cols))
+    n_hits_out = 0
+    if want_a3m:
+        keep_mem = bool(return_hits) or (out_tsv is None)
+        with A3MStreamWriter(out_tsv, keep_in_mem=keep_mem) as a3m_w:
+            for qi_g, (q_id, q_seq) in enumerate(q_recs):
+                hits = _dedup_nonoverlapping_subject_hsps(per_qi[qi_g], max_keep=None)
+                if not hits:
+                    continue
+                by_subj: dict[str, list[dict]] = {}
+                for h in hits:
+                    by_subj.setdefault(str(h["sseqid"]), []).append(h)
+                if len(by_subj) > int(max_target_seqs):
+                    keep_sids = {
+                        sid for sid, _ in sorted(
+                            by_subj.items(),
+                            key=lambda kv: (kv[1][0]["evalue"], -kv[1][0]["bitscore"], kv[0]),
+                        )[: int(max_target_seqs)]
+                    }
+                    hits = [h for h in hits if str(h["sseqid"]) in keep_sids]
+                n_hits_out += len(hits)
+                a3m_w.write_block(q_id, build_protein_a3m_block(q_id, q_seq, hits))
+            if keep_mem:
+                out_lines.extend(a3m_w.blocks_mem)
+    else:
+        for qi_g, (q_id, _) in enumerate(q_recs):
+            hits = _dedup_nonoverlapping_subject_hsps(per_qi[qi_g], max_keep=None)
+            by_subj: dict[str, list[dict]] = {}
+            for h in hits:
+                by_subj.setdefault(str(h["sseqid"]), []).append(h)
+            if len(by_subj) > int(max_target_seqs):
+                keep_sids = {
+                    sid for sid, _ in sorted(
+                        by_subj.items(),
+                        key=lambda kv: (kv[1][0]["evalue"], -kv[1][0]["bitscore"], kv[0]),
+                    )[: int(max_target_seqs)]
+                }
+                hits = [h for h in hits if str(h["sseqid"]) in keep_sids]
+            if "qcovs" in cols and hits:
+                populate_union_qcovs(hits)
+            for h in hits:
+                out_lines.append(format_hit_line(h, cols))
+        n_hits_out = len(out_lines)
+        if out_tsv is not None:
+            out_fh, close_out = _open_text_out(out_tsv)
+            try:
+                for ln in out_lines:
+                    out_fh.write(ln + "\n")
+            finally:
+                if close_out:
+                    out_fh.close()
 
-    if out_tsv is not None:
-        out_fh, close_out = _open_text_out(out_tsv)
-        try:
-            for ln in out_lines:
-                out_fh.write(ln + "\n")
-        finally:
-            if close_out:
-                out_fh.close()
-
-    stats = {"mode": "tblastn", "n_queries": len(q_recs), "n_subjects": len(s_recs), "n_hits": len(out_lines), "t_total_s": round(time.perf_counter() - t0, 3)}
+    stats = {"mode": "tblastn", "n_queries": len(q_recs), "n_subjects": len(s_recs), "n_hits": n_hits_out, "t_total_s": round(time.perf_counter() - t0, 3)}
     if not quiet:
-        print(f"PARALLAX tblastn: {len(q_recs):,} protein queries -> {len(s_recs):,} nucleotide subjects | {len(out_lines):,} hits in {stats['t_total_s']:.2f}s", file=sys.stderr)
+        print(f"PARALLAX tblastn: {len(q_recs):,} protein queries -> {len(s_recs):,} nucleotide subjects | {n_hits_out:,} hits in {stats['t_total_s']:.2f}s", file=sys.stderr)
     ret = out_lines if return_hits else []
     return (ret, stats) if return_stats else ret
 
@@ -2411,6 +2870,7 @@ def tblastx(
     max_target_seqs: int = 500,
     genetic_code: int = 1,
     outfmt: str | list[str] | tuple[str, ...] | None = None,
+    threads: int | None = None,
     return_hits: bool = True,
     quiet: bool = False,
     return_stats: bool = False,
@@ -2419,19 +2879,33 @@ def tblastx(
     """Symmetric bidirectional translated DNA-vs-DNA PARALLAX tblastx: strand-symmetric
     canonical whole-frame tiling and exact 36-frame-pair 3-channel Altschul-Gish search-space area.
     """
+    if threads is not None:
+        set_native_cpu_threads(int(threads))
     t0 = time.perf_counter()
     if models is None:
         models = ParallaxModels(model_dir=model_dir, device=device, quiet=quiet)
     cols = parse_outfmt(outfmt)
+    want_a3m = is_a3m_outfmt(cols)
+    want_aln = needs_alignment_cols(cols)
+    want_score = needs_score_col(cols)
 
-    q_recs = read_sequences(query_nuc_fasta)
-    s_recs = read_sequences(subject_nuc_fasta)
+    q_recs_full = list(iter_sequences_with_titles_strict(query_nuc_fasta))
+    s_recs_full = list(iter_sequences_with_titles_strict(subject_nuc_fasta))
+    q_recs = [(nm, sq) for nm, sq, _ in q_recs_full]
+    s_recs = [(nm, sq) for nm, sq, _ in s_recs_full]
     if not q_recs or not s_recs:
-        if out_tsv is not None:
+        if out_tsv is not None and not want_a3m:
             fh, cl = _open_text_out(out_tsv)
             if cl:
                 fh.close()
         return ([], {"mode": "tblastx", "n_hits": 0, "t_total_s": 0.0}) if return_stats else []
+
+    has_dup_q = len({nm for nm, _ in q_recs}) != len(q_recs)
+    has_dup_s = (len({nm for nm, _ in s_recs}) != len(s_recs)) and (subject_db is None)
+    q_work = [(f"__pxq{i}", sq) for i, (_, sq) in enumerate(q_recs)] if has_dup_q else q_recs
+    s_work = [(f"__pxs{i}", sq) for i, (_, sq) in enumerate(s_recs)] if has_dup_s else s_recs
+    q_key_to_qi = {nm: i for i, (nm, _) in enumerate(q_work)}
+    s_key_to_si = {nm: i for i, (nm, _) in enumerate(s_work)}
 
     n_subj_nt = sum(len(seq) for _, seq in s_recs)
     n_subj_seqs = max(1, len(s_recs))
@@ -2441,13 +2915,13 @@ def tblastx(
 
     q_tile_nt, q_stride_nt = _compute_tile_geometry()
     s_tile_nt, s_stride_nt = _compute_tile_geometry()
-    tiled_q, q_tile_meta, orig_nt_for_qtile = _tile_long_nuc_records(q_recs, tile_nt=q_tile_nt, stride_nt=q_stride_nt)
-    tiled_s, s_tile_meta, orig_nt_for_stile = _tile_long_nuc_records(s_recs, tile_nt=s_tile_nt, stride_nt=s_stride_nt)
+    tiled_q, q_tile_meta, orig_nt_for_qtile = _tile_long_nuc_records(q_work, tile_nt=q_tile_nt, stride_nt=q_stride_nt)
+    tiled_s, s_tile_meta, orig_nt_for_stile = _tile_long_nuc_records(s_work, tile_nt=s_tile_nt, stride_nt=s_stride_nt)
 
     s6f, s_meta = _extract_6f_translations_tiled(tiled_s, s_tile_meta, genetic_code=genetic_code)
     q6f, q_meta = _extract_6f_translations_tiled(tiled_q, q_tile_meta, genetic_code=genetic_code)
     if not s6f or not q6f:
-        if out_tsv is not None:
+        if out_tsv is not None and not want_a3m:
             fh, cl = _open_text_out(out_tsv)
             if cl:
                 fh.close()
@@ -2520,54 +2994,91 @@ def tblastx(
             for tid, tseq in tiled_s:
                 fw.write(f">{tid}\n{tseq}\n")
 
-        s_id_to_rec_tx = {nm: i for i, (nm, _) in enumerate(s_recs)}
-        s_tile_to_rec_tx = {tid: s_id_to_rec_tx[s_tile_meta[tid][0]] for tid, _ in tiled_s}
+        s_tile_to_rec_tx = {tid: s_key_to_si[s_tile_meta[tid][0]] for tid, _ in tiled_s}
         d1_max_t = min(max(int(max_target_seqs) * 24, 2048), max(int(max_target_seqs) * 24, min(s_idx.n_targets, 4096)))
         d2_max_t = min(max(int(max_target_seqs) * 24, 2048), max(int(max_target_seqs) * 24, min(q_idx.n_targets, 4096)))
 
+        inner_cols_tx = (
+            "qseqid sseqid pident length mismatch gapopen qstart qend sstart send evalue bitscore n_fs"
+            + (" score" if want_score else "")
+            + (" qaln taln" if want_aln else "")
+        )
         d1_lines = search(
             q_fna_use, s_idx, models=models, evalue=float(evalue),
-            max_target_seqs=d1_max_t,
+            max_target_seqs=d1_max_t, outfmt=inner_cols_tx, threads=threads,
             genetic_code=genetic_code, keep_nonoverlapping_hsps=True, num_iterations=1, quiet=True,
             _nuc_area_override=("tblastx", n_subj_aa, n_subj_frames, orig_nt_for_qtile, s_nt_by_blk, False, int(max_target_seqs)),
+            _emit_aln_ops=want_a3m,
         )
         d2_lines = search(
             s_fna_use, q_idx, models=models, evalue=float(evalue),
-            max_target_seqs=d2_max_t,
+            max_target_seqs=d2_max_t, outfmt=inner_cols_tx, threads=threads,
             genetic_code=genetic_code, keep_nonoverlapping_hsps=True, num_iterations=1, quiet=True,
             _nuc_area_override=("tblastx", n_subj_aa, n_subj_frames, orig_nt_for_stile, q_nt_by_blk, True, int(max_target_seqs), s_tile_to_rec_tx),
         )
 
-    per_q: dict[str, dict[str, list[dict]]] = {}
+    per_qi: list[dict[int, list[dict]]] = [{} for _ in q_recs]
     for line in d1_lines:
         c = line.split("\t")
         qt_id, fid = c[0], c[1]
         if qt_id not in q_tile_meta or fid not in s_meta:
             continue
-        q_id, q_left, q_tlen, ql, q_rc = q_tile_meta[qt_id]
-        s_id, s_left, s_tlen, L_s_nt, s_rc, strand, ph = s_meta[fid]
+        q_key, q_left, q_tlen, ql, q_rc = q_tile_meta[qt_id]
+        s_key, s_left, s_tlen, L_s_nt, s_rc, strand, ph = s_meta[fid]
+        qi_g = q_key_to_qi.get(q_key)
+        si_g = s_key_to_si.get(s_key)
+        if qi_g is None or si_g is None:
+            continue
+        q_id = q_recs[qi_g][0]
+        s_id = s_recs[si_g][0]
+        stitle = s_recs_full[si_g][2]
         ts_1b, te_1b = _frame_aa_to_nuc_coords(int(c[8]), int(c[9]), s_tlen, strand, ph)
         ss_1b, se_1b = _map_tile_coords_to_orig(ts_1b, te_1b, s_left, L_s_nt, s_rc)
         qc_s, qc_e = int(c[6]), int(c[7])
         qs_1b, qe_1b = _map_tile_coords_to_orig(qc_s, qc_e, q_left, ql, q_rc)
         is_cut = _is_tile_edge_cut(qc_s, qc_e, q_left, q_tlen, ql) or _is_tile_edge_cut(ts_1b, te_1b, s_left, s_tlen, L_s_nt)
-        per_q.setdefault(q_id, {}).setdefault(s_id, []).append({
-            "qseqid": q_id, "sseqid": s_id,
+        n_fs_i = int(c[12]) if len(c) > 12 else 0
+        idx_c = 13
+        raw_sc = int(c[idx_c]) if want_score else None
+        if want_score:
+            idx_c += 1
+        qfr_i = dna_frame(qs_1b, qe_1b, ql)
+        sfr_i = dna_frame(ss_1b, se_1b, L_s_nt)
+        hd1 = {
+            "qseqid": q_id, "sseqid": s_id, "stitle": stitle, "salltitles": stitle,
             "pident": float(c[2]), "length": int(c[3]), "mismatch": int(c[4]), "gapopen": int(c[5]),
             "qstart": qs_1b, "qend": qe_1b, "sstart": ss_1b, "send": se_1b,
             "evalue": float(c[10]), "bitscore": float(c[11]),
-            "qlen": ql, "slen": L_s_nt, "qcovhsp": 100.0 * (abs(qe_1b - qs_1b) + 1) / max(1, ql),
-            "frames": f"{'1' if qs_1b <= qe_1b else '-1'}/{'1' if ss_1b <= se_1b else '-1'}",
+            "qlen": ql, "slen": L_s_nt,
+            "qcovhsp": min(100.0, 100.0 * (abs(qe_1b - qs_1b) + 1) / max(1, ql)),
+            "scovhsp": min(100.0, 100.0 * (abs(se_1b - ss_1b) + 1) / max(1, L_s_nt)),
+            "frames": format_tblastx_frames(qs_1b, qe_1b, ql, ss_1b, se_1b, L_s_nt),
+            "qframe": qfr_i, "sframe": sfr_i,
+            "n_fs": n_fs_i, "frameshifts": n_fs_i,
             "_tile_cut": is_cut,
-        })
+        }
+        if raw_sc is not None:
+            hd1["score"] = raw_sc
+        if want_aln and len(c) >= idx_c + 2:
+            attach_alignment_fields(hd1, c[idx_c], c[idx_c + 1])
+            if want_a3m and len(c) >= idx_c + 3 and c[idx_c + 2]:
+                hd1["_aln_ops"] = np.fromiter((ord(ch) - 48 for ch in c[idx_c + 2]), dtype=np.uint8, count=len(c[idx_c + 2]))
+        per_qi[qi_g].setdefault(si_g, []).append(hd1)
 
     for line in d2_lines:
         c = line.split("\t")
         st_id, fid = c[0], c[1]
         if st_id not in s_tile_meta or fid not in q_meta:
             continue
-        s_id, s_left, s_tlen, sl, s_rc = s_tile_meta[st_id]
-        q_id, q_left, q_tlen, L_q_nt, q_rc, strand, ph = q_meta[fid]
+        s_key, s_left, s_tlen, sl, s_rc = s_tile_meta[st_id]
+        q_key, q_left, q_tlen, L_q_nt, q_rc, strand, ph = q_meta[fid]
+        qi_g = q_key_to_qi.get(q_key)
+        si_g = s_key_to_si.get(s_key)
+        if qi_g is None or si_g is None:
+            continue
+        q_id = q_recs[qi_g][0]
+        s_id = s_recs[si_g][0]
+        stitle = s_recs_full[si_g][2]
         tq_s, tq_e = _frame_aa_to_nuc_coords(int(c[8]), int(c[9]), q_tlen, strand, ph)
         qs_1b, qe_1b = _map_tile_coords_to_orig(tq_s, tq_e, q_left, L_q_nt, q_rc)
         sc_s, sc_e = int(c[6]), int(c[7])
@@ -2575,89 +3086,124 @@ def tblastx(
         ev_adj = float(c[10])
         if ev_adj <= evalue:
             is_cut = _is_tile_edge_cut(tq_s, tq_e, q_left, q_tlen, L_q_nt) or _is_tile_edge_cut(sc_s, sc_e, s_left, s_tlen, sl)
-            per_q.setdefault(q_id, {}).setdefault(s_id, []).append({
-                "qseqid": q_id, "sseqid": s_id,
+            n_fs_i = int(c[12]) if len(c) > 12 else 0
+            idx_c = 13
+            raw_sc = int(c[idx_c]) if want_score else None
+            if want_score:
+                idx_c += 1
+            qfr_i = dna_frame(qs_1b, qe_1b, L_q_nt)
+            sfr_i = dna_frame(ss_1b, se_1b, sl)
+            hd2 = {
+                "qseqid": q_id, "sseqid": s_id, "stitle": stitle, "salltitles": stitle,
                 "pident": float(c[2]), "length": int(c[3]), "mismatch": int(c[4]), "gapopen": int(c[5]),
                 "qstart": qs_1b, "qend": qe_1b, "sstart": ss_1b, "send": se_1b,
                 "evalue": ev_adj, "bitscore": float(c[11]),
-                "qlen": L_q_nt, "slen": sl, "qcovhsp": 100.0 * (abs(qe_1b - qs_1b) + 1) / max(1, L_q_nt),
-                "frames": f"{'1' if qs_1b <= qe_1b else '-1'}/{'1' if ss_1b <= se_1b else '-1'}",
+                "qlen": L_q_nt, "slen": sl,
+                "qcovhsp": min(100.0, 100.0 * (abs(qe_1b - qs_1b) + 1) / max(1, L_q_nt)),
+                "scovhsp": min(100.0, 100.0 * (abs(se_1b - ss_1b) + 1) / max(1, sl)),
+                "frames": format_tblastx_frames(qs_1b, qe_1b, L_q_nt, ss_1b, se_1b, sl),
+                "qframe": qfr_i, "sframe": sfr_i,
+                "n_fs": n_fs_i, "frameshifts": n_fs_i,
                 "_tile_cut": is_cut,
-            })
+            }
+            if raw_sc is not None:
+                hd2["score"] = raw_sc
+            if want_aln and len(c) >= idx_c + 2:
+                # Swap d2's (subject_dna -> query_6f) into exact symmetric (query -> subject) alignment!
+                attach_alignment_fields(hd2, c[idx_c + 1], c[idx_c])
+            per_qi[qi_g].setdefault(si_g, []).append(hd2)
 
     out_lines: list[str] = []
-    for q_id, _ in q_recs:
-        s_map = per_q.get(q_id, {})
-        all_q: list[dict] = []
-        kept_by_s: dict[str, list[dict]] = {}
-        for s_id, h_list in s_map.items():
-            h_list.sort(
-                key=lambda x: (
-                    x["evalue"], -x["bitscore"],
-                    bool(x.get("_tile_cut", False)),
-                    -(abs(int(x["qend"]) - int(x["qstart"])) + 1),
-                    min(x["qstart"], x["qend"]), max(x["qstart"], x["qend"]),
-                    min(x["sstart"], x["send"]), max(x["sstart"], x["send"]),
-                ),
-            )
-            kept_iv: list[tuple[int, int, int, int, int]] = []
-            s_kept: list[dict | None] = []
-            for h in h_list:
-                qlo, qhi = min(h["qstart"], h["qend"]), max(h["qstart"], h["qend"])
-                slo, shi = min(h["sstart"], h["send"]), max(h["sstart"], h["send"])
-                qhl = max(1, qhi - qlo + 1)
-                shl = max(1, shi - slo + 1)
-                h_cut = bool(h.get("_tile_cut", False))
-                ov_pos: list[int] = []
-                blocked = False
-                for pos, (aq, bq, as_, bs, k_idx) in enumerate(kept_iv):
-                    kql = max(1, bq - aq + 1)
-                    ksl = max(1, bs - as_ + 1)
-                    if (
-                        (max(0, min(qhi, bq) - max(qlo, aq) + 1) >= 0.5 * min(qhl, kql))
-                        and (max(0, min(shi, bs) - max(slo, as_) + 1) >= 0.5 * min(shl, ksl))
-                    ):
-                        k_hit = s_kept[k_idx]
+    n_hits_out = 0
+    keep_mem = bool(return_hits) or (out_tsv is None)
+    a3m_w_tx = A3MStreamWriter(out_tsv, keep_in_mem=keep_mem) if want_a3m else None
+    try:
+        for qi_g, (q_id, q_dna) in enumerate(q_recs):
+            s_map = per_qi[qi_g]
+            all_q: list[dict] = []
+            kept_by_s: dict[int, list[dict]] = {}
+            for si_g, h_list in s_map.items():
+                h_list.sort(
+                    key=lambda x: (
+                        x["evalue"], -x["bitscore"],
+                        bool(x.get("_tile_cut", False)),
+                        -(abs(int(x["qend"]) - int(x["qstart"])) + 1),
+                        min(x["qstart"], x["qend"]), max(x["qstart"], x["qend"]),
+                        min(x["sstart"], x["send"]), max(x["sstart"], x["send"]),
+                    ),
+                )
+                kept_iv: list[tuple[int, int, int, int, int]] = []
+                s_kept: list[dict | None] = []
+                for h in h_list:
+                    qlo, qhi = min(h["qstart"], h["qend"]), max(h["qstart"], h["qend"])
+                    slo, shi = min(h["sstart"], h["send"]), max(h["sstart"], h["send"])
+                    qhl = max(1, qhi - qlo + 1)
+                    shl = max(1, shi - slo + 1)
+                    h_cut = bool(h.get("_tile_cut", False))
+                    ov_pos: list[int] = []
+                    blocked = False
+                    for pos, (aq, bq, as_, bs, k_idx) in enumerate(kept_iv):
+                        kql = max(1, bq - aq + 1)
+                        ksl = max(1, bs - as_ + 1)
                         if (
-                            not h_cut
-                            and bool(k_hit.get("_tile_cut", False))
-                            and (qhl > kql or shl > ksl)
-                            and float(h["bitscore"]) * float(qhl) >= float(k_hit["bitscore"]) * float(kql)
-                            and float(h["bitscore"]) * float(shl) >= float(k_hit["bitscore"]) * float(ksl)
+                            (max(0, min(qhi, bq) - max(qlo, aq) + 1) >= 0.5 * min(qhl, kql))
+                            and (max(0, min(shi, bs) - max(slo, as_) + 1) >= 0.5 * min(shl, ksl))
                         ):
-                            ov_pos.append(pos)
-                        else:
-                            blocked = True
-                            break
-                if blocked:
-                    continue
-                if ov_pos:
-                    for pos in reversed(ov_pos):
-                        _, _, _, _, k_idx = kept_iv.pop(pos)
-                        s_kept[k_idx] = None
-                kept_iv.append((qlo, qhi, slo, shi, len(s_kept)))
-                s_kept.append(h)
-            s_clean = [h for h in s_kept if h is not None]
-            if s_clean:
-                s_clean.sort(key=lambda x: (x["evalue"], -x["bitscore"], min(x["qstart"], x["qend"]), min(x["sstart"], x["send"])))
-                kept_by_s[s_id] = s_clean
-        keep_sids = {
-            sid for sid, _ in sorted(
-                kept_by_s.items(),
-                key=lambda kv: (kv[1][0]["evalue"], -kv[1][0]["bitscore"], kv[0]),
-            )[: int(max_target_seqs)]
-        }
-        for sid in keep_sids:
-            all_q.extend(kept_by_s[sid])
-        all_q.sort(key=lambda x: (
-            x["evalue"], -x["bitscore"], str(x["sseqid"]),
-            min(x["qstart"], x["qend"]), max(x["qstart"], x["qend"]),
-            min(x["sstart"], x["send"]), max(x["sstart"], x["send"]),
-        ))
-        for h in all_q:
-            out_lines.append(format_hit_line(h, cols))
+                            k_hit = s_kept[k_idx]
+                            if (
+                                not h_cut
+                                and bool(k_hit.get("_tile_cut", False))
+                                and (qhl > kql or shl > ksl)
+                                and float(h["bitscore"]) * float(qhl) >= float(k_hit["bitscore"]) * float(kql)
+                                and float(h["bitscore"]) * float(shl) >= float(k_hit["bitscore"]) * float(ksl)
+                            ):
+                                ov_pos.append(pos)
+                            else:
+                                blocked = True
+                                break
+                    if blocked:
+                        continue
+                    if ov_pos:
+                        for pos in reversed(ov_pos):
+                            _, _, _, _, k_idx = kept_iv.pop(pos)
+                            s_kept[k_idx] = None
+                    kept_iv.append((qlo, qhi, slo, shi, len(s_kept)))
+                    s_kept.append(h)
+                s_clean = [h for h in s_kept if h is not None]
+                if s_clean:
+                    s_clean.sort(key=lambda x: (x["evalue"], -x["bitscore"], min(x["qstart"], x["qend"]), min(x["sstart"], x["send"])))
+                    kept_by_s[si_g] = s_clean
+            keep_sids = {
+                si_k for si_k, _ in sorted(
+                    kept_by_s.items(),
+                    key=lambda kv: (kv[1][0]["evalue"], -kv[1][0]["bitscore"], str(kv[1][0]["sseqid"]), kv[0]),
+                )[: int(max_target_seqs)]
+            }
+            for si_k in keep_sids:
+                all_q.extend(kept_by_s[si_k])
+            all_q.sort(key=lambda x: (
+                x["evalue"], -x["bitscore"], str(x["sseqid"]),
+                min(x["qstart"], x["qend"]), max(x["qstart"], x["qend"]),
+                min(x["sstart"], x["send"]), max(x["sstart"], x["send"]),
+            ))
+            if want_a3m:
+                if all_q and a3m_w_tx is not None:
+                    n_hits_out += len(all_q)
+                    for loc_tag, blk_s in build_blastx_a3m_blocks(q_id, q_dna, all_q, genetic_code=genetic_code):
+                        a3m_w_tx.write_block(loc_tag, blk_s)
+            else:
+                if "qcovs" in cols and all_q:
+                    populate_union_qcovs(all_q)
+                for h in all_q:
+                    out_lines.append(format_hit_line(h, cols))
+                    n_hits_out += 1
+    finally:
+        if a3m_w_tx is not None:
+            a3m_w_tx.close()
+            if keep_mem:
+                out_lines.extend(a3m_w_tx.blocks_mem)
 
-    if out_tsv is not None:
+    if (not want_a3m) and (out_tsv is not None):
         out_fh, close_out = _open_text_out(out_tsv)
         try:
             for ln in out_lines:
@@ -2666,8 +3212,8 @@ def tblastx(
             if close_out:
                 out_fh.close()
 
-    stats = {"mode": "tblastx", "n_queries": len(q_recs), "n_subjects": len(s_recs), "n_hits": len(out_lines), "t_total_s": round(time.perf_counter() - t0, 3)}
+    stats = {"mode": "tblastx", "n_queries": len(q_recs), "n_subjects": len(s_recs), "n_hits": n_hits_out, "t_total_s": round(time.perf_counter() - t0, 3)}
     if not quiet:
-        print(f"PARALLAX tblastx: {len(q_recs):,} DNA queries -> {len(s_recs):,} DNA subjects | {len(out_lines):,} hits in {stats['t_total_s']:.2f}s", file=sys.stderr)
+        print(f"PARALLAX tblastx: {len(q_recs):,} DNA queries -> {len(s_recs):,} DNA subjects | {n_hits_out:,} hits in {stats['t_total_s']:.2f}s", file=sys.stderr)
     ret = out_lines if return_hits else []
     return (ret, stats) if return_stats else ret

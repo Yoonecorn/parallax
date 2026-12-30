@@ -1,7 +1,7 @@
 """Columnar storage for per-window hits, with stable reference ordering."""
 from __future__ import annotations
 from typing import NamedTuple
-from ._host_arrays import target_names
+from ._host_arrays import target_names, target_titles
 import numpy as np
 
 from .tables import BLOSUM62_NATS, CALIBRATED_GE, CALIBRATED_GE_J, MAT3DI_NATS
@@ -432,17 +432,25 @@ def rows(h, c, trace, offset, selected, qdata):
             ti = h.target[ix]
             slab = (h.si[ix], ti, h.ev[ix], h.bits[ix], h.joint[ix], h.off[ix], h.span[ix],
                     trace[sx], offset[sx], lengths[ti + 1] - lengths[ti])
+            t_names_blk = target_names(block)
+            t_titles_blk = target_titles(block)
             for si, loc, ev, bits, ch, win_off, win_len, tb, base, sl in zip(*(v.tolist() for v in slab)):
-                a, b, t0, t1, alen, n_id, n_mm, n_go, _ = tb
+                a, b, t0, t1, alen, n_id, n_mm, n_go, n_fs = tb
                 q0, q1 = base + a, base + b + 3
                 strand = si & 1
                 qs, qe = (ql - q0, ql + 1 - q1) if strand else (q0 + 1, q1)
-                out.append({'qseqid': qname, 'sseqid': target_names(block)[loc],
+                qfr = (q0 % 3 + 1) * (1 - 2 * strand)
+                stitle = t_titles_blk[loc]
+                out.append({'qseqid': qname, 'sseqid': t_names_blk[loc],
                             'pident': 100.0 * n_id / max(1, alen), 'length': alen,
                             'mismatch': n_mm, 'gapopen': n_go, 'qstart': qs, 'qend': qe,
                             'sstart': t0 + 1, 'send': t1 + 1, 'evalue': ev, 'bitscore': bits,
-                            'qlen': ql, 'slen': sl, 'qcovhsp': 100.0 * (q1 - q0) / max(1, ql),
-                            'frames': str((q0 % 3 + 1) * (1 - 2 * strand)),
+                            'qlen': ql, 'slen': sl,
+                            'qcovhsp': min(100.0, 100.0 * (q1 - q0) / max(1, ql)),
+                            'scovhsp': min(100.0, 100.0 * (t1 - t0 + 1) / max(1, sl)),
+                            'frames': str(qfr), 'qframe': qfr, 'sframe': 0,
+                            'stitle': stitle, 'salltitles': stitle,
+                            'n_fs': n_fs, 'frameshifts': n_fs,
                             'g_ti': block.global_t_offset + loc, 'block_id': block.block_id, 'loc_ti': loc,
                             'si': si, 'strand': strand, 'ch_j': ch, 'win_off': win_off, 'win_len': win_len,
                             's_qstart': q0, 's_qend': q1})
@@ -491,17 +499,23 @@ class Chains:
         lens = block.t_offsets[t+1] - block.t_offsets[t]
         out = []
         for r, (ev, bits), sl in zip(rows.tolist(), scores.tolist(), lens.tolist()):
-            loc, si, win_off, win_len, ch, base, a, b, t0, t1, alen, n_id, n_mm, n_go, _ = r
+            loc, si, win_off, win_len, ch, base, a, b, t0, t1, alen, n_id, n_mm, n_go, n_fs = r
             q0, q1 = base + a, base + b + 3
             strand = si & 1
             qs, qe = (ql - q0, ql + 1 - q1) if strand else (q0 + 1, q1)
             source, row = block.lookup(loc) if isinstance(block, _Subjects) else (block, loc)
+            qfr = (q0 % 3 + 1) * (1 - 2 * strand)
+            stitle = target_titles(source)[row]
             out.append({'qseqid': qname, 'sseqid': target_names(source)[row],
                         'pident': 100.0 * n_id / max(1, alen), 'length': alen,
                         'mismatch': n_mm, 'gapopen': n_go, 'qstart': qs, 'qend': qe,
                         'sstart': t0 + 1, 'send': t1 + 1, 'evalue': ev, 'bitscore': bits,
-                        'qlen': ql, 'slen': sl, 'qcovhsp': 100.0 * (q1 - q0) / max(1, ql),
-                        'frames': str((q0 % 3 + 1) * (1 - 2 * strand)),
+                        'qlen': ql, 'slen': sl,
+                        'qcovhsp': min(100.0, 100.0 * (q1 - q0) / max(1, ql)),
+                        'scovhsp': min(100.0, 100.0 * (t1 - t0 + 1) / max(1, sl)),
+                        'frames': str(qfr), 'qframe': qfr, 'sframe': 0,
+                        'stitle': stitle, 'salltitles': stitle,
+                        'n_fs': n_fs, 'frameshifts': n_fs,
                         'g_ti': source.global_t_offset + row, 'block_id': source.block_id, 'loc_ti': row,
                         'si': si, 'strand': strand, 'ch_j': bool(ch), 'win_off': win_off, 'win_len': win_len,
                         's_qstart': q0, 's_qend': q1})

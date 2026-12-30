@@ -62,7 +62,21 @@ static constexpr float TCONF_SQRT_LUT[8] = {
 
 extern "C" {
 
-int32_t parallax_native_abi_version() { return 25; }
+int32_t parallax_native_abi_version() { return 26; }
+void parallax_cpu_set_num_threads(int32_t n) {
+#ifdef _OPENMP
+    if (n > 0) omp_set_num_threads((int)n);
+#else
+    (void)n;
+#endif
+}
+int32_t parallax_cpu_get_max_threads() {
+#ifdef _OPENMP
+    return (int32_t)omp_get_max_threads();
+#else
+    return 1;
+#endif
+}
 static float g_cpu_rvq_conf[8] = {1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
 static int32_t g_cpu_rvq_conf_q8[8] = {256, 256, 256, 256, 256, 256, 256, 256};
 
@@ -1515,7 +1529,9 @@ static inline void _tok_v2_prepare_row(
     }
 }
 
-static inline void _fsw3_tb_forward_range(
+extern "C++" {
+template <bool HAS_MASK>
+static inline void _fsw3_tb_forward_range_impl(
     int32_t i_begin, int32_t i_end, int32_t Lt, size_t stride, int32_t qs_step,
     int64_t qs,
     const uint8_t* q_aa, const uint8_t* q_3d, const float* q_al, const float* q_bi,
@@ -1529,7 +1545,10 @@ static inline void _fsw3_tb_forward_range(
     int32_t ckpt_stride,      // 0 if not saving checkpoints, else multiple of 8
     float* ckpt_buf,          // nullptr or checkpoint destination (saves ring_state BEFORE row i when (i - i_begin) % ckpt_stride == 0)
     float* best_io, int32_t* bi_io, int32_t* bj_io,
-    const _TokV2TbCtx* tok_ctx = nullptr
+    const _TokV2TbCtx* tok_ctx = nullptr,
+    int32_t n_masks = 0,
+    const int32_t* mq0 = nullptr, const int32_t* mq1 = nullptr,
+    const int32_t* mt0 = nullptr, const int32_t* mt1 = nullptr
 ) {
     float* H_ring = ring_state;
     float* I_ring = ring_state + 8 * stride;
@@ -1537,8 +1556,40 @@ static inline void _fsw3_tb_forward_range(
     float best = best_io ? *best_io : 0.0f;
     int32_t bi = bi_io ? *bi_io : 0;
     int32_t bj = bj_io ? *bj_io : 0;
+    const bool has_tok_v2 = (tok_ctx != nullptr && tok_ctx->t_p3_vq != nullptr && tok_ctx->q_z_i8 != nullptr);
+    int32_t row_mt0[32], row_mt1[32];
 
     for (int32_t i = i_begin; i < i_end; ++i) {
+        int32_t n_row_m = 0;
+        if constexpr (HAS_MASK) {
+            for (int32_t mm = 0; mm < n_masks; ++mm) {
+                if (i >= mq0[mm] && i <= mq1[mm]) {
+                    if (n_row_m < 32) {
+                        row_mt0[n_row_m] = mt0[mm];
+                        row_mt1[n_row_m] = mt1[mm];
+                    }
+                    ++n_row_m;
+                }
+            }
+        }
+        auto _cell_masked = [&](int32_t jm1_c) -> bool {
+            if constexpr (!HAS_MASK) {
+                (void)jm1_c;
+                return false;
+            } else {
+                if (n_row_m == 0) return false;
+                if (n_row_m <= 32) {
+                    for (int32_t rm = 0; rm < n_row_m; ++rm) {
+                        if (jm1_c >= row_mt0[rm] && jm1_c <= row_mt1[rm]) return true;
+                    }
+                    return false;
+                }
+                for (int32_t mm = 0; mm < n_masks; ++mm) {
+                    if (i >= mq0[mm] && i <= mq1[mm] && jm1_c >= mt0[mm] && jm1_c <= mt1[mm]) return true;
+                }
+                return false;
+            }
+        };
         if (ckpt_stride > 0 && ckpt_buf != nullptr && ((i - i_begin) % ckpt_stride) == 0) {
             size_t slot = (size_t)((i - i_begin) / ckpt_stride);
             std::memcpy(ckpt_buf + slot * ring_floats, ring_state, ring_floats * sizeof(float));
@@ -1614,6 +1665,12 @@ static inline void _fsw3_tb_forward_range(
                 if (m_val > h_val) { h_val = m_val; code = m_src; }
                 if (e_val > h_val) { h_val = e_val; code = 4; }
                 if (i_val > h_val) { h_val = i_val; code = 5; }
+                if constexpr (HAS_MASK) {
+                    if (_cell_masked(jm1)) {
+                        h_val = 0.0f; code = 0;
+                        E_prev = -1e9f; I_cur[j] = -1e9f;
+                    }
+                }
                 H_cur[j] = h_val; H_prev = h_val;
                 if (bt_row != nullptr) bt_row[j] = code | e_ext_bit | i_ext_bit;
                 if (best_io != nullptr && h_val > best) { best = h_val; bi = i; bj = j; }
@@ -1623,7 +1680,7 @@ static inline void _fsw3_tb_forward_range(
             int32_t row_dot[1024];
             float qphi_f = 0.0f;
             int qtb_i = 0;
-            if (tok_ctx != nullptr && aa < 20 && al > 0.0f) {
+            if (has_tok_v2 && aa < 20 && al > 0.0f) {
                 _tok_v2_prepare_row(tok_ctx, qs + i, pr, row_p3, row_dot, qphi_f, qtb_i);
             }
             const int8_t* qdm_r = (tok_ctx != nullptr && tok_ctx->q_dm_i8 != nullptr && tok_ctx->q_dp_i8 != nullptr && aa < 20) ? (tok_ctx->q_dm_i8 + (qs + i) * 20) : nullptr;
@@ -1655,7 +1712,7 @@ static inline void _fsw3_tb_forward_range(
                     const uint8_t c_code = (t3_raw >> 5) & 7;
                     float al_eff = std::min(1.0f, al * TCONF_SQRT_LUT[c_code]);
                     float b_val = has_tb ? (0.5f * (qbi + (float)t_bi[jm1] * 0.02f)) : qbi;
-                    if (tok_ctx != nullptr && al > 0.0f) {
+                    if (has_tok_v2 && al > 0.0f) {
                         const int64_t tp_g = tok_ctx->ts + jm1;
                         const float s3_net = row_p3[tok_ctx->t_p3_vq[tp_g]] - b_val;
                         const float w_eff = tok_ctx->w_tok * qphi_f * tok_ctx->phi_t_lut8[c_code];
@@ -1698,6 +1755,12 @@ static inline void _fsw3_tb_forward_range(
                 if (m_val > h_val) { h_val = m_val; code = m_src; }
                 if (e_val > h_val) { h_val = e_val; code = 4; }
                 if (i_val > h_val) { h_val = i_val; code = 5; }
+                if constexpr (HAS_MASK) {
+                    if (_cell_masked(jm1)) {
+                        h_val = 0.0f; code = 0;
+                        E_prev = -1e9f; I_cur[j] = -1e9f;
+                    }
+                }
                 H_cur[j] = h_val; H_prev = h_val;
                 if (bt_row != nullptr) bt_row[j] = code | e_ext_bit | i_ext_bit;
                 if (best_io != nullptr && h_val > best) { best = h_val; bi = i; bj = j; }
@@ -1705,6 +1768,119 @@ static inline void _fsw3_tb_forward_range(
         }
     }
     if (best_io != nullptr) { *best_io = best; *bi_io = bi; *bj_io = bj; }
+}
+} // extern "C++"
+
+static inline void _fsw3_tb_forward_range(
+    int32_t i_begin, int32_t i_end, int32_t Lt, size_t stride, int32_t qs_step,
+    int64_t qs,
+    const uint8_t* q_aa, const uint8_t* q_3d, const float* q_al, const float* q_bi,
+    const uint8_t* t_aa, const uint8_t* t_3d, const uint16_t* t_rvq, const uint8_t* t_bi,
+    bool has_tb,
+    const float* rvq_cb_T, const float* b62_T, const float* m3di,
+    float go, float ge, float fs, float stop_pen,
+    const int8_t* q_3di_prof_flat,
+    float* ring_state,
+    uint8_t* bt_out,
+    int32_t ckpt_stride,
+    float* ckpt_buf,
+    float* best_io, int32_t* bi_io, int32_t* bj_io,
+    const _TokV2TbCtx* tok_ctx = nullptr
+) {
+    _fsw3_tb_forward_range_impl<false>(
+        i_begin, i_end, Lt, stride, qs_step, qs, q_aa, q_3d, q_al, q_bi,
+        t_aa, t_3d, t_rvq, t_bi, has_tb, rvq_cb_T, b62_T, m3di,
+        go, ge, fs, stop_pen, q_3di_prof_flat, ring_state, bt_out,
+        ckpt_stride, ckpt_buf, best_io, bi_io, bj_io, tok_ctx
+    );
+}
+
+struct _HspUStatStep { uint8_t qa; uint8_t ta; float dv; };
+
+static inline float _compute_hsp_ustat_mgf(
+    const std::vector<_HspUStatStep>& hsp_steps,
+    const float* b62_T
+) {
+    if (hsp_steps.empty()) return 1.0f;
+    static constexpr double AA_BG[20] = {
+        0.082557790212029011, 0.013809667007465849, 0.05463824808962154,  0.067247070559990796,
+        0.038627039749064597, 0.070749521453165043, 0.02271590201942968,  0.059141397641435445,
+        0.058040626509228609, 0.096567601235306638, 0.024116881259112287, 0.040628440791634211,
+        0.047433205081428974, 0.039327528437583324, 0.055338736778140267, 0.066546581871472069,
+        0.053637545705691576, 0.068648055387608861, 0.011007705734132898, 0.029220454476458359,
+    };
+    static constexpr double ALPHA = 17.969161926927114;
+    static constexpr double GAMMA = 0.94586928298854656;
+    static constexpr double LAM_REF = 0.91548740845250054;
+    const size_t M = hsp_steps.size();
+    std::vector<double> fwd(M), nf(M), wv(M, 0.0);
+    double sf = 0.0, snf = 0.0;
+    for (size_t i = 0; i < M; ++i) {
+        const double d = (double)hsp_steps[M - 1 - i].dv;
+        sf = GAMMA * sf + d; snf = GAMMA * snf + 1.0;
+        fwd[i] = sf; nf[i] = snf;
+    }
+    double cq[20] = {}, ct[20] = {}, sw = 0.0, sw2 = 0.0;
+    double sb = 0.0, snb = 0.0;
+    for (size_t i = M; i-- > 0;) {
+        const auto& stp = hsp_steps[M - 1 - i];
+        const double d = (double)stp.dv;
+        sb = GAMMA * sb + d; snb = GAMMA * snb + 1.0;
+        const double sl = (fwd[i] + sb - d) / std::max(1.0, nf[i] + snb - 1.0);
+        const double w = (sl > 0.0) ? (sl * sl) : 0.0;
+        if (w > 0.0 && stp.qa < 20 && stp.ta < 20) {
+            wv[i] = w; cq[stp.qa] += w; ct[stp.ta] += w;
+            sw += w; sw2 += w * w;
+        }
+    }
+    const double den_off = sw * sw - sw2;
+    if (!(sw > 0.0 && sw2 > 0.0 && den_off > 1e-12)) return 1.0f;
+    const double n_eff = (sw * sw) / sw2;
+    const double inv_sw = 1.0 / sw;
+    const double denom2 = (n_eff + ALPHA) * (n_eff + ALPHA);
+    const double c_off = (n_eff * n_eff) / denom2;
+    const double c_cr  = (n_eff * ALPHA) / denom2;
+    const double c_bg  = (ALPHA * ALPHA) / denom2;
+    auto eval_m = [&](int g) -> double {
+        const double lam = 0.05 + (double)g * (1.75 / 43.0);
+        double eg[400];
+        for (int a = 0; a < 20; ++a)
+            for (int b = 0; b < 20; ++b)
+                eg[a * 20 + b] = std::exp(lam * (double)b62_T[a * 20 + b]);
+        double m_all = 0.0, m_qbg = 0.0, m_bgt = 0.0, m_bg = 0.0, m_diag = 0.0;
+        for (int a = 0; a < 20; ++a) {
+            const double* ega = eg + a * 20;
+            double s_t = 0.0, s_b = 0.0;
+            for (int b = 0; b < 20; ++b) { s_t += ct[b] * ega[b]; s_b += AA_BG[b] * ega[b]; }
+            m_all += cq[a] * s_t;
+            m_qbg += (cq[a] * inv_sw) * s_b;
+            m_bgt += AA_BG[a] * (s_t * inv_sw);
+            m_bg  += AA_BG[a] * s_b;
+        }
+        for (size_t i = 0; i < M; ++i) {
+            if (wv[i] <= 0.0) continue;
+            const auto& stp = hsp_steps[M - 1 - i];
+            m_diag += (wv[i] * wv[i]) * eg[(int)stp.qa * 20 + (int)stp.ta];
+        }
+        const double m_off = std::max(0.0, (m_all - m_diag) / den_off);
+        return c_off * m_off + c_cr * (m_qbg + m_bgt) + c_bg * m_bg;
+    };
+    double lam_star = 1.80;
+    if (eval_m(0) >= 1.0) {
+        lam_star = 0.05;
+    } else if (eval_m(43) >= 1.0) {
+        int lo = 0, hi = 43;
+        while (hi - lo > 1) {
+            const int mid = (lo + hi) >> 1;
+            if (eval_m(mid) >= 1.0) hi = mid; else lo = mid;
+        }
+        const double m_lo = eval_m(lo), m_hi = eval_m(hi);
+        const double dm = m_hi - m_lo;
+        const double l_lo = 0.05 + (double)lo * (1.75 / 43.0);
+        const double l_hi = 0.05 + (double)hi * (1.75 / 43.0);
+        lam_star = (dm > 1e-12) ? (l_lo + (1.0 - m_lo) / dm * (l_hi - l_lo)) : l_lo;
+    }
+    return (float)std::min(1.0, std::max(0.05, lam_star / LAM_REF));
 }
 
 void fsw3_v2_traceback_batch_hsp_sym_cpp(
@@ -3612,6 +3788,300 @@ void parallax_mol_damp_and_sym_pp_cpp(
                     }
                 }
             }
+        }
+    });
+}
+
+// =============================================================================
+// UNIFIED NATIVE ALIGNMENT STRING + WATERMAN-EGGERT MULTI-HSP TRACEBACK
+// Uses the EXACT same `_fsw3_tb_forward_range_impl` recurrence and state walk
+// as primary traceback (supporting plain 3Di, tok_v2, sym_pp, q_stride=1/3,
+// Griewank checkpointing, optional Waterman-Eggert box masks, and exact
+// alignment string + step-opcode emission with 100% column-projection parity).
+// =============================================================================
+void fsw3_trace_alignment_batch_cpp(
+    int32_t P,
+    const int32_t* pair_q_idx, const int32_t* pair_t_idx,
+    const int32_t* pair_q_off, const int32_t* pair_q_len,
+    const int64_t* q_offsets, const uint8_t* q_aa_flat, const uint8_t* q_3di_flat,
+    const float* q_alpha_flat, const float* q_bias_flat,
+    const int8_t* q_3di_prof_flat,
+    const int8_t* q_z_i8, const uint8_t* q_phi_u8, const uint8_t* q_tok_bias_u8,
+    const int64_t* t_offsets, const uint8_t* t_aa_flat, const uint8_t* t_3di_flat,
+    const uint16_t* t_rvq_flat, const uint8_t* t_bias_flat,
+    const uint8_t* t_p3_vq, const uint32_t* t_tok_pq4, const uint8_t* t_tok_bias_u8,
+    const float* rvq_cb_T, const float* b62_T, const float* m3di,
+    const int8_t* cb_i8, const float* c256_f32, const float* exp_prof_lut, const float* phi_t_lut8,
+    float go, float ge, float fs, float stop_pen,
+    float w_tok, float kappa_over_denom, float psi_tok,
+    int32_t q_stride,
+    const int8_t* q_dm_i8, const int8_t* q_dp_i8,
+    const int32_t* mask_offsets,
+    const int32_t* mask_q0, const int32_t* mask_q1,
+    const int32_t* mask_t0, const int32_t* mask_t1,
+    int32_t* out_tb,
+    float* out_score,
+    float* out_mgf,
+    const int64_t* out_aln_offsets,
+    int32_t* out_aln_len,
+    uint8_t* out_qaln,
+    uint8_t* out_taln,
+    uint8_t* out_ops
+) {
+    if (P <= 0) return;
+    const bool has_tb = (t_bias_flat != nullptr);
+    const bool has_tok_v2 = (
+        t_p3_vq != nullptr && q_z_i8 != nullptr && q_phi_u8 != nullptr
+        && q_tok_bias_u8 != nullptr && t_tok_pq4 != nullptr && t_tok_bias_u8 != nullptr
+        && cb_i8 != nullptr && c256_f32 != nullptr && exp_prof_lut != nullptr && phi_t_lut8 != nullptr
+    );
+    const bool has_sym_pp = (q_dm_i8 != nullptr && q_dp_i8 != nullptr);
+    const int32_t qs_step = (q_stride == 1) ? 1 : 3;
+    constexpr int32_t TB_STRIP = 128;
+    constexpr int32_t TB_SUPER = 4096;
+    constexpr int32_t TB_SINGLE = (TB_SUPER / TB_STRIP) * 16 * (int32_t)sizeof(float);
+
+    _parallax_parallel_chunks(P, 16, [&](auto&& _next) {
+        static constexpr uint8_t AA_LUT[22] = {
+            'A','C','D','E','F','G','H','I','K','L','M','N','P','Q','R','S','T','V','W','Y','*','X'
+        };
+        std::vector<float> ring_state, outer_ckpt, inner_ckpt;
+        std::vector<uint8_t> bt_strip;
+        std::vector<uint8_t> q_rev, t_rev, op_rev;
+        std::vector<_HspUStatStep> hsp_steps;
+
+        auto maybe_shrink = [&]() {
+            if ((outer_ckpt.capacity() + inner_ckpt.capacity()) * sizeof(float) > (4ULL << 20)
+                || bt_strip.capacity() > (8ULL << 20)) {
+                std::vector<float>().swap(outer_ckpt);
+                std::vector<float>().swap(inner_ckpt);
+                std::vector<uint8_t>().swap(bt_strip);
+            }
+        };
+
+        int32_t _b0, _b1;
+        while (_next(_b0, _b1))
+        for (int32_t k = _b0; k < _b1; ++k) {
+            int32_t* row = out_tb + (int64_t)k * 9;
+            for (int z = 0; z < 9; ++z) row[z] = 0;
+            if (out_score) out_score[k] = 0.0f;
+            if (out_mgf) out_mgf[k] = 1.0f;
+            if (out_aln_len) out_aln_len[k] = 0;
+
+            const int32_t qi = pair_q_idx[k], ti = pair_t_idx[k];
+            const int64_t qs = q_offsets[qi] + pair_q_off[k];
+            const int32_t Lq = pair_q_len[k];
+            const int64_t ts = t_offsets[ti];
+            const int32_t Lt = (int32_t)(t_offsets[ti + 1] - ts);
+            if (Lq < qs_step || Lt < 1) continue;
+
+            const int32_t m_beg = (mask_offsets != nullptr) ? mask_offsets[k] : 0;
+            const int32_t m_end = (mask_offsets != nullptr) ? mask_offsets[k + 1] : 0;
+            const int32_t n_m = std::max<int32_t>(0, m_end - m_beg);
+            const int32_t* pmq0 = (n_m > 0 && mask_q0) ? (mask_q0 + m_beg) : nullptr;
+            const int32_t* pmq1 = (n_m > 0 && mask_q1) ? (mask_q1 + m_beg) : nullptr;
+            const int32_t* pmt0 = (n_m > 0 && mask_t0) ? (mask_t0 + m_beg) : nullptr;
+            const int32_t* pmt1 = (n_m > 0 && mask_t1) ? (mask_t1 + m_beg) : nullptr;
+            const bool use_mask = (n_m > 0 && pmq0 && pmq1 && pmt0 && pmt1);
+
+            _TokV2TbCtx tctx{};
+            const _TokV2TbCtx* ctx_ptr = nullptr;
+            if (has_tok_v2 || has_sym_pp) {
+                tctx.q_z_i8 = has_tok_v2 ? q_z_i8 : nullptr;
+                tctx.q_phi_u8 = has_tok_v2 ? q_phi_u8 : nullptr;
+                tctx.q_tok_bias_u8 = has_tok_v2 ? q_tok_bias_u8 : nullptr;
+                tctx.t_p3_vq = has_tok_v2 ? t_p3_vq : nullptr;
+                tctx.t_tok_pq4 = has_tok_v2 ? t_tok_pq4 : nullptr;
+                tctx.t_tok_bias_u8 = has_tok_v2 ? t_tok_bias_u8 : nullptr;
+                tctx.cb_i8 = has_tok_v2 ? cb_i8 : nullptr;
+                tctx.c256_f32 = has_tok_v2 ? c256_f32 : nullptr;
+                tctx.exp_prof_lut = has_tok_v2 ? exp_prof_lut : nullptr;
+                tctx.phi_t_lut8 = has_tok_v2 ? phi_t_lut8 : nullptr;
+                tctx.w_tok = w_tok;
+                tctx.kappa_over_denom = kappa_over_denom;
+                tctx.psi_tok = psi_tok;
+                tctx.ts = ts;
+                tctx.q_dm_i8 = has_sym_pp ? q_dm_i8 : nullptr;
+                tctx.q_dp_i8 = has_sym_pp ? q_dp_i8 : nullptr;
+                ctx_ptr = &tctx;
+            }
+
+            const size_t stride = (size_t)(Lt + 1);
+            const size_t ring_floats = 16 * stride;
+            if (ring_state.size() < ring_floats) ring_state.resize(ring_floats);
+            std::fill(ring_state.begin(), ring_state.begin() + 8 * stride, 0.0f);
+            std::fill(ring_state.begin() + 8 * stride, ring_state.begin() + ring_floats, -1e9f);
+
+            const uint8_t* q_aa = q_aa_flat + qs; const uint8_t* q_3d = q_3di_flat + qs;
+            const float* q_al = q_alpha_flat + qs; const float* q_bi = q_bias_flat + qs;
+            const uint8_t* t_aa = t_aa_flat + ts; const uint8_t* t_3d = t_3di_flat + ts;
+            const uint16_t* t_rvq = t_rvq_flat + ts;
+            const uint8_t* t_bi = has_tb ? (t_bias_flat + ts) : nullptr;
+
+            auto run_fwd = [&](int32_t ib, int32_t ie, int32_t cur_lt, uint8_t* bt_o,
+                               int32_t ck_s, float* ck_b, float* b_io, int32_t* bi_o, int32_t* bj_o) {
+                if (use_mask) {
+                    _fsw3_tb_forward_range_impl<true>(
+                        ib, ie, cur_lt, stride, qs_step, qs, q_aa, q_3d, q_al, q_bi,
+                        t_aa, t_3d, t_rvq, t_bi, has_tb, rvq_cb_T, b62_T, m3di,
+                        go, ge, fs, stop_pen, q_3di_prof_flat, ring_state.data(),
+                        bt_o, ck_s, ck_b, b_io, bi_o, bj_o, ctx_ptr,
+                        n_m, pmq0, pmq1, pmt0, pmt1
+                    );
+                } else {
+                    _fsw3_tb_forward_range_impl<false>(
+                        ib, ie, cur_lt, stride, qs_step, qs, q_aa, q_3d, q_al, q_bi,
+                        t_aa, t_3d, t_rvq, t_bi, has_tb, rvq_cb_T, b62_T, m3di,
+                        go, ge, fs, stop_pen, q_3di_prof_flat, ring_state.data(),
+                        bt_o, ck_s, ck_b, b_io, bi_o, bj_o, ctx_ptr
+                    );
+                }
+            };
+
+            const bool single = (Lq <= TB_SINGLE);
+            const int32_t strip_rows = single ? Lq : TB_STRIP;
+            if (bt_strip.size() < (size_t)strip_rows * stride) bt_strip.resize((size_t)strip_rows * stride);
+
+            float best = 0.0f; int32_t bi = 0, bj = 0;
+            if (single) {
+                run_fwd(0, Lq, Lt, bt_strip.data(), 0, nullptr, &best, &bi, &bj);
+            } else {
+                const size_t n_outer = (size_t)((Lq + TB_SUPER - 1) / TB_SUPER);
+                if (outer_ckpt.size() < n_outer * ring_floats) outer_ckpt.resize(n_outer * ring_floats);
+                run_fwd(0, Lq, Lt, nullptr, TB_SUPER, outer_ckpt.data(), &best, &bi, &bj);
+            }
+
+            if (best <= 0.0f || bj == 0) {
+                maybe_shrink();
+                continue;
+            }
+            if (out_score) out_score[k] = best;
+
+            int32_t loaded_super = single ? 0 : -1;
+            int32_t loaded_strip = single ? 0 : -1;
+            int32_t strip_i0 = 0;
+
+            int32_t ci = bi, cj = bj, q_end = bi, t_end = bj - 1, q_start = bi, t_start = bj - 1;
+            int32_t alen = 0, n_id = 0, n_mm = 0, n_go = 0, n_fs = 0, state = 0;
+            const bool want_str = (out_aln_offsets != nullptr && out_qaln != nullptr && out_taln != nullptr);
+            const bool want_ops = (want_str && out_ops != nullptr);
+            const bool want_mgf = (out_mgf != nullptr);
+            if (want_str) { q_rev.clear(); t_rev.clear(); if (want_ops) op_rev.clear(); }
+            if (want_mgf) hsp_steps.clear();
+
+            while (ci >= 0 && cj >= 1) {
+                if (!single) {
+                    const int32_t sup = ci / TB_SUPER;
+                    const int32_t stp = (ci - sup * TB_SUPER) / TB_STRIP;
+                    if (sup != loaded_super) {
+                        const int32_t sup_i0 = sup * TB_SUPER;
+                        const int32_t sup_i1 = std::min(bi + 1, sup_i0 + TB_SUPER);
+                        const size_t n_in = (size_t)((sup_i1 - sup_i0 + TB_STRIP - 1) / TB_STRIP);
+                        if (inner_ckpt.size() < n_in * ring_floats) inner_ckpt.resize(n_in * ring_floats);
+                        std::memcpy(ring_state.data(), outer_ckpt.data() + (size_t)sup * ring_floats, ring_floats * sizeof(float));
+                        run_fwd(sup_i0, sup_i1, cj, nullptr, TB_STRIP, inner_ckpt.data(), nullptr, nullptr, nullptr);
+                        loaded_super = sup;
+                        loaded_strip = -1;
+                    }
+                    if (stp != loaded_strip) {
+                        strip_i0 = sup * TB_SUPER + stp * TB_STRIP;
+                        const int32_t strip_i1 = std::min(bi + 1, strip_i0 + TB_STRIP);
+                        std::memcpy(ring_state.data(), inner_ckpt.data() + (size_t)stp * ring_floats, ring_floats * sizeof(float));
+                        run_fwd(strip_i0, strip_i1, cj, bt_strip.data(), 0, nullptr, nullptr, nullptr, nullptr);
+                        loaded_strip = stp;
+                    }
+                }
+                const uint8_t packed = bt_strip[(size_t)(ci - strip_i0) * stride + cj];
+                if (state == 0) {
+                    const uint8_t code = packed & 0x07;
+                    if (code == 0) break;
+                    if (code <= 3) {
+                        q_start = ci; t_start = cj - 1; ++alen;
+                        const uint8_t qa_c = q_aa[ci], ta_c = t_aa[cj - 1];
+                        if (qa_c == ta_c && qa_c < 20) ++n_id; else ++n_mm;
+                        if (want_str) {
+                            q_rev.push_back(AA_LUT[qa_c < 22 ? qa_c : 21]);
+                            t_rev.push_back(AA_LUT[ta_c < 22 ? ta_c : 21]);
+                            if (want_ops) op_rev.push_back(code);
+                        }
+                        if (want_mgf) {
+                            float sub_c = (qa_c == 20 || ta_c == 20) ? stop_pen : 0.0f;
+                            if (qa_c < 20 && ta_c < 20) {
+                                const uint16_t rv = t_rvq[cj - 1];
+                                const float rg = g_cpu_rvq_conf[(t_3d[cj - 1] >> 5) & 7];
+                                const int r0 = rv & 15, r1 = 16 + ((rv >> 4) & 15), r2 = 32 + ((rv >> 8) & 15), r3 = 48 + ((rv >> 12) & 15);
+                                const float dm_qa = rg * (rvq_cb_T[(size_t)qa_c * 64 + r0]
+                                                        + rvq_cb_T[(size_t)qa_c * 64 + r1]
+                                                        + rvq_cb_T[(size_t)qa_c * 64 + r2]
+                                                        + rvq_cb_T[(size_t)qa_c * 64 + r3]);
+                                if (has_sym_pp) {
+                                    const int8_t* qdm_r = q_dm_i8 + (int64_t)(qs + ci) * 20;
+                                    const int8_t* qdp_r = q_dp_i8 + (int64_t)(qs + ci) * 20;
+                                    int32_t cov_i32 = 0;
+                                    for (int x = 0; x < 20; ++x) {
+                                        const float* rx = rvq_cb_T + (size_t)x * 64;
+                                        const float dmx = rg * (rx[r0] + rx[r1] + rx[r2] + rx[r3]);
+                                        cov_i32 += (int32_t)qdp_r[x] * (int32_t)(int)std::nearbyintf(std::min(127.0f, std::max(-127.0f, dmx * 32.0f)));
+                                    }
+                                    sub_c = ((b62_T[(size_t)qa_c * 20 + ta_c] + dm_qa) + (float)qdm_r[ta_c] * 0.03125f) + (float)cov_i32 * (1.0f / 4064.0f);
+                                } else {
+                                    sub_c = b62_T[(size_t)qa_c * 20 + ta_c] + dm_qa;
+                                }
+                            }
+                            if (code == 2 || code == 3) sub_c -= fs;
+                            hsp_steps.push_back({qa_c, ta_c, sub_c});
+                        }
+                        if (code == 2 || code == 3) { ++n_fs; ++n_go; }
+                        const int32_t step_i = (code == 1) ? qs_step : ((code == 2) ? 2 : 4);
+                        if (ci < step_i || cj == 1) break;
+                        ci -= step_i; --cj;
+                    } else if (code == 4) { ++n_go; state = 4; }
+                    else { ++n_go; state = 5; }
+                } else if (state == 4) {
+                    q_start = ci; t_start = cj - 1; ++alen;
+                    if (want_str) {
+                        const uint8_t ta_c = t_aa[cj - 1];
+                        q_rev.push_back((uint8_t)'-');
+                        t_rev.push_back(AA_LUT[ta_c < 22 ? ta_c : 21]);
+                        if (want_ops) op_rev.push_back(4);
+                    }
+                    const bool keep_e = (packed & 0x08) != 0;
+                    if (want_mgf && !hsp_steps.empty()) hsp_steps.back().dv -= (keep_e ? ge : go);
+                    if (cj <= 1) break;
+                    --cj; state = keep_e ? 4 : 0;
+                } else {
+                    q_start = ci; t_start = cj - 1; ++alen;
+                    if (want_str) {
+                        const uint8_t qa_c = q_aa[ci];
+                        q_rev.push_back(AA_LUT[qa_c < 22 ? qa_c : 21]);
+                        t_rev.push_back((uint8_t)'-');
+                        if (want_ops) op_rev.push_back(5);
+                    }
+                    const bool keep_i = (packed & 0x10) != 0;
+                    if (want_mgf && !hsp_steps.empty()) hsp_steps.back().dv -= (keep_i ? ge : go);
+                    if (ci < qs_step) break;
+                    ci -= qs_step; state = keep_i ? 5 : 0;
+                }
+            }
+            if (want_mgf) {
+                out_mgf[k] = _compute_hsp_ustat_mgf(hsp_steps, b62_T);
+            }
+            row[0] = q_start; row[1] = q_end; row[2] = t_start; row[3] = t_end;
+            row[4] = alen; row[5] = n_id; row[6] = n_mm; row[7] = n_go; row[8] = n_fs;
+
+            if (out_aln_len) out_aln_len[k] = alen;
+            if (want_str) {
+                const int64_t o0 = out_aln_offsets[k];
+                const int64_t cap = out_aln_offsets[k + 1] - o0;
+                const int32_t total_c = (int32_t)q_rev.size();
+                const int32_t n_cp = (int32_t)std::min<int64_t>(total_c, std::max<int64_t>(0, cap));
+                for (int32_t m = 0; m < n_cp; ++m) {
+                    out_qaln[o0 + m] = q_rev[(size_t)(total_c - 1 - m)];
+                    out_taln[o0 + m] = t_rev[(size_t)(total_c - 1 - m)];
+                    if (want_ops) out_ops[o0 + m] = op_rev[(size_t)(total_c - 1 - m)];
+                }
+            }
+            maybe_shrink();
         }
     });
 }

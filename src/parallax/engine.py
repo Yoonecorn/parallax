@@ -75,7 +75,28 @@ from .dp import (
     _TCONF_SQRT_LUT,
     fsw3_dual_score_batch_cpu, set_rvq_conf_lut,
     _CPU_DP_IS_INT16, fsw3_dual_score_batch_cuda,
-    fsw3_traceback_batch_fast, fsw3_traceback_batch_cuda, _CUDA_LIB, derive_3di_ka_equilibrium,
+    fsw3_traceback_batch_fast, fsw3_traceback_batch_cuda, fsw3_trace_alignment_batch_fast, _CUDA_LIB, derive_3di_ka_equilibrium,
+)
+from ._native_loader import set_native_cpu_threads
+from ._outfmt import (
+    A3MStreamWriter,
+    DEFAULT_OUTFMT_COLS,
+    InputFormatError,
+    SUPPORTED_OUTFMT_COLS,
+    attach_alignment_fields,
+    build_blastx_a3m_blocks,
+    format_hit_line,
+    is_a3m_outfmt,
+    iter_sequences_strict,
+    iter_sequences_with_titles_strict,
+    needs_alignment_cols,
+    needs_score_col,
+    open_text_in as _outfmt_open_text_in,
+    open_text_out as _outfmt_open_text_out,
+    parse_outfmt,
+    populate_union_qcovs,
+    raw_nats_to_halfbits,
+    sanitize_tsv_text,
 )
 from .evalue import (
     EValueCalibrator, BLOSUM62_REL_ENTROPY_NATS, JOINT_REL_ENTROPY_NATS, _compute_analytical_joint_entropy,
@@ -151,47 +172,7 @@ WINDOW_STEP_NT = 525
 SPARSE_TOP_K = 128
 MIN_UNGAPPED_SCORE = 4.2
 
-# Standard + extended BLAST tabular column names
-DEFAULT_OUTFMT_COLS = (
-    "qseqid", "sseqid", "pident", "length", "mismatch", "gapopen",
-    "qstart", "qend", "sstart", "send", "evalue", "bitscore",
-)
-SUPPORTED_OUTFMT_COLS = set(DEFAULT_OUTFMT_COLS) | {"qlen", "slen", "qcovhsp", "frames"}
-
-
-def parse_outfmt(outfmt: str | list[str] | tuple[str, ...] | None) -> tuple[str, ...]:
-    if outfmt is None or outfmt == "6":
-        return DEFAULT_OUTFMT_COLS
-    cols = tuple(outfmt.split()) if isinstance(outfmt, str) else tuple(outfmt)
-    if cols and cols[0] == "6":
-        cols = cols[1:]
-    if not cols:
-        return DEFAULT_OUTFMT_COLS
-    bad = [c for c in cols if c not in SUPPORTED_OUTFMT_COLS]
-    if bad:
-        raise ValueError(f"Unsupported outfmt column(s): {bad}. Supported: {sorted(SUPPORTED_OUTFMT_COLS)}")
-    return cols
-
-
-def format_hit_line(hit: dict, cols: tuple[str, ...] = DEFAULT_OUTFMT_COLS) -> str:
-    if cols is DEFAULT_OUTFMT_COLS:
-        return (
-            f"{hit['qseqid']}\t{hit['sseqid']}\t{hit['pident']:.2f}\t{hit['length']}\t"
-            f"{hit['mismatch']}\t{hit['gapopen']}\t{hit['qstart']}\t{hit['qend']}\t"
-            f"{hit['sstart']}\t{hit['send']}\t{hit['evalue']:.2e}\t{hit['bitscore']:.1f}"
-        )
-    vals = []
-    for c in cols:
-        v = hit[c]
-        if c == "pident" or c == "qcovhsp":
-            vals.append(f"{v:.2f}")
-        elif c == "evalue":
-            vals.append(f"{v:.2e}")
-        elif c == "bitscore":
-            vals.append(f"{v:.1f}")
-        else:
-            vals.append(str(v))
-    return "\t".join(vals)
+# Outfmt schema, parse_outfmt, and format_hit_line are unified in parallax._outfmt.
 
 
 def _sha256_file(path: Path) -> str:
@@ -351,84 +332,25 @@ def resolve_model_dir(model_dir: str | Path | None = None, quiet: bool = False) 
     raise FileNotFoundError(f"Extracted archive did not contain esm3di.pt under {cache_model}")
 
 def _open_text_in(path: str | Path):
-    if str(path) == "-":
-        return sys.stdin, False
-    p = Path(path)
-    if p.suffix.lower() == ".gz":
-        return gzip.open(p, "rt"), True
-    return open(p, "rt"), True
+    return _outfmt_open_text_in(path)
 
 
 def _open_text_out(path: str | Path):
-    if str(path) == "-":
-        return sys.stdout, False
-    p = Path(path)
-    p.parent.mkdir(parents=True, exist_ok=True)
-    if p.suffix.lower() == ".gz":
-        return gzip.open(p, "wt"), True
-    return open(p, "wt"), True
+    return _outfmt_open_text_out(path)
+
+
+def iter_sequences_with_titles(path: str | Path) -> Iterator[tuple[str, str, str]]:
+    """Streaming O(1)-RAM reader yielding `(seqid, seq, full_title)` with magic-byte gzip detection."""
+    yield from iter_sequences_with_titles_strict(path)
 
 
 def iter_sequences(path: str | Path) -> Iterator[tuple[str, str]]:
-    """Streaming O(1)-RAM reader for FASTA/FASTQ (plain, .gz, or stdin '-'). Supports multi-line FASTQ."""
-    f, should_close = _open_text_in(path)
-    try:
-        first = ""
-        for line in f:
-            s = line.strip()
-            if s:
-                first = s
-                break
-        if not first:
-            return
-        if first.startswith("@"):
-            # FASTQ (supports both 4-line and wrapped multi-line sequence/quality blocks!)
-            p0 = first[1:].split(); header = p0[0] if p0 else "seq_0"; fq_idx = 1
-            while True:
-                seq_parts = []
-                for line in f:
-                    s = line.strip()
-                    if s.startswith("+"):
-                        break
-                    seq_parts.append(s)
-                seq = "".join(seq_parts)
-                # Skip quality lines matching len(seq)
-                q_len = 0
-                for line in f:
-                    q_len += len(line.strip())
-                    if q_len >= len(seq):
-                        break
-                yield (header, seq)
-                next_hdr = None
-                for line in f:
-                    s = line.strip()
-                    if s:
-                        next_hdr = s
-                        break
-                if next_hdr is None or not next_hdr.startswith("@"):
-                    break
-                pn = next_hdr[1:].split(); header = pn[0] if pn else f"seq_{fq_idx}"; fq_idx += 1
-        else:
-            parts0 = first[1:].split() if first.startswith(">") else []
-            name = parts0[0] if parts0 else "seq_0"
-            seq_idx = 1
-            buf = [] if first.startswith(">") else [first]
-            for line in f:
-                s = line.strip()
-                if not s:
-                    continue
-                if s.startswith(">"):
-                    yield (name, "".join(buf))
-                    sp = s[1:].split()
-                    name = sp[0] if sp else f"seq_{seq_idx}"
-                    seq_idx += 1
-                    buf = []
-                else:
-                    buf.append(s)
-            yield (name, "".join(buf))
-    finally:
-        if should_close:
-            f.close()
+    """Streaming O(1)-RAM reader for FASTA/FASTQ (plain, .gz/.bgz, FIFO, or stdin '-')."""
+    yield from iter_sequences_strict(path)
+
+
+_DEFAULT_ITER_SEQUENCES = iter_sequences
+_DEFAULT_ITER_CANONICAL_BLOCKS = _canonical_index.iter_canonical_target_blocks
 
 
 def read_sequences(path: str | Path) -> list[tuple[str, str]]:
@@ -704,6 +626,8 @@ class ParallaxBlock:
         self.n_targets = len(self.t_offsets) - 1
         self.total_aa = int(self.t_offsets[-1]) if len(self.t_offsets) else 0
         self._name_data = NameColumn.read(block_dir / "names.txt")
+        _titles_p = block_dir / "titles.txt"
+        self._title_data = NameColumn.read(_titles_p) if _titles_p.is_file() else None
 
         pq_p = block_dir / "t_pq.npy"
         pq_mid_p = block_dir / "t_pq_mid.npy"
@@ -1660,7 +1584,7 @@ def index(
             _runner_idx = None
     _need_tok_idx = bool(_tm_idx is not None and _tm_idx.supports_runner(_runner_idx))
 
-    def _flush_block(bid: int, recs_ord: list[tuple[str, str]]):
+    def _flush_block(bid: int, recs_ord: list[tuple[str, str]], titles_ord: list[str] | None = None):
         nonlocal t_emb_mean, pq_centroids, total_targets, total_aa, encode_peak, can_resume
         bdir = blocks_root / f"b{bid:04d}"
         done_p = bdir / ".done"
@@ -1790,6 +1714,8 @@ def index(
         if has_tok_written and t_pq_mid_arr is not None:
             np.save(bdir / "t_pq_mid.npy", t_pq_mid_arr)
         (bdir / "names.txt").write_text("\n".join(names) + ("\n" if names else ""))
+        _t_out = [sanitize_tsv_text(t) for t in titles_ord] if (titles_ord is not None and len(titles_ord) == len(names)) else names
+        (bdir / "titles.txt").write_text("\n".join(_t_out) + ("\n" if _t_out else ""))
         b_aa = int(t_offsets[-1])
         bg3_counts = counts.tolist()
         _bmeta_d = {
@@ -1804,17 +1730,29 @@ def index(
         total_targets += len(names)
         total_aa += b_aa
         if not quiet:
-            print(f"[parallax] Wrote block b{bid:04d}: {len(names):,} targets, {b_aa:,} AA ({time.perf_counter() - t0:.1f}s)", flush=True)
+            print(f"[parallax] Wrote block b{bid:04d}: {len(names):,} targets, {b_aa:,} AA ({time.perf_counter() - t0:.1f}s)", file=sys.stderr, flush=True)
         del t_offsets, t_emb_raw, t_pq, names
         gc.collect()
 
     with _index_cards.replicas(_replicas, getattr(models, 'model_dir', None), encode_chunk, key, lend) as replicas, \
             _index_reuse.History(blocks_root, key if can_resume else None, _sha256_file, require_tok=_need_tok_idx) as history:
-        for bid, recs_ord in _canonical_index.iter_canonical_target_blocks(
-            target_fasta, block_aa_limit, iter_sequences,
-        ):
-            _flush_block(bid, recs_ord)
-            block_id = bid + 1
+        if _canonical_index.iter_canonical_target_blocks is not _DEFAULT_ITER_CANONICAL_BLOCKS:
+            for bid, recs_ord in _canonical_index.iter_canonical_target_blocks(
+                target_fasta, block_aa_limit, iter_sequences,
+            ):
+                _flush_block(bid, recs_ord, None)
+                block_id = bid + 1
+        else:
+            _seq_src = (
+                iter_sequences_with_titles
+                if iter_sequences is _DEFAULT_ITER_SEQUENCES
+                else (lambda _p: ((nm, sq, nm) for nm, sq in iter_sequences(_p)))
+            )
+            for bid, recs_with_t in _canonical_index.iter_canonical_target_blocks_with_titles(
+                target_fasta, block_aa_limit, _seq_src,
+            ):
+                _flush_block(bid, [(r[0], r[1]) for r in recs_with_t], [r[2] for r in recs_with_t])
+                block_id = bid + 1
 
     # Remove stale higher-numbered blocks if overwriting a larger index in place
     for old_b in sorted(blocks_root.glob("b*")):
@@ -1839,7 +1777,7 @@ def index(
     }
     (out / "manifest.json").write_text(json.dumps(manifest, indent=2))
     if not quiet:
-        print(f"[parallax] Indexed {total_targets:,} targets ({total_aa:,} AA) across {block_id} block(s) in {time.perf_counter() - t0:.1f}s -> {out}", flush=True)
+        print(f"[parallax] Indexed {total_targets:,} targets ({total_aa:,} AA) across {block_id} block(s) in {time.perf_counter() - t0:.1f}s -> {out}", file=sys.stderr, flush=True)
     return ParallaxIndex(out)
 
 
@@ -3432,14 +3370,20 @@ def search(
     use_layer3_rev: bool = True,
     keep_nonoverlapping_hsps: bool = False,
     num_iterations: int = 2,
+    threads: int | None = None,
     return_hits: bool = True,
     quiet: bool = False,
     return_stats: bool = False,
     _nuc_area_override: tuple | None = None,
+    _emit_aln_ops: bool = False,
 ):
     """Streaming, block-sharded PARALLAX blastx search (zero tuning knobs, bounded RAM for 100M+ reads & nr!)."""
     if isinstance(num_iterations, bool) or not isinstance(num_iterations, (int, np.integer)) or int(num_iterations) not in (1, 2):
         raise ValueError(f"num_iterations must be 1 or 2 (got {num_iterations!r})")
+    if isinstance(max_hsps, bool) or not isinstance(max_hsps, (int, np.integer)) or int(max_hsps) < 1:
+        raise ValueError(f"max_hsps must be a positive integer (got {max_hsps!r})")
+    if threads is not None:
+        set_native_cpu_threads(int(threads))
     t0 = time.perf_counter()
     own_model = models is None
     if own_model:
@@ -3472,12 +3416,18 @@ def search(
     use_gpu = str(models.device).startswith("cuda") and xp.cuda.is_available() and (_CUDA_LIB is not None)
     dev = xp.device(models.device if use_gpu else "cpu")
 
+    want_a3m = is_a3m_outfmt(cols)
+    want_aln = needs_alignment_cols(cols)
+    want_score = needs_score_col(cols)
+    want_qcovs = ("qcovs" in cols)
+    need_bx_extra = want_aln or want_score
+    keep_lines_in_mem = bool(return_hits) or (out_tsv is None)
+
+    a3m_writer = A3MStreamWriter(out_tsv, keep_in_mem=keep_lines_in_mem) if want_a3m else None
     out_fh = None
     close_out = False
-    if out_tsv is not None:
+    if (not want_a3m) and (out_tsv is not None):
         out_fh, close_out = _open_text_out(out_tsv)
-
-    keep_lines_in_mem = bool(return_hits) or (out_tsv is None)
     out_lines: list[str] = []
     n_hits_written = 0
     n_queries_total = 0
@@ -3586,21 +3536,20 @@ def search(
         return best_li
 
     def _merge_terminal(first, refined, ref, profile):
-        # Pack only after the last profile request. Until then the original
-        # block ids are needed by the scorer, traceback and window scheduler.
-        from ._host_arrays import merge_translated_hits_fast
-        merged = None
-        if isinstance(first, _compact.Chains):
-            merged = merge_translated_hits_fast(first, first, refined, ref, profile,
-                                                blk_digs[0], n_iters, e_work, k_work, eff_max_hsps)
-        elif isinstance(first, _compact.JoinedChains) and isinstance(refined, _compact.JoinedChains):
-            tables = _compact.pack_final((first, refined), idx.blocks)
-            if tables is not None:
-                a, b = tables
-                merged = merge_translated_hits_fast(a, a, b, ref, profile, a.block.digests(blk_digs),
-                                                    n_iters, e_work, k_work, eff_max_hsps)
-        if merged is not None:
-            return merged
+        if not need_bx_extra:
+            from ._host_arrays import merge_translated_hits_fast
+            merged = None
+            if isinstance(first, _compact.Chains):
+                merged = merge_translated_hits_fast(first, first, refined, ref, profile,
+                                                    blk_digs[0], n_iters, e_work, k_work, eff_max_hsps)
+            elif isinstance(first, _compact.JoinedChains) and isinstance(refined, _compact.JoinedChains):
+                tables = _compact.pack_final((first, refined), idx.blocks)
+                if tables is not None:
+                    a, b = tables
+                    merged = merge_translated_hits_fast(a, a, b, ref, profile, a.block.digests(blk_digs),
+                                                        n_iters, e_work, k_work, eff_max_hsps)
+            if merged is not None:
+                return merged
         return _merge_bx_pass2_hits(first, refined, ref, profile['loci_by_ai'], profile['self_digs_by_ai'])
 
     def _merge_bx_pass2_hits(
@@ -3635,14 +3584,16 @@ def search(
                     ti_1 = int(h_1["loc_ti"])
                     d_1 = (int(blk_digs[bi_1][0][ti_1]), int(blk_digs[bi_1][1][ti_1]))
                     if d_1 in q_loci[li_1]["seed_digests"] or d_1 in self_digs:
-                        cand_hsps.append(h_1)
+                        h_c = dict(h_1); h_c["_src_pass"] = 0
+                        cand_hsps.append(h_c)
                     else:
                         ev1_adj = min(1e300, float(h_1["evalue"]) * n_rd_f)
                         if ev1_adj <= e_work:
-                            h_c = dict(h_1); h_c["evalue"] = ev1_adj
+                            h_c = dict(h_1); h_c["evalue"] = ev1_adj; h_c["_src_pass"] = 0
                             cand_hsps.append(h_c)
                 else:
-                    cand_hsps.append(h_1)
+                    h_c = dict(h_1); h_c["_src_pass"] = 0
+                    cand_hsps.append(h_c)
 
             # 2. Pass-2 hits: ONLY inside updated loci (li_n >= 0 — closes unfloored active-window loophole!),
             #    excluding seed digests & self-frame digests, charged max(n_rounds * E2, g_floor_locus)!
@@ -3660,7 +3611,7 @@ def search(
                     continue
                 ev_fl = max(min(1e300, float(h_n["evalue"]) * n_rd_f), float(loc_n["guarantor_floor"]))
                 if ev_fl <= e_work:
-                    h_c = dict(h_n); h_c["evalue"] = ev_fl
+                    h_c = dict(h_n); h_c["evalue"] = ev_fl; h_c["_src_pass"] = 1
                     cand_hsps.append(h_c)
 
             by_g: dict[int, list[dict]] = {}
@@ -3915,7 +3866,9 @@ def search(
             blk.release_transient()
         return merged_p
 
+    _last_p2_ctx: list = [None]
     def _refine_bx_chunk(r1_hits: list[list[dict]], qdata_0: dict, qa_j_0: np.ndarray, qb_0: np.ndarray, q_gpu_0: dict | None = None, r1_seed_hits: list[list[dict]] | None = None, release_runner_after: bool = False):
+        _last_p2_ctx[0] = None
         """Run Pass 2..n_iters aligned-footprint 3Di profile refinement on a single blastx chunk."""
         if n_iters <= 1 or not use_joint_channel or qdata_0.get("q_3di_prof") is None:
             return r1_hits
@@ -4001,7 +3954,8 @@ def search(
                 reflected.refine(ref_q, qdata_0, qa_j_0, qb_0, qd_a, qa_j_a, qb_a)
                 qd_a['reflections'] = reflected
             if _it == n_iters:
-                qdata_0.clear()
+                if not need_bx_extra:
+                    qdata_0.clear()
                 if q_gpu_0 is not None:
                     q_gpu_0.clear()
                 if isinstance(qd_a.get("_q_tok_p3"), dict):
@@ -4010,26 +3964,30 @@ def search(
             qg_a = _upload_q(qd_a, qa_j_a, qa_p_a, qb_a)
             round_m = _run_bx_pass_chunk(qd_a, qa_j_a, qa_p_a, qa_z_a, qb_a, qg_a, prev_by_bi=pr["prev_surv_by_bi"], pass2_joint_only=True, skip_by_bi=pr.get("skip_keys_by_bi"))
             del qg_a
+            if need_bx_extra:
+                _last_p2_ctx[0] = (qd_a, qa_j_a, qa_z_a, qb_a)
             merged_hits = _merge_terminal(r1_hits_by_q, round_m, ref_q, pr)
             act_cand = ref_q
         return merged_hits
 
-    def _emit_chunk(chained_all: list[list[dict]]):
+    def _emit_chunk(chained_all, p1_ctx=None, p2_ctx=None, raw_dna_seqs: list[str] | None = None):
         nonlocal n_hits_written
-        if isinstance(chained_all, _compact.JoinedChains) and not keep_lines_in_mem and cols == DEFAULT_OUTFMT_COLS:
-            packed = _compact.pack_final((chained_all,), idx.blocks)
-            if packed is not None:
-                chained_all = packed[0]
-        if (isinstance(chained_all, _compact.Chains) and not keep_lines_in_mem
-                and cols == DEFAULT_OUTFMT_COLS):
-            written = chained_all.write_default(out_tsv, out_fh, float(evalue), max_targets=(int(max_target_seqs) if int(max_target_seqs) < k_work else None))
-            if written is not None:
-                n_hits_written += written
-                return
-        for qh in chained_all:
+        if (not need_bx_extra) and (not want_a3m) and (not want_qcovs):
+            if isinstance(chained_all, _compact.JoinedChains) and not keep_lines_in_mem and cols == DEFAULT_OUTFMT_COLS:
+                packed = _compact.pack_final((chained_all,), idx.blocks)
+                if packed is not None:
+                    chained_all = packed[0]
+            if (isinstance(chained_all, _compact.Chains) and not keep_lines_in_mem
+                    and cols == DEFAULT_OUTFMT_COLS):
+                written = chained_all.write_default(out_tsv, out_fh, float(evalue), max_targets=(int(max_target_seqs) if int(max_target_seqs) < k_work else None))
+                if written is not None:
+                    n_hits_written += written
+                    return
+
+        filtered_per_q: list[tuple[int, list[dict]]] = []
+        for qi_c, qh in enumerate(chained_all):
             if not qh:
                 continue
-            # Apply user's -e and -k output filters ONLY on emission (strict -e / -k invariance!)
             if float(evalue) < e_work:
                 qh = [h for h in qh if float(h["evalue"]) <= float(evalue)]
                 if not qh:
@@ -4042,13 +4000,88 @@ def search(
                     top_ts = sorted(by_t.items(), key=lambda kv: min((x["evalue"], -x["bitscore"], str(x["sseqid"])) for x in kv[1]))[:int(max_target_seqs)]
                     qh = [h for _, hl in top_ts for h in hl]
             qh.sort(key=lambda x: (x["evalue"], -x["bitscore"], str(x["sseqid"])))
-            for h in qh:
-                line = format_hit_line(h, cols)
-                n_hits_written += 1
-                if out_fh is not None:
-                    out_fh.write(line + "\n")
-                if keep_lines_in_mem:
-                    out_lines.append(line)
+            filtered_per_q.append((qi_c, qh))
+
+        if not filtered_per_q:
+            return
+
+        # Native C++ OpenMP exact alignment string + raw DP score emission (Pass 1 AND Pass 2 exact!)
+        if need_bx_extra and p1_ctx is not None:
+            _bind_dp_confidence(models, idx, None)
+            ctx_cache: dict[int, tuple] = {}
+            def _get_ctx(pid: int):
+                if pid in ctx_cache:
+                    return ctx_cache[pid]
+                src = p2_ctx if (pid == 1 and p2_ctx is not None) else p1_ctx
+                val = src() if callable(src) else src
+                ctx_cache[pid] = val
+                return val
+
+            groups: dict[tuple[int, int, bool], list[dict]] = {}
+            for _, qh in filtered_per_q:
+                for h in qh:
+                    pid = int(h.get("_src_pass", 0))
+                    if pid == 1 and p2_ctx is None:
+                        pid = 0
+                    bi_h = blocks_by_id[int(h["block_id"])]
+                    ch_h = bool(h.get("ch_j", use_joint_channel))
+                    groups.setdefault((pid, bi_h, ch_h), []).append(h)
+
+            for (pid, bi_h, ch_h), h_grp in groups.items():
+                qd_g, qaj_g, qaz_g, qbi_g = _get_ctx(pid)
+                blk_g = idx.blocks[bi_h]
+                ha_g = blk_g.get_host_arrays()
+                pq_g = np.asarray([int(h["si"]) for h in h_grp], dtype=np.int32)
+                pt_g = np.asarray([int(h["loc_ti"]) for h in h_grp], dtype=np.int32)
+                po_g = np.asarray([int(h["win_off"]) for h in h_grp], dtype=np.int32)
+                pl_g = np.asarray([int(h["win_len"]) for h in h_grp], dtype=np.int32)
+                caps_g = np.asarray([max(1, int(h["length"])) + 8 for h in h_grp], dtype=np.int64)
+                go_g = CALIBRATED_GO_J if ch_h else CALIBRATED_GO
+                ge_g = CALIBRATED_GE_J if ch_h else CALIBRATED_GE
+                fs_g = CALIBRATED_FS_J if ch_h else CALIBRATED_FS
+                _tb_g, sc_g, _, aln_g = fsw3_trace_alignment_batch_fast(
+                    pq_g, pt_g, po_g, pl_g,
+                    qd_g["s_offsets"], qd_g["q_aa"], qd_g["q_3di"], (qaj_g if ch_h else qaz_g), qbi_g,
+                    ha_g["t_offsets"], ha_g["t_aa"], ha_g["t_3di"], ha_g["t_rvq"], ha_g["t_bias"],
+                    models.rvq_cb, BLOSUM62_NATS, MAT3DI_NATS,
+                    go_g, ge_g, fs_g, CALIBRATED_STOP_PEN, q_stride=3,
+                    q_3di_prof_flat=qd_g.get("q_3di_prof"),
+                    q_tok_p3=(qd_g.get("_q_tok_p3") if getattr(idx, "has_tok_store", False) else None),
+                    t_tok_p3=(ha_g if getattr(idx, "has_tok_store", False) else None),
+                    want_strings=want_aln, want_mgf=False, aln_cap_hint=caps_g,
+                )
+                for j_h, h in enumerate(h_grp):
+                    h["score"] = raw_nats_to_halfbits(float(sc_g[j_h]))
+                    if want_aln and aln_g is not None and aln_g[j_h][0]:
+                        attach_alignment_fields(h, aln_g[j_h][0], aln_g[j_h][1])
+                        h["_aln_ops"] = aln_g[j_h][2]
+                blk_g.release_transient()
+            ctx_cache.clear()
+
+        for qi_c, qh in filtered_per_q:
+            if want_qcovs:
+                populate_union_qcovs(qh, key_fn=lambda d: int(d["g_ti"]))
+            if want_a3m:
+                if not qh:
+                    continue
+                n_hits_written += len(qh)
+                q_nm = str(qh[0]["qseqid"])
+                q_dna = raw_dna_seqs[qi_c] if (raw_dna_seqs is not None and qi_c < len(raw_dna_seqs)) else ""
+                if q_dna and a3m_writer is not None:
+                    for loc_tag, blk_s in build_blastx_a3m_blocks(q_nm, q_dna, qh, genetic_code=genetic_code):
+                        a3m_writer.write_block(loc_tag, blk_s)
+            else:
+                for h in qh:
+                    line = format_hit_line(h, cols)
+                    if _emit_aln_ops:
+                        _ops_a = h.get("_aln_ops")
+                        _ops_s = "".join(str(int(v)) for v in _ops_a) if _ops_a is not None else ""
+                        line = line + "\t" + _ops_s
+                    n_hits_written += 1
+                    if out_fh is not None:
+                        out_fh.write(line + "\n")
+                    if keep_lines_in_mem:
+                        out_lines.append(line)
 
     try:
         from itertools import chain
@@ -4099,7 +4132,12 @@ def search(
                 chained_r1 = _run_bx_pass_chunk(qdata, q_alpha_joint, q_alpha_pref, q_alpha_zero, q_bias, q_gpu, seed_hits_out=r1_seed_c1)
                 chained_all = _refine_bx_chunk(chained_r1, qdata, q_alpha_joint, q_bias, q_gpu_0=q_gpu, r1_seed_hits=r1_seed_c1[0] if r1_seed_c1 else None, release_runner_after=exhausted)
                 del q_gpu
-                _emit_chunk(chained_all)
+                _emit_chunk(
+                    chained_all,
+                    p1_ctx=(qdata, q_alpha_joint, q_alpha_zero, q_bias) if need_bx_extra else None,
+                    p2_ctx=_last_p2_ctx[0] if need_bx_extra else None,
+                    raw_dna_seqs=([sq for _, sq in recs] if want_a3m else None),
+                )
                 del qdata, q_alpha_joint, q_alpha_pref, q_alpha_zero, q_bias, chained_r1, chained_all
         else:
             chunk_iter = (records for records, _ in chunks)
@@ -4117,7 +4155,12 @@ def search(
                     merged_r1 = _run_bx_pass_chunk(qdata, q_alpha_joint, q_alpha_pref, q_alpha_zero, q_bias, q_gpu, seed_hits_out=r1_seed_c2)
                     merged_all = _refine_bx_chunk(merged_r1, qdata, q_alpha_joint, q_bias, q_gpu_0=q_gpu, r1_seed_hits=r1_seed_c2[0] if r1_seed_c2 else None, release_runner_after=True)
                     del q_gpu
-                    _emit_chunk(merged_all)
+                    _emit_chunk(
+                        merged_all,
+                        p1_ctx=(qdata, q_alpha_joint, q_alpha_zero, q_bias) if need_bx_extra else None,
+                        p2_ctx=_last_p2_ctx[0] if need_bx_extra else None,
+                        raw_dna_seqs=([sq for _, sq in first_recs] if want_a3m else None),
+                    )
                     del qdata, q_alpha_joint, q_alpha_pref, q_alpha_zero, q_bias, merged_r1, merged_all
                 else:
                     # Multi-block AND multi-chunk: encode queries once to $TMPDIR, iterate block-outer
@@ -4161,6 +4204,8 @@ def search(
                                     save_d["q_dp_raw_i8"] = qdata["_q_tok_p3"]["q_dp_raw_i8"]
                             cached["q", ci] = QueryColumns(td / f"q_{ci}.dat", save_d)
                             (td / f"n_{ci:06d}.json").write_text(json.dumps(qdata["q_names"]))
+                            if want_a3m:
+                                (td / f"dna_{ci:06d}.json").write_text(json.dumps([sq for _, sq in recs]))
                             chunk_nqs.append(len(recs))
                             n_chunks += 1
                             del qdata, q_alpha_joint, q_alpha_zero, q_bias, save_d
@@ -4698,16 +4743,36 @@ def search(
                         # without a single active query (or any hits at all).
                         for ci in range(n_chunks):
                             first = _load_hits("h1", ci)
+                            _dna_ci = json.loads((td / f"dna_{ci:06d}.json").read_text()) if want_a3m else None
+                            def _ld_p1(_ci=ci):
+                                _qd, _qaj, _, _qaz, _qbi = _load_chunk_npz("q", _ci)
+                                return (_qd, _qaj, _qaz, _qbi)
                             if ci in pr_meta_by_ci:
                                 ref_q_ci, loci_ci, sdigs_ci = pr_meta_by_ci.pop(ci)
                                 refined = _load_hits(hpfx, ci, pfx)
-                                _emit_chunk(_merge_terminal(first, refined, ref_q_ci,
-                                                             dict(loci_by_ai=loci_ci, self_digs_by_ai=sdigs_ci)))
+                                def _ld_p2(_ci=ci, _p=pfx):
+                                    _qd, _qaj, _, _qaz, _qbi = _load_chunk_npz(_p, _ci)
+                                    return (_qd, _qaj, _qaz, _qbi)
+                                _emit_chunk(
+                                    _merge_terminal(first, refined, ref_q_ci, dict(loci_by_ai=loci_ci, self_digs_by_ai=sdigs_ci)),
+                                    p1_ctx=(_ld_p1 if need_bx_extra else None),
+                                    p2_ctx=(_ld_p2 if need_bx_extra else None),
+                                    raw_dna_seqs=_dna_ci,
+                                )
                                 del refined
                             else:
-                                _emit_chunk(first)
+                                _emit_chunk(
+                                    first,
+                                    p1_ctx=(_ld_p1 if need_bx_extra else None),
+                                    p2_ctx=None,
+                                    raw_dna_seqs=_dna_ci,
+                                )
                             del first
     finally:
+        if a3m_writer is not None:
+            a3m_writer.close()
+            if keep_lines_in_mem:
+                out_lines.extend(a3m_writer.blocks_mem)
         if out_fh is not None and close_out:
             out_fh.close()
 

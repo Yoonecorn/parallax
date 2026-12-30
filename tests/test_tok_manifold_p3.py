@@ -17,7 +17,7 @@ from parallax.tables import BLOSUM62_NATS, MAT3DI_NATS
 
 
 def test_abi21_and_universal_token_manifold_v2_invariants():
-    assert NATIVE_ABI_VERSION == 25
+    assert NATIVE_ABI_VERSION == 26
     assert _DEFAULT_NPZ.is_file(), f"Missing {_DEFAULT_NPZ}"
     raw_d = np.load(_DEFAULT_NPZ, allow_pickle=False)
     assert "mu_self_bg" not in raw_d.files

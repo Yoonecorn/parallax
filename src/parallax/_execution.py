@@ -85,6 +85,43 @@ class _Slices:
     def view(self, dtype):
         return _Slices(tuple(p.view(dtype) for p in self.parts))
 
+    def __getitem__(self, key):
+        if isinstance(key, slice):
+            start, stop, step = key.indices(len(self))
+            if step != 1:
+                return np.asarray(self)[key]
+            if stop <= start:
+                return np.empty(0, dtype=self.dtype)
+            out_parts = []
+            pos = 0
+            for p in self.parts:
+                n = len(p)
+                lo = max(start, pos)
+                hi = min(stop, pos + n)
+                if hi > lo:
+                    out_parts.append(p[lo - pos : hi - pos])
+                pos += n
+                if pos >= stop:
+                    break
+            if len(out_parts) == 1:
+                return out_parts[0]
+            return np.concatenate(out_parts) if out_parts else np.empty(0, dtype=self.dtype)
+        if isinstance(key, (int, np.integer)):
+            idx = int(key)
+            n_tot = len(self)
+            if idx < 0:
+                idx += n_tot
+            if idx < 0 or idx >= n_tot:
+                raise IndexError(idx)
+            pos = 0
+            for p in self.parts:
+                n = len(p)
+                if idx < pos + n:
+                    return p[idx - pos]
+                pos += n
+            raise IndexError(idx)
+        return np.asarray(self)[key]
+
     def __array__(self, dtype=None, copy=None):
         if copy is False:
             raise ValueError("Cannot expose disjoint arrays without a copy")
@@ -719,9 +756,18 @@ def execution_index(index, *, device=None):
     can_slice_nc = identity and names is None and len(blocks) == 1 and isinstance(target_names(blocks[0]), NameColumn)
     if not can_slice_nc and names is None:
         names = [s for b in blocks for s in b.names]
+    has_any_titles = any(getattr(b, "_title_data", None) is not None for b in blocks)
+    titles_all = None
+    if has_any_titles:
+        titles_all = [
+            s for b in blocks
+            for s in (b._title_data if getattr(b, "_title_data", None) is not None else target_names(b))
+        ]
     moves = None if identity else _row_moves(blocks, order, ranges)
     if not identity:
         names = [names[i] for i in order]
+        if titles_all is not None:
+            titles_all = [titles_all[i] for i in order]
     if aux is not None:
         digs, masks = aux[1:]
         if not identity:
@@ -741,6 +787,7 @@ def execution_index(index, *, device=None):
             b._name_data = _slice_name_column(blocks, s, e)
         else:
             b.names = names[s:e]
+        b._title_data = titles_all[s:e] if titles_all is not None else None
         b.t_offsets = offsets[s:e+1] - offsets[s]
         b.n_targets, b.total_aa = e-s, int(b.t_offsets[-1])
         b.block_id, b.global_t_offset = i, s

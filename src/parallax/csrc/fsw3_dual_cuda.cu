@@ -5271,7 +5271,7 @@ int parallax_cuda_prefilter_unified(
         g_hist, g_nfin, g_fin_tid, g_fin_sc, d_overflow, s_b1, s_b2, cand_t, cand_s, nullptr, 0, 0);
 }
 
-int32_t parallax_native_abi_version() { return 25; }
+int32_t parallax_native_abi_version() { return 26; }
 
 } // extern "C"
 

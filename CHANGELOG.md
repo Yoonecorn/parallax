@@ -2,6 +2,15 @@
 
 Archived historical per-version benchmark tables from earlier READMEs are preserved in [docs/BENCHMARK_HISTORY.md](docs/BENCHMARK_HISTORY.md).
 
+## [1.4.3] - 2026-12-30
+
+### Workflow Contracts, Native Alignment/A3M Emission, Multi-HSP & High-Core Scaling
+- **Full BLAST+/DIAMOND/Foldseek `--outfmt 6` & streaming `--outfmt a3m` (`ABI 26` / `SEQCPU ABI 14`):** Adds `stitle`/`salltitles` (persisted in `titles.txt` with backward-compatible fallback on legacy `.pxdb`), `qcovs` (exact union coverage across HSPs), `scovhsp`, `qaln`/`qseq`, `taln`/`sseq`, `cigar`, `btop`, `gaps`, `positive`, `ppos`, uniform half-bit `score`, `qframe`, `sframe`, `n_fs`/`frameshifts`, `staxids`, and streaming `--outfmt a3m` (directory or NUL-delimited multi-A3M, keyed by query index with frameshift-register-safe locus grouping on `blastx`/`tblastx`). Alignment strings are emitted directly by the exact native C++/CUDA DP traceback kernel that scored each hit (`fsw3_trace_alignment_batch_cpp` and `TraceOne`), guaranteeing 100% column-projection invariance on all 12 standard BLAST+ columns.
+- **Unified native `--max-hsps` on `blastp` & `blastx` (structural & `--fast`):** Exposes `--max-hsps` on both `blastp` and `blastx` via Griewank-checkpointed Waterman-Eggert box-masked native C++ DP, scoring secondary HSPs through the exact same primary calibration path (`score_survivors_batch_numba` / `_rank_evidence`) with global contig-wide masking.
+- **Exact NCBI BLAST+ `frames` in `tblastn` (`0/±1..3`) & `tblastx` (`±1..3/±1..3`):** Across both GPU/structural and `--fast` modes, with exact symmetric alignment/CIGAR/BTOP mapping on bidirectional `tblastx`.
+- **Streaming `O(1)`-RAM `makedb --fast` & `>64`-core thread-invariant scaling:** Replaces in-memory list sorting in `makedb_aa_only` with two-pass byte-offset canonical sorting and 64-way (`<= 65` open FDs) recursive external radix sorting; replaces hardcoded `PB = 64` / `N_BINS = 64` with `dynamic_pow2_bins(n_threads)` and removes `n_threads` from `TripleSets` cost selection for byte-exact `1t == 128t` determinism; exposes `threads=` in the Python API via `omp_set_num_threads`.
+- **Input hygiene, read-only HPC `build-native` & zero-`numba` `tblastn --fast`:** Adds true `\x1f\x8b` magic-byte gzip detection (`.bgz`, symlinks, 1-byte FIFOs, stdin), strict FASTA/FASTQ validation (`InputFormatError` -> CLI exit code `2`), version+source-hash keyed `$XDG_CACHE_HOME/parallax/native/` auto-fallback in `build-native` (with macOS OpenMP across all three C++ libraries), `stderr` progress logging in `index()`, unified clamped `:.2f` `qcovhsp`, and a pure-NumPy `_assembly_areas_numpy` fallback for zero-`numba` `tblastn --fast`.
+
 ## [1.4.1] - 2026-12-30
 
 ### Performance & Architecture (Zero-PyTorch CUDA Engine + Exact Packet/Wave DP)

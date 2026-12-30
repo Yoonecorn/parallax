@@ -13,13 +13,15 @@ Stale binaries from older releases (mismatched `parallax_native_abi_version`) ar
 
 from __future__ import annotations
 import ctypes
+import hashlib
 import os
+import platform
 import shutil
 import subprocess
 import sys
 from pathlib import Path
 
-NATIVE_ABI_VERSION = 25
+NATIVE_ABI_VERSION = 26
 _PKG_DIR = Path(__file__).parent
 _CACHED_CPU_LIB: ctypes.CDLL | None = None
 _CACHED_CPU_PATH: Path | None = None
@@ -37,6 +39,23 @@ def check_native_abi(lib: ctypes.CDLL, expected: int = NATIVE_ABI_VERSION) -> bo
     return int(fn()) == expected
 
 
+def _csrc_cache_key() -> str:
+    """Strict (package_version, csrc_sha256, platform, arch) cache key preventing cross-release shadowing."""
+    from . import __version__
+    csrc = _PKG_DIR / "csrc"
+    h = hashlib.sha256()
+    h.update(__version__.encode("utf-8"))
+    if csrc.is_dir():
+        for p in sorted(csrc.iterdir()):
+            if p.is_file() and p.suffix in (".cpp", ".hpp", ".cu", ".cuh"):
+                h.update(p.name.encode("utf-8"))
+                h.update(p.read_bytes())
+    else:
+        h.update(b"wheel")
+    mach = (platform.machine() or "unknown").lower()
+    return f"v{__version__}_{h.hexdigest()[:12]}_{sys.platform}_{mach}"
+
+
 def candidate_cpu_lib_paths() -> list[Path]:
     names = ("libparallax_fast.dylib", "libparallax_fast.so") if sys.platform == "darwin" else ("libparallax_fast.so",)
     paths: list[Path] = []
@@ -50,6 +69,10 @@ def candidate_cpu_lib_paths() -> list[Path]:
             for p in sorted(native_dir.glob(f"libparallax_fast*{ext}")):
                 if p not in paths:
                     paths.append(p)
+    cache_dir = _native_cache_dir(create=False)
+    for nm in names:
+        if (cache_dir / nm) not in paths:
+            paths.append(cache_dir / nm)
     return paths
 
 
@@ -74,6 +97,7 @@ def load_native_cpu_lib() -> ctypes.CDLL | None:
                 and hasattr(cand, "fsw3_tok_v2_traceback_batch_cpp")
                 and hasattr(cand, "fsw3_tok_v2_trace_box_columns_batch_cpp")
                 and hasattr(cand, "compute_tok_self_bias_i8_w_cpp")
+                and hasattr(cand, "fsw3_trace_alignment_batch_cpp")
             ):
                 _CACHED_CPU_LIB = cand
                 _CACHED_CPU_PATH = p
@@ -88,6 +112,18 @@ def loaded_cpu_lib_path() -> Path | None:
     return _CACHED_CPU_PATH
 
 
+def set_native_cpu_threads(threads: int | None) -> None:
+    if threads is None or int(threads) <= 0:
+        return
+    lib = load_native_cpu_lib()
+    if lib is not None:
+        fn = getattr(lib, "parallax_cpu_set_num_threads", None)
+        if fn is not None:
+            fn.argtypes = [ctypes.c_int32]
+            fn.restype = None
+            fn(int(threads))
+
+
 def _cuda_source_tag() -> str:
     cu_src = _PKG_DIR / "csrc" / "fsw3_dual_cuda.cu"
     if not cu_src.is_file():
@@ -96,18 +132,24 @@ def _cuda_source_tag() -> str:
     return hashlib.sha256(cu_src.read_bytes()).hexdigest()[:8]
 
 
-def _native_cache_dir() -> Path:
+def _native_cache_dir(create: bool = True) -> Path:
     import tempfile
+    key = _csrc_cache_key()
     cands = []
     xdg = os.environ.get("XDG_CACHE_HOME")
     if xdg:
-        cands.append(Path(xdg) / "parallax" / "native")
+        cands.append(Path(xdg) / "parallax" / "native" / key)
     try:
-        cands.append(Path.home() / ".cache" / "parallax" / "native")
+        cands.append(Path.home() / ".cache" / "parallax" / "native" / key)
     except RuntimeError:
         pass
     uid = os.getuid() if hasattr(os, "getuid") else 0
-    cands.append(Path(tempfile.gettempdir()) / f"parallax-cache-{uid}" / "native")
+    cands.append(Path(tempfile.gettempdir()) / f"parallax-cache-{uid}" / "native" / key)
+    if not create:
+        for p in cands:
+            if p.is_dir():
+                return p
+        return cands[0]
     for p in cands:
         try:
             if p.is_dir() and os.access(p, os.W_OK):
@@ -139,12 +181,18 @@ def _find_nvcc() -> str | None:
 
 
 def candidate_cuda_lib_paths() -> list[Path]:
-    paths: list[Path] = [_PKG_DIR / "libparallax_cuda.so", _PKG_DIR / "_native" / "libparallax_cuda.so"]
+    paths: list[Path] = [
+        _PKG_DIR / "libparallax_cuda.so",
+        _PKG_DIR / "_native" / "libparallax_cuda.so",
+    ]
     native_dir = _PKG_DIR / "_native"
     if native_dir.is_dir():
         for p in sorted(native_dir.glob("libparallax_cuda*.so")):
             if p not in paths:
                 paths.append(p)
+    cache_so = _native_cache_dir(create=False) / "libparallax_cuda.so"
+    if cache_so not in paths:
+        paths.append(cache_so)
     return paths
 
 
