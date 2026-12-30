@@ -4,29 +4,25 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 &nbsp; Python 3.10+ · [Release v1.4.3](https://github.com/openevidence/parallax/releases/tag/v1.4.3) · [Changelog](CHANGELOG.md)
 
-**PARALLAX** finds remote evolutionary and structural homologs directly from protein or raw DNA sequences—including short reads and frameshifted long reads—with zero dataset-specific tuning. One default covers `blastp`, `blastx`, `tblastn`, and `tblastx` and writes standard 12-column BLAST tabular (`outfmt 6`) output, alongside a pure-CPU `--fast` mode that requires no GPU or neural runtime.
-
-https://github.com/user-attachments/assets/7d64a236-d0f8-4a0d-b248-22f9737d34d3
-
-*Two atoms of iron — 4-minute visual overview ([full 1080p60 MP4](https://github.com/openevidence/parallax/releases/download/v0.5.0/PARALLAX_explainer_1080p60.mp4)).*
+**PARALLAX** finds remote evolutionary and structural homologs directly from protein or raw DNA sequences—including short reads and frameshifted long reads—with zero dataset-specific tuning. One default covers `blastp`, `blastx`, `tblastn`, and `tblastx` with standard BLAST tabular (`--outfmt 6`) and `--outfmt a3m` output, alongside a pure-CPU `--fast` mode that needs no GPU or neural runtime.
 
 ---
 
 ## Performance at a Glance
 
-![PARALLAX Benchmark Comparison](figures/fig_parallax_benchmarks.png)
+![PARALLAX Benchmark Comparison](https://raw.githubusercontent.com/openevidence/parallax/main/figures/fig_parallax_benchmarks.png)
 
-- **Deep remote homology across proteins and DNA:** On open structural benchmarks, PARALLAX leads Foldseek-ProstT5 by more than 11 points on protein superfamily accuracy and outperforms sequence aligners by 2.9× to 6.8× on translated DNA, short reads, and frameshifted reads—while cutting reversed-sequence protein decoy hits more than twentyfold (0 and 3 vs. 64 and 86).
-- **Strict low-identity generalization:** Across six family-disjoint benchmarks restricted to at most 30% sequence identity, PARALLAX averages 0.544 superfamily AUC1 (0.709 F1) with only two decoy queries across six thousand queries.
-- **Real genome annotation:** Searching 2,317 archaeal *Sulfolobus* coding sequences against 558,661 Swiss-Prot proteins finds 1,631 annotated genes at strict significance (+218 over DIAMOND ultra-sensitive frameshift mode) in 2.0 minutes on a single GPU.
-- **Pure-CPU option (`--fast`):** Runs entirely in portable C++ with zero GPU or PyTorch import, annotates *Sulfolobus* against Swiss-Prot in seconds under 1 GB of RAM, and bridges long insertions and introns cleanly.
-- **Zero tuning knobs and calibrated nulls:** Every statistical parameter is derived analytically from sequence and structural substitution matrices (zero open empirical constants), returning zero false calls across random-sequence controls up to 1.12 million targets.
+- **Ahead of Foldseek across every mode:** On matched H100 benchmarks against Foldseek-ProstT5 at default `-s 9.5`, PARALLAX (`-n 2` default) leads by +10.5 points on SCOPe40 and +11.4 points on CATH40 with 50× fewer reversed protein decoys (3 vs. 151 at E ≤ 1e-3; 0 vs. 23 at E ≤ 1e-5), 2.3× faster cold end-to-end search from raw FASTA (6.5 s vs. 15.0 s), and 6× faster target database indexing (32–62 s vs. 196–391 s). Single-pass PARALLAX (`-n 1`: 0.680 / 0.638 in 4.0 s) still leads Foldseek `-s 9.5`, `--gpu 1` (0.589 / 0.536), ModernProst (0.593 / 0.535), and 2-pass Foldseek (0.575 / 0.534, where decoys rise to 243 and 292).
+- **Translated DNA and frameshifts:** On CATH40 5%-frameshifted DNA, PARALLAX leads `DIAMOND --ultra-sensitive -F 15` by 6.8× (0.609 vs. 0.090; 60× over default DIAMOND) and leads all sequence aligners on full-length DNA, 300-bp reads, and 150-bp reads.
+- **Strict low-identity generalization:** Across six family-disjoint benchmarks restricted to at most 30% sequence identity, PARALLAX averages 0.544 superfamily AUC1 (0.709 top-hit F1) with two decoy hits across six thousand queries.
+- **Real genome annotation:** Searching 2,317 archaeal *Sulfolobus* coding sequences against 558,661 Swiss-Prot proteins finds 1,631 annotated genes at strict significance (+218 over DIAMOND ultra-sensitive frameshift mode) in 2.0 minutes on one H100.
+- **Pure-CPU option (`--fast`):** Runs in portable C++ with zero GPU or PyTorch import, wins 6/6 open SCOPe40/CATH40 tasks over DIAMOND ultra-sensitive and MMseqs2 with zero decoys, and annotates *Sulfolobus* in seconds under 1 GB of RAM.
 
-| Benchmark | PARALLAX (GPU) | PARALLAX `--fast` (CPU) | Strongest Incumbent |
+| Benchmark | PARALLAX GPU (`-n 2`) | PARALLAX `--fast` (CPU) | Strongest Incumbent |
 |---|---:|---:|---:|
-| SCOPe40 protein (superfamily AUC1 / decoys) | **0.698** / **0** | 0.213 / 0 | Foldseek-ProstT5: 0.583 / 64 |
-| CATH40 protein (superfamily AUC1 / decoys) | **0.656** / **3** | 0.233 / 0 | Foldseek-ProstT5: 0.531 / 86 |
-| CATH40 full DNA `blastx` (superfamily AUC1) | **0.651** | 0.227 | DIAMOND `--ultra-sensitive -F 15`: 0.225 |
+| SCOPe40 protein (superfamily AUC1 / decoys) | **0.698** / **0** | 0.213 / 0 | Foldseek-ProstT5 (`-s 9.5`): 0.593 / 63 |
+| CATH40 protein (superfamily AUC1 / decoys) | **0.656** / **3** | 0.233 / 0 | Foldseek-ProstT5 (`-s 9.5`): 0.542 / 88 |
+| CATH40 full DNA `blastx` (superfamily AUC1) | **0.650** | 0.227 | DIAMOND `--ultra-sensitive -F 15`: 0.225 |
 | CATH40 300-bp short reads (superfamily AUC1) | **0.566** | 0.183 | DIAMOND `--ultra-sensitive -F 15`: 0.180 |
 | CATH40 5% frameshift DNA (superfamily AUC1) | **0.609** | 0.104 | DIAMOND `--ultra-sensitive -F 15`: 0.090 |
 | *Sulfolobus* archaeal CDS vs. Swiss-Prot (genes) | **1,631** | 1,378 | DIAMOND `--ultra-sensitive -F 15`: 1,413 |
@@ -35,7 +31,7 @@ https://github.com/user-attachments/assets/7d64a236-d0f8-4a0d-b248-22f9737d34d3
 
 ## Install & Quick Start
 
-Precompiled wheels ship portable multi-core C++ libraries and multi-architecture CUDA kernels on Linux.
+Precompiled wheels ship portable multi-core C++ libraries and Ada/Hopper CUDA kernels on Linux.
 
 ```bash
 pip install parallax-align
@@ -69,36 +65,30 @@ import parallax
 from parallax.fast_cpu import fast_search
 
 db = parallax.download_db("swissprot")
-
-# Full structural search
 hits = parallax.search("reads.fna", db, out_tsv="hits.tsv")
-
-# Fast pure-CPU search reusing the same index
 fast_search("reads.fna", db, out_tsv="hits_fast.tsv", mode="blastx")
-
-# Select expressed or marker proteins directly from a .pbx atlas (zero extra dependencies)
 parallax.select_fasta_from_pbx("dataset.pbx", "proteome.faa", "markers.faa")
 ```
 
-You can also pass a local `.pbx` file or URL straight to the CLI with `-q dataset.pbx` or `--pbx dataset.pbx` to search expressed or cluster-marker genes without writing intermediate scripts.
+You can also pass a `.pbx` file or URL directly to the CLI with `-q dataset.pbx` or `--pbx dataset.pbx`.
 
 ---
 
 ## How It Works
 
-In default mode, PARALLAX uses a frozen ProstT5 encoder to predict per-residue structural alphabets, confidence scores, and sequence profiles, storing them in compact memory-mapped database blocks. During search, fast structural and sequence prefilters feed a frameshift-aware dynamic programming aligner that scores both amino-acid evolution and structural geometry jointly, refines hits through a second iterative pass over aligned footprints, and calibrates every E-value against sequence composition and reversed-target controls. Passing `--fast` switches to a pure-C++ BLOSUM62 spaced-seed and banded frameshift aligner calibrated with leave-target-out background evidence.
+In default mode, PARALLAX uses the frozen [Rostlab/ProstT5](https://huggingface.co/Rostlab/ProstT5) encoder (Heinzinger et al., *NAR Genomics and Bioinformatics* 2024; MIT License — see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)) to predict per-residue 3Di structural alphabets, confidence scores, and sequence profiles, storing them in memory-mapped database blocks. Fast structural and sequence prefilters feed a frameshift-aware dynamic programming aligner that scores amino-acid evolution and structural geometry jointly, refines hits through a second pass (`-n 2` default; `-n 1` for single-pass speed), and calibrates every E-value against sequence composition and reversed-target controls. Passing `--fast` switches to a pure-C++ BLOSUM62 spaced-seed and banded frameshift aligner.
 
 ## Tradeoffs & Scope
 
-- **Default GPU mode vs. `--fast` CPU mode:** On Ada/Hopper (`sm_89`/`sm_90`) Linux GPUs, default two-pass structural mode runs natively via `libcuda` with zero PyTorch import, using 2.0–2.8 GiB of GPU memory and finishing 10,000 proteins against 558,661 Swiss-Prot targets in 1.7 minutes and 2,317 *Sulfolobus* coding sequences in 2.0 minutes on a single H100 (falling back automatically to the PyTorch CUDA/CPU backend on older CUDA GPUs and CPU). When CPU-only execution or sub-1 GB RAM matters most, `--fast` finishes the same searches in portable C++ under 1 GB of RAM.
+- **Runtime & memory:** On Ada/Hopper (`sm_89`/`sm_90`) Linux GPUs, default structural mode runs natively via `libcuda` with zero PyTorch imported at runtime, using 2.1 GiB GPU VRAM (3.1 GiB total Host+VRAM) on SCOPe40/CATH40 proteins, 2.5 GiB VRAM (6.7 GiB total) for 10,000 proteins vs. 558,661 Swiss-Prot targets in 99 s (`-n 2`, `-e 10`, `-k 500`), and 2.7 GiB VRAM (7.9 GiB total) for 2,317 *Sulfolobus* CDS in 122 s on one H100. Older CUDA GPUs (`sm_75`/`sm_80`/`sm_86`) and CPU default mode automatically fall back to PyTorch.
 - **Pretrained encoder overlap:** ProstT5 was pretrained on UniRef50 and AlphaFoldDB, the same open structural corpus used by Foldseek-ProstT5.
 - **Platform notes:** `--fast` uses OpenMP multi-threading on Linux and runs single-threaded on macOS; DNA windows over 12 kb tile with 3 kb overlap.
 
-## History, Citation & License
+## Reproduce, History, Citation & License
 
-- Reproduce open benchmarks & null controls: `python3 benchmarks/reproduce.py --quick` (offline) or `python3 benchmarks/reproduce.py --all --data-dir ./data`
-- Full release notes: [CHANGELOG.md](CHANGELOG.md) (archived per-version benchmark tables in [docs/BENCHMARK_HISTORY.md](docs/BENCHMARK_HISTORY.md)).
-- Released under the [MIT License](LICENSE).
+- Reproduce open benchmarks and controls: `python3 benchmarks/reproduce.py --mode quick --fast` (offline, ~15 s) or `python3 benchmarks/reproduce.py --mode public --data-dir ./parallax_public_data` (downloads official SCOPe40 2.08 + CATH40 S40 and benchmarks installed Foldseek/DIAMOND/MMseqs2).
+- Release notes and historical tables: [CHANGELOG.md](CHANGELOG.md), [docs/BENCHMARK_HISTORY.md](docs/BENCHMARK_HISTORY.md), [docs/PREBUILT_INDEX_PLAN.md](docs/PREBUILT_INDEX_PLAN.md).
+- Released under the [MIT License](LICENSE); third-party model licenses in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
 ```bibtex
 @software{tarashansky2026parallax,
