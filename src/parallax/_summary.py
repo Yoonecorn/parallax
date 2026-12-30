@@ -1,9 +1,9 @@
 """Collect independent row identities and global posting frequencies in one transfer."""
 from __future__ import annotations
+from ._device import backend, fetch as to_host, send as to_device
 
 import ctypes
 import numpy as np
-import torch
 
 from . import _host_arrays, _stream
 from .dp import _CUDA_LIB, _get_cuda_l2_sm
@@ -19,13 +19,14 @@ if _keys is not None:
 def _collect(blocks, n, params, device, ranges, capacity):
     wm, nm, w3, n3, max_df = params
     widths = (nm,) * 4 + (n3,) * 2
-    stream = torch.cuda.current_stream().cuda_stream
-    budget = _get_cuda_l2_sm(torch.cuda.current_device())[0]
-    m11 = torch.tensor(AA_TO_M11, device=device, dtype=torch.uint8)
+    xp = backend(device)
+    stream = xp.cuda.current_stream().cuda_stream
+    budget = _get_cuda_l2_sm(xp.cuda.current_device())[0]
+    m11 = to_device(np.ascontiguousarray(AA_TO_M11, np.uint8), device)
     # Each individual count fits int32 because one key can occur at most
     # once per position in that table. The cross-slab sum needs int64.
-    totals = [torch.zeros(k, dtype=torch.int64, device=device) for k in widths]
-    scratch = torch.empty(max(widths), dtype=torch.int32, device=device)
+    totals = [xp.zeros(k, dtype=xp.int64, device=device) for k in widths]
+    scratch = xp.empty(max(widths), dtype=xp.int32, device=device)
     writer = np.empty(n, dtype='>u8')
     left, right = (np.empty(n, dtype=np.uint64) for _ in range(2))
     for b in blocks:
@@ -34,15 +35,15 @@ def _collect(blocks, n, params, device, ranges, capacity):
             na, nr = y - x, hi - lo
             if max(na, nr) >= (1 << 31):
                 return None
-            offs = torch.from_numpy(b.t_offsets[lo:hi + 1] - x).to(device)
+            offs = to_device(b.t_offsets[lo:hi + 1] - x, device)
             aa = _stream.upload(b.t_aa[x:y], device, budget)
             state = _stream.upload(b.t_3di[x:y], device, budget)
-            dev_keys = torch.empty((3, nr), dtype=torch.int64, device=device)
+            dev_keys = xp.empty((3, nr), dtype=xp.int64, device=device)
             rc = _keys(nr, offs.data_ptr(), aa.data_ptr(), dev_keys.data_ptr(), stream)
             if rc:
                 raise RuntimeError(f'CUDA row identification failed with error {rc}')
             bits = min(31, (((1 << 32) - na) // nr).bit_length() - 1)
-            pages = torch.empty((nr + (na >> bits), 4), device=device, dtype=torch.int32)
+            pages = xp.empty((nr + (na >> bits), 4), device=device, dtype=xp.int32)
             for k, counter in enumerate(totals):
                 freq = scratch[:widths[k]].zero_()
                 rc = _CUDA_LIB.parallax_cuda_build_seed_table_paged(
@@ -51,13 +52,13 @@ def _collect(blocks, n, params, device, ranges, capacity):
                 if rc:
                     raise RuntimeError(f'CUDA posting count failed with error {rc}')
                 counter.add_(freq)
-            keys = dev_keys.cpu().numpy().view(np.uint64)
+            keys = to_host(dev_keys).view(np.uint64)
             first = int(b.global_t_offset) + lo
             sl = slice(first, first + nr)
             writer[sl] = keys[0].view('>u8')
             left[sl], right[sl] = keys[1:]
             del aa, state, dev_keys, pages, offs
-    masks = tuple(total.to(torch.int64).cpu().numpy() for total in totals)
+    masks = tuple(to_host(total).astype(np.int64, copy=False) for total in totals)
     return writer, (left, right), masks
 
 
@@ -71,12 +72,13 @@ def summarize(index, device, ranges, capacity):
                for a, dt in ((b.t_offsets, np.int64), (b.t_aa, np.uint8), (b.t_3di, np.uint8))):
             return None
     params = choose_block_seed_params(index.total_aa)
-    with torch.cuda.device(device):
+    xp = backend(device)
+    with xp.cuda.device(device):
         try:
             return _collect(index.blocks, index.n_targets, params, device, ranges, capacity)
-        except torch.cuda.OutOfMemoryError:
+        except xp.cuda.OutOfMemoryError:
             pass
-        torch.cuda.empty_cache()
+        xp.cuda.empty_cache()
     return None
 
 

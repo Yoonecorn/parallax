@@ -1,4 +1,6 @@
 """Disjoint target chunks on identical CUDA replicas, with one canonical writer."""
+from __future__ import annotations
+from ._device import select
 from concurrent.futures import ProcessPoolExecutor
 from contextlib import contextmanager, ExitStack
 import multiprocessing
@@ -6,8 +8,8 @@ import multiprocessing
 
 def _load(device, model_dir, chunk):
     global _model
-    import torch
-    torch.cuda.set_device(device)
+    xp = select(device)
+    xp.cuda.set_device(device)
     from . import _index_reuse, engine
     _model = engine.ParallaxModels(model_dir, device="cuda", quiet=True)
     return _index_reuse.recipe(_model, chunk, engine._sha256_file, (True, True), True)

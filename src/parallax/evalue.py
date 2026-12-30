@@ -5,6 +5,7 @@
 """
 
 from __future__ import annotations
+from ._device import backend, driver, fetch as to_host, send as to_device
 import ctypes as _ctypes
 import math
 from pathlib import Path as _Path
@@ -1657,7 +1658,6 @@ def compute_evo_prescreen_lam_need(
 def _screen_on_device(q_gpu, t_gpu, uq, targets, inverse, need, grid, rvq, b62, bg, protein):
     """Two checkpoints, same libm tables and order of operations as the C++ screen."""
     import ctypes as ct
-    import torch
     from .dp import _CUDA_LIB
     fn = getattr(_CUDA_LIB, 'parallax_cuda_evo_screen', None)
     if fn is None:
@@ -1678,25 +1678,26 @@ def _screen_on_device(q_gpu, t_gpu, uq, targets, inverse, need, grid, rvq, b62, 
         er = [host_exp(lambdas * tile) for tile in rvq]
     else:
         er = [np.empty(1, dtype=np.float64)] * 4
-    with torch.cuda.device(dev):
+    xp = backend(dev)
+    with xp.cuda.device(dev):
         def send(x):
-            return torch.from_numpy(np.ascontiguousarray(x)).to(dev)
+            return to_device(np.ascontiguousarray(x), dev)
         args = [send(inv_q), send(inverse), send(uq_idx), send(uq_off), send(uq_len),
                 q_gpu['s_offsets'], q_gpu['q_aa'], send(targets), t_gpu['t_offsets'], t_gpu['t_aa'],
                 t_gpu.get('t_3di'), t_gpu.get('t_rvq')]
         tables = [send(x) for x in (eb, *er, bg_mgf, bg, grid + 1e-4, need)]
-        pi = torch.empty((len(uq_idx),20), dtype=torch.float64, device=dev)
-        ok = torch.empty(len(uq_idx), dtype=torch.uint8, device=dev)
-        et = torch.empty((len(targets),len(grid),20), dtype=torch.float64, device=dev)
-        keep = torch.empty(len(need), dtype=torch.bool, device=dev)
+        pi = xp.empty((len(uq_idx),20), dtype=xp.float64, device=dev)
+        ok = xp.empty(len(uq_idx), dtype=xp.uint8, device=dev)
+        et = xp.empty((len(targets),len(grid),20), dtype=xp.float64, device=dev)
+        keep = xp.empty(len(need), dtype=xp.bool, device=dev)
         rc = fn(len(need), len(uq_idx), len(targets), len(grid),
                 *(v.data_ptr() if v is not None else 0 for v in args), int(rvq is not None),
                 *(v.data_ptr() for v in tables), 1.0001, int(protein),
                 pi.data_ptr(), ok.data_ptr(), et.data_ptr(), keep.data_ptr(),
-                torch.cuda.current_stream(dev).cuda_stream)
+                xp.cuda.current_stream(dev).cuda_stream)
         if rc:
             raise RuntimeError(f"CUDA moment screen failed with error {rc}")
-        return keep.cpu().numpy()
+        return to_host(keep)
 
 
 def prescreen_evo_mgf_survivors(
@@ -1729,7 +1730,7 @@ def prescreen_evo_mgf_survivors(
     rcb32 = np.ascontiguousarray(rvq_cb, dtype=np.float32) if has_rvq else np.zeros((1, 16, 20), dtype=np.float32)
     ck = np.ascontiguousarray(np.array([_LAM_GRID_EVO[24], _LAM_GRID_EVO[30]], dtype=np.float64))
     if q_gpu is not None and t_gpu is not None:
-        import torch
+        xp = backend(t_gpu['t_aa'].device)
         try:
             gpu = _screen_on_device(
                 q_gpu, t_gpu, (uq_idx, uq_off, uq_len, inv_q64), uniq_t64, inv_t64, ln64,
@@ -1737,7 +1738,7 @@ def prescreen_evo_mgf_survivors(
             )
             if gpu is not None:
                 return gpu
-        except torch.cuda.OutOfMemoryError:
+        except xp.cuda.OutOfMemoryError:
             pass  # The original host checkpoint test has the same inputs.
     surv = np.ones(P, dtype=np.uint8)
     t38 = (t_3di_flat if (t_3di_flat is not None and t_3di_flat.dtype == np.uint8 and t_3di_flat.flags.c_contiguous)
@@ -2122,7 +2123,11 @@ def _mgf_stencil(grid, reference, q_gpu, t_gpu, codebook, b62, bg, al=0., m3=Non
     bound *= 1. - al
     if joint:
         bound = max(bound, al * max(np.max(np.abs(m3)), 128. / PROF_3DI_SCALE))
-        if not len(q_gpu['q_bias']) or not (float(q_gpu['q_bias'].amin()) >= 0.):
+        bias = q_gpu['q_bias']
+        xp = backend(bias.device)
+        nonnegative = (xp.all_nonnegative(bias) if xp.cuda is driver else
+                       len(bias) and float(bias.amin()) >= 0.)
+        if not nonnegative:
             return grid, 0.
     # Two target sums and at most one query sum enter the product. Use
     # the entire packed lengths as upper bounds, plus the substitution
@@ -2181,18 +2186,18 @@ class _MomentPairs:
         self.offsets, self.order, self.iq, self.it, self.output = offsets, order, iq, it, output
 
     def __iter__(self):
-        import torch
+        xp = backend(self.dev)
         for lo, (a,b) in enumerate(zip(self.offsets[:-1], self.offsets[1:])):
             t0 = lo * self.width
             targets = self.targets[t0:t0+self.width]
-            ut = torch.from_numpy(np.ascontiguousarray(targets, dtype=np.int64)).to(self.dev)
+            ut = to_device(np.ascontiguousarray(targets, dtype=np.int64), self.dev)
             if isinstance(self.output, np.ndarray):
                 pick = self.order[a:b]
-                iq = torch.from_numpy(self.iq[pick]).to(self.dev)
-                it = torch.from_numpy(self.it[pick] - t0).to(self.dev)
-                dest = torch.empty(len(pick), dtype=torch.float32, device=self.dev)
+                iq = to_device(self.iq[pick], self.dev)
+                it = to_device(self.it[pick] - t0, self.dev)
+                dest = xp.empty(len(pick), dtype=xp.float32, device=self.dev)
                 yield t0, ut, iq, it, dest
-                self.output[pick] = dest.cpu().numpy()
+                self.output[pick] = to_host(dest)
             else:
                 yield t0, ut, self.iq[a:b], self.it[a:b], self.output[a:b]
 
@@ -2231,17 +2236,17 @@ def _device_moment_pairs(dev, width, q, t, off, length, bits):
 
 
 def _moment_pairs(dev, width, q, t, off, length):
-    import torch
     fields = (q, off, length)
     bits = tuple(int(x.max()).bit_length() for x in fields)
     # The sort and unique scans use input, output, indices and a temporary
     # frame for each key. Leave space for the moment tensors on this device.
-    free, _ = torch.cuda.mem_get_info(dev)
-    if (sum(bits) <= 63 and all(x.min() >= 0 for x in fields)
+    xp = backend(dev)
+    free, _ = xp.cuda.mem_get_info(dev)
+    if (xp.cuda is not driver and sum(bits) <= 63 and all(x.min() >= 0 for x in fields)
             and len(q) * 8 * np.dtype('i8').itemsize <= free // 2):
         try:
             return _device_moment_pairs(dev, width, q, t, off, length, bits[1:])
-        except torch.cuda.OutOfMemoryError:
+        except xp.cuda.OutOfMemoryError:
             pass
     from ._host_arrays import fast_unique_int32_inverse
     uq, uo, ul, iq = _unique_query_windows(q, off, length)
@@ -2260,7 +2265,6 @@ def _evo_mgf_batch(
     P = int(pair_q_idx.shape[0])
     if P == 0:
         return np.empty(0, dtype=np.float32)
-    import torch
     dev = t_gpu["t_aa"].device
     bg64 = np.ascontiguousarray(aa_bg, dtype=np.float64)
     b62_f64 = np.ascontiguousarray(b62, dtype=np.float64)
@@ -2279,30 +2283,31 @@ def _evo_mgf_batch(
     G = len(grid)
     Eb = np.exp(np.minimum(25.0, grid[:, None, None] * b62_f64[None, :, :]))  # (G, 20_ta, 20_a)
     bg_mgf = np.einsum("b,gba->ga", bg64, Eb)
-    with torch.cuda.device(dev):
-        stream = torch.cuda.current_stream(dev).cuda_stream
-        Eb_d = torch.from_numpy(np.ascontiguousarray(Eb)).to(dev)
-        bg_mgf_d = torch.from_numpy(np.ascontiguousarray(bg_mgf)).to(dev)
-        aa_bg_d = torch.from_numpy(bg64).to(dev)
-        grid_d = torch.from_numpy(grid).to(dev)
+    xp = backend(dev)
+    with xp.cuda.device(dev):
+        stream = xp.cuda.current_stream(dev).cuda_stream
+        Eb_d = to_device(np.ascontiguousarray(Eb), dev)
+        bg_mgf_d = to_device(np.ascontiguousarray(bg_mgf), dev)
+        aa_bg_d = to_device(bg64, dev)
+        grid_d = to_device(grid, dev)
         if has_rvq:
             rcb = np.asarray(rvq_cb, dtype=np.float64)
             _l_tc = (_ACTIVE_MGF_RVQ_LUT.astype(np.float64)[:, None] * grid[None, :])[:, :, None, None]
-            Er = [torch.from_numpy(np.ascontiguousarray(np.exp(_l_tc * rcb[c][None, None, :, :]))).to(dev) for c in range(4)]
+            Er = [to_device(np.ascontiguousarray(np.exp(_l_tc * rcb[c][None, None, :, :])), dev) for c in range(4)]
         else:
-            Er = [torch.empty(1, dtype=torch.float64, device=dev) for _ in range(4)]
+            Er = [xp.empty(1, dtype=xp.float64, device=dev) for _ in range(4)]
 
         layout = _moment_pairs(dev, 16384, pair_q_idx, pair_t_idx, pair_q_off, pair_q_len)
         uq_idx, uq_off, uq_len = layout.windows
         UQ = len(uq_idx)
-        uq_idx_d = torch.from_numpy(uq_idx).to(dev)
-        uq_off_d = torch.from_numpy(uq_off).to(dev)
-        uq_len_d = torch.from_numpy(uq_len).to(dev)
-        PI_Q_d = torch.empty((UQ, 20), dtype=torch.float64, device=dev)
-        Q_OK_d = torch.empty(UQ, dtype=torch.uint8, device=dev)
+        uq_idx_d = to_device(uq_idx, dev)
+        uq_off_d = to_device(uq_off, dev)
+        uq_len_d = to_device(uq_len, dev)
+        PI_Q_d = xp.empty((UQ, 20), dtype=xp.float64, device=dev)
+        Q_OK_d = xp.empty(UQ, dtype=xp.uint8, device=dev)
 
         for t0, ut_d, iq_d, it_d, out_d in layout:
-            E_T_d = torch.empty((len(ut_d), G, 20), dtype=torch.float64, device=dev)
+            E_T_d = xp.empty((len(ut_d), G, 20), dtype=xp.float64, device=dev)
             rc = launch(
                 len(out_d), UQ, len(ut_d), G, iq_d.data_ptr(), it_d.data_ptr(),
                 uq_idx_d.data_ptr(), uq_off_d.data_ptr(), uq_len_d.data_ptr(),
@@ -2336,8 +2341,8 @@ def solve_joint_product_mgf_ya_cuda(
         P_tot = len(pair_q_idx)
         if P_tot == 0:
             return np.empty(0, dtype=np.float32)
-        import torch
         dev = t_gpu["t_aa"].device
+        xp = backend(dev)
         toff64 = np.asarray(t_offsets_cpu, dtype=np.int64)
         pt_all64 = np.asarray(pair_t_idx, dtype=np.int64)
         tlens_all = np.maximum(0, toff64[pt_all64 + 1] - toff64[pt_all64])
@@ -2356,7 +2361,8 @@ def solve_joint_product_mgf_ya_cuda(
             bt = int(pt_w.max()).bit_length()
             bo = int(pto_w.max()).bit_length()
             bl = int(ptl_w.max()).bit_length()
-            if bt + bo + bl <= 63 and pt_w.min() >= 0 and pto_w.min() >= 0 and ptl_w.min() >= 0:
+            if xp.cuda is not driver and bt + bo + bl <= 63 and pt_w.min() >= 0 and pto_w.min() >= 0 and ptl_w.min() >= 0:
+                import torch
                 tk_g = torch.as_tensor(np.ascontiguousarray(pt_w), dtype=torch.int64, device=dev)
                 tk_g = (tk_g << bo) | torch.as_tensor(np.ascontiguousarray(pto_w), dtype=torch.int64, device=dev)
                 tk_g = (tk_g << bl) | torch.as_tensor(np.ascontiguousarray(ptl_w), dtype=torch.int64, device=dev)
@@ -2398,7 +2404,6 @@ def _joint_mgf_batch(
     P = int(pair_q_idx.shape[0])
     if P == 0:
         return np.empty(0, dtype=np.float32)
-    import torch
     dev = t_gpu["t_aa"].device
     al = float(CALIBRATED_W_3DI_MAX if w_3di is None else w_3di)
     om = 1.0 - al
@@ -2427,7 +2432,8 @@ def _joint_mgf_batch(
     Eqprof = np.exp((al * grid)[:, None] * (np.arange(-128, 128, dtype=np.float64)[None, :] / PROF_3DI_SCALE))
     Etb = np.exp(np.clip(-0.5 * (al * grid)[:, None] * (np.arange(256, dtype=np.float64)[None, :] * 0.02), -25.0, 25.0))
 
-    with torch.cuda.device(dev):
+    xp = backend(dev)
+    with xp.cuda.device(dev):
         layout = _moment_pairs(dev, 8192, pair_q_idx, pair_t_idx, pair_q_off, pair_q_len)
     uq_idx, uq_off, uq_len = layout.windows
     UQ = len(uq_idx)
@@ -2445,35 +2451,36 @@ def _joint_mgf_batch(
     max_n = int(min(int(q_nres.max()) if UQ else 1, int(t_lens_all.max()) if UT_all else 1))
     kmax = max(1, int(4.0 * ((max(1, max_n) / 100.0) ** (2.0 / 9.0))))
 
-    with torch.cuda.device(dev):
-        stream = torch.cuda.current_stream(dev).cuda_stream
-        Eb_d = torch.from_numpy(np.ascontiguousarray(Eb)).to(dev)
-        Em3_d = torch.from_numpy(np.ascontiguousarray(Em3)).to(dev)
-        Eqprof_d = torch.from_numpy(np.ascontiguousarray(Eqprof)).to(dev)
-        Etb_d = torch.from_numpy(np.ascontiguousarray(Etb)).to(dev)
-        bg_aa_d = torch.from_numpy(np.ascontiguousarray(bg_aa)).to(dev)
-        bg_3_d = torch.from_numpy(np.ascontiguousarray(bg_3)).to(dev)
-        aa_bg_d = torch.from_numpy(bg64).to(dev)
-        bg3_d = torch.from_numpy(bg3).to(dev)
-        grid_d = torch.from_numpy(grid).to(dev)
+    with xp.cuda.device(dev):
+        xp.cuda.empty_cache()
+        stream = xp.cuda.current_stream(dev).cuda_stream
+        Eb_d = to_device(np.ascontiguousarray(Eb), dev)
+        Em3_d = to_device(np.ascontiguousarray(Em3), dev)
+        Eqprof_d = to_device(np.ascontiguousarray(Eqprof), dev)
+        Etb_d = to_device(np.ascontiguousarray(Etb), dev)
+        bg_aa_d = to_device(np.ascontiguousarray(bg_aa), dev)
+        bg_3_d = to_device(np.ascontiguousarray(bg_3), dev)
+        aa_bg_d = to_device(bg64, dev)
+        bg3_d = to_device(bg3, dev)
+        grid_d = to_device(grid, dev)
         if has_rvq:
             rcb = np.asarray(rvq_cb, dtype=np.float64)
             _l_tc = (_ACTIVE_MGF_RVQ_LUT.astype(np.float64)[:, None] * (om * grid)[None, :])[:, :, None, None]
-            Er = [torch.from_numpy(np.ascontiguousarray(np.exp(_l_tc * rcb[c][None, None, :, :]))).to(dev) for c in range(4)]
+            Er = [to_device(np.ascontiguousarray(np.exp(_l_tc * rcb[c][None, None, :, :])), dev) for c in range(4)]
         else:
-            Er = [torch.empty(1, dtype=torch.float64, device=dev) for _ in range(4)]
+            Er = [xp.empty(1, dtype=xp.float64, device=dev) for _ in range(4)]
 
-        uq_idx_d = torch.from_numpy(uq_idx).to(dev)
-        uq_off_d = torch.from_numpy(uq_off).to(dev)
-        uq_len_d = torch.from_numpy(uq_len).to(dev)
-        q_starts_d = torch.from_numpy(q_starts).to(dev)
-        q_nres_d = torch.from_numpy(q_nres).to(dev)
-        PI_Q_d = torch.empty((UQ, 20), dtype=torch.float64, device=dev)
-        E_Q3_d = torch.empty((UQ, G, 20), dtype=torch.float64, device=dev)
-        Q_OK_d = torch.empty(UQ, dtype=torch.uint8, device=dev)
-        RQ_d = torch.empty((UQ, kmax), dtype=torch.float64, device=dev)
+        uq_idx_d = to_device(uq_idx, dev)
+        uq_off_d = to_device(uq_off, dev)
+        uq_len_d = to_device(uq_len, dev)
+        q_starts_d = to_device(q_starts, dev)
+        q_nres_d = to_device(q_nres, dev)
+        PI_Q_d = xp.empty((UQ, 20), dtype=xp.float64, device=dev)
+        E_Q3_d = xp.empty((UQ, G, 20), dtype=xp.float64, device=dev)
+        Q_OK_d = xp.empty(UQ, dtype=xp.uint8, device=dev)
+        RQ_d = xp.empty((UQ, kmax), dtype=xp.float64, device=dev)
 
-        q_lens_3di_d = uq_len_d.clone()
+        q_lens_3di_d = xp.empty_like(uq_len_d).copy_(uq_len_d)
         rc = _CUDA_JNT_Q_FN(
             UQ, G, uq_idx_d.data_ptr(), uq_off_d.data_ptr(), uq_len_d.data_ptr(),
             q_gpu["s_offsets"].data_ptr(), q_gpu["q_aa"].data_ptr(), q_gpu["q_3di"].data_ptr(),
@@ -2490,12 +2497,12 @@ def _joint_mgf_batch(
 
         for t0, ut_d, iq_d, it_d, out_d in layout:
             t1 = t0 + len(ut_d)
-            ts_d = torch.from_numpy(np.ascontiguousarray(t_starts_all[t0:t1], dtype=np.int64)).to(dev)
-            tl_d = torch.from_numpy(np.ascontiguousarray(t_lens_all[t0:t1], dtype=np.int32)).to(dev)
-            E_Ta_d = torch.empty((t1 - t0, G, 20), dtype=torch.float64, device=dev)
-            P_T3_d = torch.empty((t1 - t0, G, 20), dtype=torch.float64, device=dev)
-            RT_d = torch.empty((t1 - t0, kmax), dtype=torch.float64, device=dev)
-            tmp_y3_d = torch.empty(len(out_d), dtype=torch.float32, device=dev)
+            ts_d = to_device(np.ascontiguousarray(t_starts_all[t0:t1], dtype=np.int64), dev)
+            tl_d = to_device(np.ascontiguousarray(t_lens_all[t0:t1], dtype=np.int32), dev)
+            E_Ta_d = xp.empty((t1 - t0, G, 20), dtype=xp.float64, device=dev)
+            P_T3_d = xp.empty((t1 - t0, G, 20), dtype=xp.float64, device=dev)
+            RT_d = xp.empty((t1 - t0, kmax), dtype=xp.float64, device=dev)
+            tmp_y3_d = xp.empty(len(out_d), dtype=xp.float32, device=dev)
             rc = launch(
                 len(out_d), t1 - t0, G, int(kmax), iq_d.data_ptr(), it_d.data_ptr(),
                 PI_Q_d.data_ptr(), E_Q3_d.data_ptr(), Q_OK_d.data_ptr(),

@@ -17,7 +17,6 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import numpy as np
-import torch
 
 from ._canonical_index import _aa_bytes_from_str, _aa_digest_bytes
 from .quantize import PQ_K, pq_m_for_dim
@@ -44,6 +43,7 @@ def _env_falsy(name: str) -> bool:
 
 def _fp32_precision_state():
     """Read PyTorch fp32/TF32 precision settings safely across PyTorch 2.x API versions."""
+    import torch
     global_fp32 = getattr(torch.backends, "fp32_precision", None)
     matmul_fp32 = getattr(torch.backends.cuda.matmul, "fp32_precision", None)
     cudnn_fp32 = getattr(torch.backends.cudnn, "fp32_precision", None)
@@ -94,6 +94,31 @@ def recipe(models, chunk, digest, fixed, owned):
     packed = enc_path == "triton_varlen"
     code = ("engine", "quantize", "_index_reuse", "_index_cards", "_assignment", "_lt", "_tok_manifold", "tables", "_layers", "_host_arrays",
             "dp", "_canonical_index", "_relative", "esm3di")
+    if enc_path == 'native_bf16':
+        from ._cuda_runtime import IMAGE, get_device_properties, resolve_image
+        try:
+            p = get_device_properties(models.device)
+            code += ('_native_encoder', '_weights', '_cuda_runtime', '_cuda_driver', '_cuda_arrays', '_device')
+            fields = (models.model_sha256, checkpoint, int(chunk), fixed, bool(owned), str(models.device),
+                      type(runner).__module__, type(runner).__qualname__, enc_path, np.__version__,
+                      tuple(digest(Path(__file__).with_name(name+'.py')) for name in code),
+                      tuple(digest(Path(lib._name)) if lib else None for lib in (_host_arrays.lib, dp._CUDA_LIB)),
+                      digest(resolve_image() or IMAGE), p.major, p.minor, p.name, p.driver, p.multi_processor_count,
+                      digest(runner.token_file), digest(models.model_dir/'config.json'))
+            t5 = models.model_dir/'t5_config.json'
+            fields += (digest(t5) if t5.is_file() else None,)
+            tm = getattr(models,'tok_manifold',None)
+            fields += (digest(Path(tm.npz_path)) if tm is not None and tm.supports_runner(runner) else None,)
+            fmm = getattr(models,'fold_manifold_mid',None)
+            fields += (digest(Path(fmm.npz_path)) if fmm is not None and getattr(fmm, 'npz_path', None) else None,)
+            h = hashlib.sha256(json.dumps(fields).encode())
+            for a in (models.aa_bg, models.b62_probs, models.rvq_cb):
+                h.update(str((a.shape, a.dtype)).encode())
+                h.update(a.tobytes())
+            return h.digest(), bool(checkpoint and owned and all(fixed))
+        except (AttributeError, OSError, RuntimeError):
+            return None, False
+    import torch
     fp_state = _fp32_precision_state()
     try:
         binaries = (_host_arrays.lib, dp._CUDA_LIB)

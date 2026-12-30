@@ -62,7 +62,7 @@ static constexpr float TCONF_SQRT_LUT[8] = {
 
 extern "C" {
 
-int32_t parallax_native_abi_version() { return 24; }
+int32_t parallax_native_abi_version() { return 25; }
 static float g_cpu_rvq_conf[8] = {1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
 static int32_t g_cpu_rvq_conf_q8[8] = {256, 256, 256, 256, 256, 256, 256, 256};
 
@@ -3527,7 +3527,7 @@ void parallax_mol_damp_and_sym_pp_cpp(
                                 const float v = (float)zi[d] * sc24;
                                 zo[d] = (int8_t)(int)std::nearbyintf(std::min(127.0f, std::max(-127.0f, std::isfinite(v) ? v : 0.0f)));
                             }
-                        } else {
+                        } else if (zo != zi) {
                             std::memcpy(zo, zi, 64);
                         }
                     }

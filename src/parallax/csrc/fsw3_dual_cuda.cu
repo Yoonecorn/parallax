@@ -1,5 +1,6 @@
 #include <type_traits>
 #include <cub/block/block_radix_sort.cuh>
+#include <cub/block/block_scan.cuh>
 #include <cmath>
 #if defined(__has_include)
 #if __has_include(<cuda_bf16.h>)
@@ -95,7 +96,7 @@ __global__ void __launch_bounds__(256) profile_packets_kernel(
     const float* __restrict__ centroid, const float* __restrict__ exponential,
     float* __restrict__ table
 ) {
-    static_assert(V==4 || V==6);
+    static_assert(V==4 || V==6 || V==8);
     __shared__ float query[V][20];
     const int v=threadIdx.x;
     const int64_t first=int64_t(blockIdx.x)*V;
@@ -114,7 +115,11 @@ __global__ void __launch_bounds__(256) profile_packets_kernel(
     #pragma unroll
     for(int i=0;i<V;++i)sums[i]=logf(fmaxf(1e-6f,sums[i]));
     float *out=table+first*256;
-    reinterpret_cast<float4*>(out)[v]=make_float4(sums[0],sums[1],sums[2],sums[3]);
+    if constexpr(V==8){
+        auto sector=reinterpret_cast<float4*>(out)+2*v;
+        sector[0]=make_float4(sums[0],sums[1],sums[2],sums[3]);
+        sector[1]=make_float4(sums[4],sums[5],sums[6],sums[7]);
+    }else reinterpret_cast<float4*>(out)[v]=make_float4(sums[0],sums[1],sums[2],sums[3]);
     if constexpr(V==6)reinterpret_cast<float2*>(out+4*256)[v]=make_float2(sums[4],sums[5]);
 }
 
@@ -311,6 +316,673 @@ __device__ __forceinline__ float local_max3(float d,float i,float e) {
     return fmaxf(fmaxf(d,i),fmaxf(e,0.f));
 #endif
 }
+// Two matrix products share one wavefront. Signed 8-bit inputs give a
+// worst-case absolute sum <= 64*128^2 < 2^24; the integer MMA, integer
+// accumulators and final conversion to float are all lossless. The
+// covariance uses 20 bytes plus twelve exact zeros, never an inferred
+// score or a truncation. All float additions retain their original order.
+namespace packet {
+__device__ __forceinline__ int4 gram_step(int4 previous,int4 a,int q0,int q1) {
+#if __CUDA_ARCH__ >= 800
+    int4 out;
+    asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+                 "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%10,%11,%12,%13};"
+                 : "=r"(out.x),"=r"(out.y),"=r"(out.z),"=r"(out.w)
+                 : "r"(a.x),"r"(a.y),"r"(a.z),"r"(a.w),"r"(q0),"r"(q1),
+                   "r"(previous.x),"r"(previous.y),"r"(previous.z),"r"(previous.w));
+    return out;
+#else
+    // The host rejects any binary compiled for an older instruction set.
+    return previous;
+#endif
+}
+
+
+constexpr int W=2, WideWarps=4;
+// Eight 16-byte accesses form one shared-memory transaction. Tensor
+// producers vary in (group parity, x), consumers in g=lane%8. Fold the
+// two distinguishing sector bits into bits one and two of the bank so
+// each transaction visits all eight banks, in both directions.
+__device__ __forceinline__ int bank(int g,int sector,int tick){
+    return g ^ (10 * (sector ^ ((tick >> 1) & 3)));
+}
+template<bool Trace,int Warps=W> struct Board {
+    // The low four bits of a systolic tick select a row of this ring.
+    // Entries contain two token and two covariance products per column.
+    int4 gram[Warps][16][32];
+    float2 column[Warps][16][32];
+    float4 info[Warps][96],transfer[Warps][Trace?96:32];
+    int dm[Warps][6][64];
+    float sub[Warps][22][2][32];
+    int tmp[Warps][2][5][32];
+    float rvq[1280],b62[400];
+};
+
+// Each group of four lanes contributes a pair of 16-byte target fragments.
+// The partly filled 32-byte fragment uses words 0..3 and word 4 only.
+struct Query {
+    int4 token;
+    int cov0,cov1;
+};
+
+// A warp owns a matrix. Each lane owns two adjacent target positions and
+// visits them at query row tick-lane. A warp only communicates at the two
+// edges of a 64-column strip, so a frontier of two float2 per query row
+// suffices for both reading frames and for arbitrarily long targets.
+// A positive local path starts at a diagonal (all penalties are
+// nonnegative). Carry seven integer counters, not an approximate span.
+//   a = 16 query steps | 16 target steps
+//   b = 12 diagonals | 12 identities | 8 low insertion bits
+//   c = 4 high insertion bits | 12 frameshifts | 16 gap opens
+// Overlapping words are safe because additions are guarded at the
+// caller by the representable numbers of query and target steps.
+struct Path {
+    float h;
+    unsigned a,b,c;
+
+    __device__ Path up() const {
+        return {__shfl_up_sync(~0u,h,1),__shfl_up_sync(~0u,a,1),
+                __shfl_up_sync(~0u,b,1),__shfl_up_sync(~0u,c,1)};
+    }
+    __device__ Path down(int k) const {
+        return {__shfl_down_sync(~0u,h,k),__shfl_down_sync(~0u,a,k),
+                __shfl_down_sync(~0u,b,k),__shfl_down_sync(~0u,c,k)};
+    }
+    __device__ float4 pack() const {
+        return make_float4(h,__uint_as_float(a),__uint_as_float(b),__uint_as_float(c));
+    }
+    __device__ static Path load(float4 v){
+        return {v.x,__float_as_uint(v.y),__float_as_uint(v.z),__float_as_uint(v.w)};
+    }
+    __device__ void choose(int &where, Path y, int pos){
+        const bool take=(y.h>h)||(y.h==h&&pos<where);
+        if(take){*this=y;where=pos;}
+    }
+    __device__ void unpack(int* dst,int where,int step) const {
+        const int ins=int((b>>24)|((c&15)<<8));
+        const int id=int((b>>12)&4095), t=int(a>>16);
+        const int qi=where>>16,tj=where&65535;
+        dst[0]=h>0.f?qi+step-int(a&65535):0;
+        dst[1]=h>0.f?qi:0;
+        dst[2]=h>0.f?tj+1-t:0;
+        dst[3]=h>0.f?tj:0;
+        dst[4]=ins+t;
+        dst[5]=id;
+        dst[6]=int(b&4095)-id;
+        dst[7]=int(c>>16);
+        dst[8]=int((c>>4)&4095);
+    }
+};
+
+template<int S,bool Wide> struct TraceClock {
+    static constexpr int H=S==1?1:4;
+    Path prev[2][H],vert[2][S],old[H],pred[H],last,ext,best;
+    int where;
+    float local;
+    double carry;
+    __device__ void shift(int lane,int u,float4* transfer,int n){
+        const Path l=last.up(),e=ext.up();
+        const float4* slot=transfer+(u&31);
+        last=lane?l:(Wide&&u>=n?Path{}:Path::load(slot[0]));
+        ext=lane?e:(Wide&&u>=n?Path{}:Path::load(slot[32]));
+        if constexpr(Wide){
+            const double f=__shfl_up_sync(~0u,carry,1);
+            carry=lane?f:(u<n?__hiloint2double(__float_as_int(slot[64].x),__float_as_int(slot[64].y)):0.);
+            const float sh=__shfl_up_sync(~0u,local,1);
+            local=(lane&15)?sh:-1.e9f;
+        }
+        #pragma unroll
+        for(int k=0;k<H;++k)pred[k]=old[k];
+        #pragma unroll
+        for(int k=H-1;k>0;--k)old[k]=old[k-1];
+        old[0]=last;
+    }
+    __device__ void step(int c,int row,int j,float score,bool ident,float go,float ge,float fs,bool valid){
+        Path diag=pred[S-1];
+        int delta=S;
+        if constexpr(S==3){
+            if(pred[1].h-fs>diag.h){diag=pred[1];diag.h-=fs;delta=2;}
+            if(pred[3].h-fs>diag.h){diag=pred[3];diag.h-=fs;delta=4;}
+        }
+        diag.h+=score;
+        diag.a+=unsigned(delta)+(1u<<16);
+        diag.b+=1u+(unsigned(ident)<<12);
+        diag.c+=(delta!=S)?(1u<<4)+(1u<<16):0u;
+        #pragma unroll
+        for(int k=0;k<H;++k)pred[k]=prev[c][k];
+        const Path before=prev[c][S-1],gap=vert[c][S-1];
+        const bool keep_i=gap.h-ge>before.h-go;
+        Path ins=keep_i?gap:before;
+        ins.h=fmaxf(before.h-go,gap.h-ge);
+        ins.a+=S;
+        ins.b+=1u<<24;
+        ins.c+=unsigned(ins.b<(1u<<24))+(unsigned(!keep_i)<<16);
+        const bool keep_e=ext.h-ge>last.h-go;
+        Path del=keep_e?ext:last;
+        del.h=fmaxf(last.h-go,ext.h-ge);
+        del.a+=1u<<16;
+        del.c+=unsigned(!keep_e)<<16;
+        if constexpr(Wide){
+            // The checkpoint walk accumulates the warp offsets in double,
+            // unlike its score-only counterpart. The direction bit still
+            // compares the two immediate single-precision predecessors.
+            const int r=j&31,w=(j>>5)&31;
+            const float main=fmaxf(0.f,fmaxf(diag.h,ins.h));
+            if(!r && !w && j)local=del.h;
+            const float alone=local-float(r)*ge;
+            const double step=32.*double(ge);
+            del.h=w?fmaxf(alone,float((carry-double(w)*step)-double(r)*double(ge))):alone;
+            if(r==31){
+                const double right=fmax(double(fmaxf(main,alone))-double(go),double(alone)-double(ge));
+                carry=fmax(w?carry:-1.e9,right+double(w+1)*step);
+            }
+            local=fmaxf(local,(main-go)+float(r+1)*ge);
+        }
+        const Path gap_best=ins.h>del.h?ins:del;
+        last=gap_best.h>diag.h?gap_best:diag;
+        last=last.h>0.f?last:Path{};
+        ext=del;
+        #pragma unroll
+        for(int k=S-1;k>0;--k)vert[c][k]=vert[c][k-1];
+        vert[c][0]=ins;
+        #pragma unroll
+        for(int k=H-1;k>0;--k)prev[c][k]=prev[c][k-1];
+        prev[c][0]=last;
+        if(valid && last.h>best.h){best=last;where=(row<<16)|j;}
+    }
+};
+
+
+// Identify the support of the learned fields in an interval. No index or
+// learned threshold participates: a phase can be represented by the direct
+// amino-acid score iff every valid row has zero structural mixing and both
+// signed-byte correction vectors are identically zero. Unrecognized letters
+// already have zero charge in the dense kernel. A nonzero component is never
+// discarded, even if all its dot products happen to cancel.
+__global__ void packet_support(int n,const int* q,const int* off,const int* len,
+        const int64_t* starts,const uint8_t* aa,const float* alpha,
+        const int8_t* dm,const int8_t* dp,uint8_t* color){
+    const int p=(blockIdx.x*blockDim.x+threadIdx.x)/32;
+    if(p>=n)return;
+    const int lane=threadIdx.x&31;
+    const int64_t base=starts[q[p]]+off[p];
+    unsigned planes=0;
+    for(int k=lane;k<len[p];k+=32){
+        const int64_t at=base+k;
+        unsigned code=0;
+        #pragma unroll
+        for(int b=0;b<5;++b){
+            code|=__ldg(reinterpret_cast<const unsigned*>(dm)+5*at+b);
+            code|=__ldg(reinterpret_cast<const unsigned*>(dp)+5*at+b);
+        }
+        if(aa[at]<20 && (code || alpha[at]>0.f))planes|=1u<<(k%3);
+    }
+    #pragma unroll
+    for(int s=16;s;s/=2)planes|=__shfl_down_sync(~0u,planes,s);
+    if(!lane)color[p]=__popc(planes)>1?4:__ffs(planes);
+}
+
+// Convert 24 consecutive profile rows to three packets of eight codons
+// per letter. The dense consumer is finished with this bank. Each block
+// owns a disjoint set of 32 letters, including any padded last packet.
+__global__ void transpose_planes(float* table,int height){
+    __shared__ float x[24][33];
+    const int lane=threadIdx.x&31, side=threadIdx.x>>5;
+    const int tag=(blockIdx.x%8)*32+lane;
+    auto ptr=table+int64_t(blockIdx.x/8)*24*256+tag*8;
+    #pragma unroll
+    for(int r=0;r<3;r++)x[r*8+side][lane]=int64_t(blockIdx.x/8)*24+8*r+side<height?ptr[2048*r+side]:0.f;
+    __syncthreads();
+    #pragma unroll
+    for(int r=0;r<3;r++)ptr[2048*r+side]=x[side*3+r][lane];
+}
+
+// A wave of consecutive strips belongs to a single matrix. A warp
+// emits one frontier at lane 31 per tick. The next warp consumes its
+// eight-row packet after a 32-lane flight plus one batch. At either
+// side of a block barrier the read and write segments are separated
+// by nine slots in the 32-entry ring, with no partial overlap.
+struct PacketOutput {
+    int job;
+    Path best[WideWarps];
+    int position[WideWarps];
+    float2 score[WideWarps];
+};
+template<int S,bool Wide,bool Trace,int Planes=-1>
+__global__ void __launch_bounds__(32*(Wide?WideWarps:W)) packet_dp(
+    int P,const int *pq,const int *pt,const int *po,const int *pl,
+    const int64_t *qo,const uint8_t *qa,const float *qal,const float *qbi,
+    const int64_t *to,const uint8_t *ta,const uint8_t *t3,const uint16_t *trvq,const uint8_t *tbi,
+    float2* boundary,int ldm,int *cursor,float go,float ge,float fs,float stop,
+    float go_j,float ge_j,float fs_j,int rev,float *oe,float *oj,_CudaTokV2Ctx tok,int* paths,const uint8_t* support
+){
+#if __CUDA_ARCH__ >= 800
+    constexpr int Pitch=Planes<0?1:3;
+    constexpr bool Active=Planes!=0;
+    static_assert(Pitch==1 || (S==3 && !Wide && !Trace));
+    extern __shared__ int4 smem[];
+    constexpr int Warps=Wide?WideWarps:W;
+    auto& ring=*reinterpret_cast<Board<Trace||Pitch==3,Warps>*>(smem);
+    __shared__ PacketOutput finish;
+    constexpr int B=Warps*32,H=S==1?1:4;
+    const int lane=threadIdx.x&31,warp=threadIdx.x>>5;
+    const int x=lane&3, group=lane>>2, lane_offset=lane&7,sector=lane>>3;
+    const auto z=make_float2(0,0),g=make_float2(go,go_j),d=make_float2(ge,ge_j),f=make_float2(fs,fs_j);
+    const int4 *lut=reinterpret_cast<const int4*>(tok.d_cb_i8);
+    float2 *bnd=boundary+int64_t(Wide?blockIdx.x:blockIdx.x*W+warp)*ldm*(Trace?(Wide?6:4):2);
+    for(int i=threadIdx.x;i<1280;i+=B)ring.rvq[i]=c_rvq_T[i];
+    for(int i=threadIdx.x;i<400;i+=B)ring.b62[i]=c_b62_T[i];
+    __syncthreads();
+    while(true){
+        int p;
+        if constexpr(Wide){
+            __syncthreads();
+            if(!threadIdx.x)finish.job=atomicAdd(cursor,1);
+            __syncthreads();
+            p=finish.job;
+        }else{
+            const int id=!lane?atomicAdd(cursor,1):0;
+            p=__shfl_sync(~0u,id,0);
+        }
+        if(p>=P)break;
+        const int color=support?support[p]:4;
+        if constexpr(Planes==0){if(color)continue;}
+        else if constexpr(Planes==1){if(unsigned(color-1)>=3)continue;}
+        else if(color!=4)continue;
+        const int q=pq[p],t=pt[p];
+        const int64_t start=qo[q]+po[p];
+        int pad=0,segment=0;
+        if constexpr(Planes==1){
+            // Rotate the triplet so its single nontrivial observation is
+            // first. Extend backwards at most one packet to align all eight
+            // simultaneous matrix products. The negative packet, if any,
+            // contains no observed query residue in this phase.
+            const int first=(4-color)%3;
+            const int part=int((start-tok.q_lut_base_qp+24-first)%24);
+            pad=first+part-part%3;
+            segment=part%3;
+        }else if constexpr(Planes<0)pad=int((start-tok.q_lut_base_qp)&7);
+        const int64_t qs=start-pad;
+        const int n=pl[p]+pad,steps=(n+Pitch-1)/Pitch;
+        const int64_t ts=to[t];
+        const int m=int(to[t+1]-ts);
+        float2 best=z;
+        Path candidate{};int where=0;
+        for(int base=0;pl[p]>=S && base<m;base+=64*(Wide?Warps:1)){
+            const int t0=base+(Wide?64*warp:0);
+            if constexpr(Wide)__syncthreads();
+            float conf[2],tb[2],phi[2];int code[2],bt[2],letter[2];
+            unsigned keys[2];
+            #pragma unroll
+            for(int c=0;c<2;++c){
+                const int j=t0+2*lane+c;
+                const int64_t k=ts+(rev?m-1-j:j);
+                const int y=j<m?ta[k]:20,b=j<m?t3[k]:0,r=j<m?trvq[k]:0;
+                conf[c]=y<20?c_tconf_sqrt[b>>5]:0.f;
+                tb[c]=tbi && j<m?.02f*tbi[k]:0.f;
+                phi[c]=token_phi(tok,b>>5);
+                code[c]=j<m?tok.t_p3_vq[k]:0;
+                bt[c]=j<m?tok.t_tok_bias_u8[k]:0;
+                keys[c]=j<m?tok.t_tok_pq4[k]:0;
+                letter[c]=min(21,y);
+                const float shrink=c_rvq_conf[b>>5];
+                #pragma unroll
+                for(int h=0;h<5;++h){
+                    uint32_t bits=0;
+                    #pragma unroll
+                    for(int a=0;a<4;++a){
+                        const int aa=4*h+a;
+                        const float* row=ring.rvq+64*aa;
+                        const float val=shrink*(row[r&15]+row[16+((r>>4)&15)]+row[32+((r>>8)&15)]+row[48+(r>>12)]);
+                        ring.sub[warp][aa][c][lane]=y<20?ring.b62[aa*20+y]+val:(y==20?stop:-.25f);
+                        const int mb=__float2int_rn(fminf(127.f,fmaxf(-127.f,val*32.f)));
+                        bits|=uint32_t(uint8_t(mb))<<(8*a);
+                    }
+                    ring.tmp[warp][c][h][lane]=y<20?int(bits):0;
+                }
+                ring.sub[warp][20][c][lane]=stop;
+                ring.sub[warp][21][c][lane]=y==20?stop:-.25f;
+            }
+            __syncwarp();
+            int4 A[4][3];
+            #pragma unroll
+            for(int s=0;s<4;++s){
+                const int j=group+8*s;
+                unsigned a=__shfl_sync(~0u,keys[0],j),b=__shfl_sync(~0u,keys[1],j);
+                const int ix=x*256;
+                const int4 ka=__ldg(lut+ix+((a>>(8*x))&255));
+                const int4 kb=__ldg(lut+ix+((b>>(8*x))&255));
+                A[s][0]=make_int4(ka.x,kb.x,ka.y,kb.y);
+                A[s][1]=make_int4(ka.z,kb.z,ka.w,kb.w);
+                A[s][2]=make_int4(ring.tmp[warp][0][x][j],ring.tmp[warp][1][x][j],
+                                  x?0:ring.tmp[warp][0][4][j],x?0:ring.tmp[warp][1][4][j]);
+            }
+            TraceClock<S,Wide> tracer{};
+            float4* path_edge=reinterpret_cast<float4*>(bnd);
+            const auto times=[](float2 v,int k){return make_float2(v.x*float(k),v.y*float(k));};
+            const int r0=(2*lane)&31,w=((t0+2*lane)>>5)&31;
+            const auto wstep=times(d,32),wx=times(wstep,w),wn=times(wstep,w+1);
+            const auto low=make_float2(-1.e9f,-1.e9f);
+            float2 local=low;
+            float2 prev[2][H]={},vert[2][S]={},old[H]={},prior_h[Pitch]={},prior_e[Pitch]={};
+            // The consumer of fragment (s,x,b) reads its two scores at
+            // tick u + group + 2*x + b, for query row u - 8*s + 2*x + b.
+            Query delayed[4]={};
+            auto transfer=[&](int u){
+                const int i=Pitch*(u+group);
+                const auto qr=qs+(i>=pad && i<n?i:pad);
+                const int* dp=reinterpret_cast<const int*>(tok.q_dp_i8+20*qr);
+                const bool valid=i>=pad && i<n && qa[qr]<20;
+                return Query{__ldg(reinterpret_cast<const int4*>(tok.q_z_i8+64*qr)+x),
+                             valid?__ldg(dp+x):0,(valid && x==0)?__ldg(dp+4):0};
+            };
+            float4 packet[2][2];
+            auto load=[&](int u){
+                if constexpr(Active){
+                    const int i=u-8*sector;
+                    const int64_t slot=qs-tok.q_lut_base_qp+Pitch*i;
+                    const int64_t where=unsigned(i)<unsigned(steps) && slot>=0?
+                        slot+(Planes==1?7*segment:0):0;
+                    const float4* row=reinterpret_cast<const float4*>(tok.q_p3_lut256+where*256);
+                    #pragma unroll
+                    for(int p=0;p<2;++p){
+                        packet[p][0]=__ldg(row+2*code[p]);
+                        packet[p][1]=__ldg(row+2*code[p]+1);
+                    }
+                }
+            };
+            auto qnext=Active?transfer(0):Query{};load(0);
+            if constexpr(Active){
+                #pragma unroll
+                for(int j=0;j<8;j++){
+                    ring.column[warp][j][lane]={};
+                    ring.gram[warp][j][lane]={};
+                }
+                #pragma unroll
+                for(int h=0;h<6;++h)ring.dm[warp][h][32+lane]=0;
+            }
+            ring.info[warp][lane]=make_float4(__uint_as_float(0x141414u),0.f,0.f,0.f);
+            constexpr int Batch=Active?8:4;
+            constexpr int skew=32+Batch;
+            const int last_warp=Wide?min(Warps-1,(m-1-base)/64):0;
+            for(int time=0;time<steps+31+last_warp*skew;time+=Batch){
+                const int origin=time-(Wide?warp*skew:0);
+                if constexpr(Wide){
+                    __syncthreads();
+                    if(origin<0 || origin>=steps+31 || t0>=m)continue;
+                }
+                __syncwarp();
+                if(!(origin&31)){
+                    const int r=origin+lane;
+                    const int i=Pitch*r;
+                    unsigned letters=0;
+                    #pragma unroll
+                    for(int b=0;b<Pitch;++b){
+                        if(!Wide || warp==0){
+                        if constexpr(Trace){
+                            #pragma unroll
+                            for(int k=0;k<(Wide?3:2);++k)
+                                ring.transfer[warp][lane+k*32]=(t0 && i<n)?path_edge[k*ldm+i]:float4{};
+                        }else{
+                            ring.transfer[warp][lane+b*32]=(t0 && i+b<n)?reinterpret_cast<float4*>(bnd)[i+b]:float4{};
+                        }
+                        }
+                        unsigned a=(i+b>=pad && i+b<n)?min(21,int(qa[qs+i+b])):20;
+                        letters|=a<<(8*b);
+                    }
+                    const int64_t qr=qs+(i<n && i>=pad?i:pad);
+                    const auto data=Active?make_float4(__uint_as_float(letters+unsigned(tok.q_tok_bias_u8[qr])*(1u<<24)),
+                        (letters&255)<20?fmaxf(0.f,qal[qr]):0.f,qbi[qr],tok.w_tok*(float(tok.q_phi_u8[qr])*(1.f/255.f))):
+                        make_float4(__uint_as_float(letters),0,0,0);
+                    ring.info[warp][32+(r&63)]=data;
+                    if(origin&32)ring.info[warp][lane]=data;
+                    if constexpr(Active){
+                        const int* dm=reinterpret_cast<const int*>(tok.q_dm_i8+20*qr);
+                        #pragma unroll
+                        for(int h=0;h<5;++h)ring.dm[warp][h][r&63]=(letters&255)<20?__ldg(dm+h):0;
+                        ring.dm[warp][5][r&63]=0;
+                    }
+                }
+                if constexpr(Active) {
+                    delayed[0]=qnext;qnext=transfer(origin+8);
+                    #pragma unroll
+                    for(int s=0;s<4;++s){
+                        const auto v=delayed[s];
+                        const auto left=gram_step({},A[s][0],v.token.x,v.token.y);
+                        const auto tokdot=gram_step(left,A[s][1],v.token.z,v.token.w);
+                        const auto cov=gram_step({},A[s][2],v.cov0,v.cov1);
+                        const int w=group+2*x;
+                        ring.gram[warp][(origin+w)&15][bank(group,s,w)]=make_int4(tokdot.x,tokdot.z,cov.x,cov.z);
+                        ring.gram[warp][(origin+w+1)&15][bank(group,s,w+1)]=make_int4(tokdot.y,tokdot.w,cov.y,cov.w);
+                    }
+                    #pragma unroll
+                    for(int j=0;j<8;j++){
+                        const auto extract=[&](float4 v){return (j&3)==0?v.x:(j&3)==1?v.y:(j&3)==2?v.z:v.w;};
+                        const auto v=make_float2(extract(packet[0][j/4]),extract(packet[1][j/4]));
+                        ring.column[warp][(origin+lane_offset+j)&15][lane]=v;
+                    }
+                    load(origin+8);
+                    #pragma unroll
+                    for(int d=3;d;d--)delayed[d]=delayed[d-1];
+                }
+                __syncwarp();
+                #pragma unroll
+                for(int cycle=0;cycle<Batch;++cycle){
+                    const int u=origin+cycle;
+                    const int tick=u-lane;
+                    const float4 qi=ring.info[warp][32+(origin&63)-lane+cycle];
+                    const auto p3=Active?ring.column[warp][(origin&8)+cycle][lane]:float2{};
+                    const auto dot=Active?ring.gram[warp][(origin&8)+cycle][bank(lane_offset,sector,cycle)]:int4{};
+                    #pragma unroll
+                    for(int b=0;b<Pitch;++b){
+                    const unsigned a=(__float_as_uint(qi.x)>>(8*b))&255u;
+                    const int i=Pitch*tick+b;
+                    float2 &last=prior_h[b],&ext=prior_e[b];
+                    float2 pred[H],across;
+                    if constexpr(Trace){
+                        tracer.shift(lane,u,ring.transfer[warp],n);
+                    }else{
+                        const auto l=_f2_shfl_up(last,1),h=_f2_shfl_up(ext,1);
+                        const float4 row=Wide && u>=n ? float4{} : ring.transfer[warp][b*32+(u&31)];
+                        last=lane?l:make_float2(row.x,row.y);
+                        ext=lane?h:make_float2(row.z,row.w);
+                        if constexpr (Wide){
+                            const auto s0=_f2_shfl_up(local,1);
+                            local=r0?s0:(w?low:ext);
+                            across=w?_f2_sub(ext,wx):low;
+                        }
+                        #pragma unroll
+                        for(int k=0;k<H;++k)pred[k]=old[k];
+                        #pragma unroll
+                        for(int k=H-1;k>0;--k)old[k]=old[k-1];
+                        old[0]=last;
+                    }
+                    float2 cell[2];
+                    #pragma unroll
+                    for(int c=0;c<2;++c){
+                        float se=ring.sub[warp][a][c][lane],sj=se;
+                        if(Active && !b){
+                        const auto* word=ring.dm[warp][letter[c]>>2]+(tick&63);
+                        const int dm=reinterpret_cast<const int8_t*>(word)[letter[c]&3];
+                        const int cov=c?dot.w:dot.z;
+                        se=(se+float(dm)*.03125f)+float(cov)*(1.f/4064.f);
+                        const float bi=(tbi?.5f:1.f)*(qi.z+tb[c]);
+                        const float alpha=fminf(1.f,qi.y*conf[c]);
+                        const float net=(c?p3.y:p3.x)-bi;
+                        const int value=c?dot.y:dot.x;
+                        const float ell=float(value)*tok.kappa_over_denom-tok.psi_tok;
+                        const float btk=.025f*float(int(__float_as_uint(qi.x)>>24)+bt[c]);
+                        const float rel=fmaxf(0.f,qi.w*phi[c]);
+                        const float mix=(1.f-rel)*net+rel*(ell-btk);
+                        sj=(1.f-alpha)*se+alpha*mix;
+                        }
+                        if constexpr(Trace){
+                            const int j=t0+2*lane+c;
+                            tracer.step(c,i-pad,j,sj,a<20 && a==unsigned(letter[c]),go_j,ge_j,fs_j,
+                                        i>=pad && i<n && j<m);
+                        }else{
+                            auto parent=pred[0];
+                            if constexpr(S==3)parent=_f2_max(pred[2],_f2_sub(_f2_max(pred[1],pred[3]),f));
+                            cell[c]=make_float2(parent.x+se,parent.y+sj);
+                            #pragma unroll
+                            for(int k=0;k<H;++k)pred[k]=prev[c][k];
+                            const auto inc=vert[c][S-1];
+                            if constexpr (Wide){
+                                // Reproduce the original 1024-thread prefix scan for wide
+                                // targets exactly, including both offsets and rounding.
+                                // A warp first finishes *without* a carry from a prior
+                                // warp. The warp-end local gap, not the global maximum,
+                                // contributes to the independent second prefix.
+                                const auto main=_f2_max(z,_f2_max(cell[c],inc));
+                                const int r=r0+c;
+                                const auto shift=times(d,r);
+                                const auto active=_f2_sub(_f2_max(local,across),shift);
+                                last=_f2_max(main,active);
+                                if(r==31){
+                                    const auto alone=_f2_sub(local,shift);
+                                    const auto tail=_f2_max(_f2_sub(_f2_max(main,alone),g),_f2_sub(alone,d));
+                                    const auto next=_f2_max(w?ext:low,_f2_add(tail,wn));
+                                    ext=w==31?_f2_max(_f2_sub(last,g),_f2_sub(active,d)):next;
+                                }
+                                local=_f2_max(local,_f2_add(_f2_sub(main,g),times(d,r+1)));
+                                cell[c]=t0+2*lane+c<m?last:z;
+                            }else{
+                                last=make_float2(local_max3(cell[c].x,inc.x,ext.x),local_max3(cell[c].y,inc.y,ext.y));
+                                ext=_f2_max(_f2_sub(last,g),_f2_sub(ext,d));
+                            }
+                            const auto open=_f2_sub(last,g);
+                            #pragma unroll
+                            for(int k=S-1;k>0;--k)vert[c][k]=vert[c][k-1];
+                            vert[c][0]=_f2_max(open,_f2_sub(inc,d));
+                            #pragma unroll
+                            for(int k=H-1;k>0;--k)prev[c][k]=prev[c][k-1];
+                            prev[c][0]=last;
+                        }
+                    }
+                    if constexpr(Trace){
+                        if(lane==31 && t0+64<m && unsigned(i)<unsigned(n)){
+                            float4* dst=Wide && warp+1<Warps?
+                                ring.transfer[warp+1]+(i&31) : path_edge+i;
+                            const int pitch=Wide && warp+1<Warps?32:ldm;
+                            dst[0]=tracer.last.pack();
+                            dst[pitch]=tracer.ext.pack();
+                            if constexpr(Wide){
+                                dst[2*pitch]=make_float4(__int_as_float(__double2hiint(tracer.carry)),
+                                                        __int_as_float(__double2loint(tracer.carry)),0.f,0.f);
+                            }
+                        }
+                    }else{
+                        best.x=local_max3(best.x,cell[0].x,cell[1].x);
+                        best.y=local_max3(best.y,cell[0].y,cell[1].y);
+                        if(lane==31 && t0+64<m && unsigned(i)<unsigned(n)){
+                            auto out=make_float4(last.x,last.y,ext.x,ext.y);
+                            if(Wide && warp+1<Warps)ring.transfer[warp+1][i&31]=out;
+                            else reinterpret_cast<float4*>(bnd)[i]=out;
+                        }
+                    }
+                    }
+                }
+            }
+            if constexpr(Trace) candidate.choose(where,tracer.best,tracer.where);
+            __syncwarp();
+        }
+        if constexpr(Trace){
+            #pragma unroll
+            for(int k=16;k;k/=2)candidate.choose(where,candidate.down(k),__shfl_down_sync(~0u,where,k));
+            if constexpr(Wide){
+                if(!lane){finish.best[warp]=candidate;finish.position[warp]=where;}
+                __syncthreads();
+                if(!threadIdx.x){
+                    for(int j=1;j<WideWarps;++j)candidate.choose(where,finish.best[j],finish.position[j]);
+                    candidate.unpack(paths+int64_t(p)*9,where,S);
+                }
+            }else if(!lane)candidate.unpack(paths+int64_t(p)*9,where,S);
+        }else{
+            #pragma unroll
+            for(int k=16;k;k/=2){
+                best.x=fmaxf(best.x,__shfl_down_sync(~0u,best.x,k));
+                best.y=fmaxf(best.y,__shfl_down_sync(~0u,best.y,k));
+            }
+            if constexpr(Wide){
+                if(!lane)finish.score[warp]=best;
+                __syncthreads();
+                if(!threadIdx.x){
+                    for(int j=1;j<WideWarps;++j)best=_f2_max(best,finish.score[j]);
+                    oe[p]=best.x;oj[p]=best.y;
+                }
+            }else if(!lane){oe[p]=best.x;oj[p]=best.y;}
+        }
+        __syncwarp();
+    }
+#endif
+}
+
+// Report the concurrency and compiled ISA, not an assumed SM count.
+extern "C" int parallax_cuda_packet_capacity(int step,int wide,int trace){
+    auto fn=trace ? (step==1?(wide?packet_dp<1,true,true>:packet_dp<1,false,true>):
+                             (wide?packet_dp<3,true,true>:packet_dp<3,false,true>)):
+                    (step==1?(wide?packet_dp<1,true,false>:packet_dp<1,false,false>):
+                             (wide?packet_dp<3,true,false>:packet_dp<3,false,false>));
+    const size_t bytes=wide ? (trace?sizeof(Board<true,WideWarps>):sizeof(Board<false,WideWarps>)) :
+                              (trace?sizeof(Board<true>):sizeof(Board<false>));
+    cudaFuncAttributes props{};
+    if(cudaFuncGetAttributes(&props,fn)!=cudaSuccess || props.binaryVersion<80 || props.ptxVersion<80){(void)cudaGetLastError();return 0;}
+    if(cudaFuncSetAttribute(fn,cudaFuncAttributeMaxDynamicSharedMemorySize,bytes)!=cudaSuccess){(void)cudaGetLastError();return 0;}
+    int n=0;
+    if(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&n,fn,32*(wide?WideWarps:W),bytes)!=cudaSuccess){(void)cudaGetLastError();return 0;}
+    if(step==3 && !trace && !wide){
+        const size_t amount=sizeof(Board<true>);
+        for(int k=0;k<2;++k){
+            auto one=k?packet_dp<3,false,false,1>:packet_dp<3,false,false,0>;
+            if(cudaFuncSetAttribute(one,cudaFuncAttributeMaxDynamicSharedMemorySize,amount)!=cudaSuccess){(void)cudaGetLastError();return 0;}
+            int count=0;
+            if(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&count,one,32*W,amount)!=cudaSuccess || !count){(void)cudaGetLastError();return 0;}
+        }
+    }
+    return (wide?WideWarps:W)*n;
+}
+
+extern "C" int parallax_cuda_packet_score(
+    int P,const int *pq,const int *pt,const int *po,const int *pl,
+    const int64_t *qo,const uint8_t *qa,const float *qal,const float *qbi,
+    const int64_t *to,const uint8_t *ta,const uint8_t *t3,const uint16_t *trvq,const uint8_t *tbi,
+    float2* boundary,int ldm,int workers,int *cursor,float go,float ge,float fs,float stop,
+    float go_j,float ge_j,float fs_j,int rev,int step,int wide,float *oe,float *oj,cudaStream_t stream,const _CudaTokV2Ctx* ctx,int* paths,
+    int height,uint8_t* support
+){
+    if(P<=0)return 0;
+    const bool trace=paths!=nullptr;
+    if((step!=1 && step!=3) || workers<W || workers%W || ldm<=0 || !ctx || ctx->enabled!=8 || !ctx->q_dm_i8 || !ctx->q_dp_i8)
+        return int(cudaErrorInvalidValue);
+    if(support){
+        if(trace || wide || step!=3 || height<=0)return int(cudaErrorInvalidValue);
+        packet_support<<<(P-1)/8+1,256,0,stream>>>(P,pq,po,pl,qo,qa,qal,ctx->q_dm_i8,ctx->q_dp_i8,support);
+        auto a=cudaGetLastError();if(a!=cudaSuccess)return int(a);
+    }
+    auto e=cudaMemsetAsync(cursor,0,sizeof(int),stream);
+    if(e!=cudaSuccess)return int(e);
+    auto fn=trace ? (step==1?(wide?packet_dp<1,true,true>:packet_dp<1,false,true>):
+                             (wide?packet_dp<3,true,true>:packet_dp<3,false,true>)):
+                    (step==1?(wide?packet_dp<1,true,false>:packet_dp<1,false,false>):
+                             (wide?packet_dp<3,true,false>:packet_dp<3,false,false>));
+    const size_t bytes=wide ? (trace?sizeof(Board<true,WideWarps>):sizeof(Board<false,WideWarps>)) :
+                              (trace?sizeof(Board<true>):sizeof(Board<false>));
+    fn<<<(wide?workers:workers/W),32*(wide?WideWarps:W),bytes,stream>>>(P,pq,pt,po,pl,qo,qa,qal,qbi,to,ta,t3,trvq,tbi,boundary,ldm,cursor,
+                                              go,ge,fs,stop,go_j,ge_j,fs_j,rev,oe,oj,*ctx,paths,support);
+    e=cudaGetLastError();if(e!=cudaSuccess || !support)return int(e);
+    transpose_planes<<<8*((height-1)/24+1),256,0,stream>>>(const_cast<float*>(ctx->q_p3_lut256),height);
+    e=cudaGetLastError();if(e!=cudaSuccess)return int(e);
+    for(int k=0;k<2;++k){
+        auto one=k?packet_dp<3,false,false,1>:packet_dp<3,false,false,0>;
+        e=cudaMemsetAsync(cursor,0,sizeof(int),stream);if(e!=cudaSuccess)return int(e);
+        one<<<workers/W,32*W,sizeof(Board<true>),stream>>>(P,pq,pt,po,pl,qo,qa,qal,qbi,to,ta,t3,trvq,tbi,boundary,ldm,cursor,
+                go,ge,fs,stop,go_j,ge_j,fs_j,rev,oe,oj,*ctx,paths,support);
+        e=cudaGetLastError();if(e!=cudaSuccess)return int(e);
+    }
+    return 0;
+}
+}  // namespace packet
+
 // Six adjacent query rows fit in one word. Each five-bit record stores
 // the winning predecessor plus *outgoing* horizontal/vertical continuation
 // bits. Following a gap thus consults the predecessor's word.
@@ -1573,13 +2245,43 @@ __device__ __constant__ double c_aa_bg_d[20] = {
     0.053637545705691576, 0.068648055387608861, 0.011007705734132898, 0.029220454476458359,
 };
 
-__device__ __noinline__ float _gpu_finalize_hsp_ema(const _GpuHspRec& rec) {
+// The local-composition statistic is a separate amino-acid-only walk.
+// In particular it does not trace the profile-profile nomination score.
+// Keep the reference grid and each serial binary64 accumulation exactly.
+namespace local_hsp {
+constexpr double alpha = 17.969161926927114;
+constexpr double gamma = 0.94586928298854656;
+constexpr int grid_rows=44, frequencies=20, score_entries=frequencies*frequencies;
+constexpr int stride=score_entries+frequencies;
+__device__ __forceinline__ double factor(int g){ return .05 + double(g)*(1.75/43.); }
+__device__ __forceinline__ double normalizer(int i){
+    return -expm1(-double(i+1)/alpha) * (1./(1.-gamma));
+}
+__global__ void fill(double *grid,int m){
+    const int i=blockDim.x*blockIdx.x+threadIdx.x;
+    if(i<grid_rows*frequencies){
+        const int g=i/frequencies,a=i%frequencies;
+        double *row=grid+g*stride;
+        double bg=0.;
+        #pragma unroll 1
+        for(int b=0;b<frequencies;++b){
+            double value=exp(factor(g)*double(c_b62_T[a*20+b]));
+            row[20*a+b]=value;
+            bg+=c_aa_bg_d[b]*value;
+        }
+        row[score_entries+a]=bg;
+    }
+    if(i<m)grid[grid_rows*stride+i]=normalizer(i);
+}
+} // namespace local_hsp
+
+template<bool Table=false>
+__device__ __noinline__ float _gpu_finalize_hsp_ema(const _GpuHspRec& rec, const double* grid=nullptr) {
     const int32_t M = rec.count;
     if (M <= 1) return 1.0f;
-    const double ALPHA = 17.969161926927114;
-    const double GAMMA = 0.94586928298854656;
+    const double ALPHA = local_hsp::alpha;
+    const double GAMMA = local_hsp::gamma;
     const double LAM_REF = 0.91548740845250054;
-    const double inv_1mg = 1.0 / (1.0 - GAMMA);
     double cq[20], ct[20];
     for (int a = 0; a < 20; ++a) { cq[a] = 0.0; ct[a] = 0.0; }
     float* fwd_buf = rec.dv + rec.cap;
@@ -1595,7 +2297,7 @@ __device__ __noinline__ float _gpu_finalize_hsp_ema(const _GpuHspRec& rec) {
         const int32_t idx = M - 1 - i;
         const double d = (double)rec.dv[idx];
         sb = GAMMA * sb + d; snb = GAMMA * snb + 1.0;
-        const double nf_i = -expm1(-(double)(i + 1) / ALPHA) * inv_1mg;
+        const double nf_i = Table ? grid[local_hsp::grid_rows*local_hsp::stride+i] : local_hsp::normalizer(i);
         const double sl = ((double)fwd_buf[i] + sb - d) / fmax(1.0, nf_i + snb - 1.0);
         const double w = (sl > 0.0) ? (sl * sl) : 0.0;
         const uint8_t qa = rec.qa[idx], ta = rec.ta[idx];
@@ -1616,15 +2318,17 @@ __device__ __noinline__ float _gpu_finalize_hsp_ema(const _GpuHspRec& rec) {
     const double c_cr  = (n_eff * ALPHA) / denom2;
     const double c_bg  = (ALPHA * ALPHA) / denom2;
     auto eval_m = [&](int g) -> double {
-        const double lam = 0.05 + (double)g * (1.75 / 43.0);
+        const double lam = local_hsp::factor(g);
+        const double *row = Table ? grid+g*local_hsp::stride : nullptr;
         double m_all = 0.0, m_qbg = 0.0, m_bgt = 0.0, m_bg = 0.0, m_diag = 0.0;
         for (int a = 0; a < 20; ++a) {
             double s_t = 0.0, s_b = 0.0;
             for (int b = 0; b < 20; ++b) {
-                const double eab = exp(lam * (double)rec.sh_b62[a * 20 + b]);
+                const double eab = Table ? row[a*20+b] : exp(lam * (double)rec.sh_b62[a * 20 + b]);
                 s_t += ct[b] * eab;
-                s_b += c_aa_bg_d[b] * eab;
+                if constexpr (!Table) s_b += c_aa_bg_d[b] * eab;
             }
+            if constexpr (Table) s_b = row[local_hsp::score_entries+a];
             m_all += cq[a] * s_t;
             m_qbg += (cq[a] * inv_sw) * s_b;
             m_bgt += c_aa_bg_d[a] * (s_t * inv_sw);
@@ -1635,7 +2339,8 @@ __device__ __noinline__ float _gpu_finalize_hsp_ema(const _GpuHspRec& rec) {
             if (w <= 0.0) continue;
             const int32_t idx = M - 1 - i;
             const int qa = (int)rec.qa[idx], ta = (int)rec.ta[idx];
-            m_diag += (w * w) * exp(lam * (double)rec.sh_b62[qa * 20 + ta]);
+            const double value = Table ? row[qa*20+ta] : exp(lam * (double)rec.sh_b62[qa * 20 + ta]);
+            m_diag += (w * w) * value;
         }
         const double m_off = fmax(0.0, (m_all - m_diag) / den_off);
         return c_off * m_off + c_cr * (m_qbg + m_bgt) + c_bg * m_bg;
@@ -1658,7 +2363,7 @@ __device__ __noinline__ float _gpu_finalize_hsp_ema(const _GpuHspRec& rec) {
     return (float)fmin(1.0, fmax(0.05, lam_star / LAM_REF));
 }
 
-template <int QS_STEP, bool FLAT_ROW>
+template <int QS_STEP, bool FLAT_ROW, int Direct=0>
 __device__ __forceinline__ int _walk_bt_block(
     const uint8_t* __restrict__ my_bt, int32_t max_lq_stride, int32_t blk_j0,
     const uint8_t* __restrict__ q_aa, const uint8_t* __restrict__ t_aa,
@@ -1670,7 +2375,12 @@ __device__ __forceinline__ int _walk_bt_block(
     while (ci >= 0 && cj >= blk_j0) {
         int32_t lj = cj - blk_j0;
         uint8_t packed;
-        if constexpr (FLAT_ROW) {
+        if constexpr (Direct) {
+            constexpr int tile = 32 * Direct;
+            const int lane = (lj % tile) / Direct;
+            const int64_t tick = int64_t(lj / tile) * (max_lq_stride+31) + ci + lane;
+            packed = my_bt[tile*tick + lj%tile];
+        } else if constexpr (FLAT_ROW) {
             packed = my_bt[(int64_t)ci * 1024 + lj];
         } else {
             constexpr int V = 2;
@@ -1740,6 +2450,257 @@ __device__ __forceinline__ int _walk_bt_block(
     }
     return (ci < 0 || cj < 0) ? 1 : 0;
 }
+
+namespace local_hsp {
+constexpr int V=4, W=2, width=32*V;
+struct Board {
+    float rvq[1280],b62[400];
+    float sub[W][22][V][32];
+    float2 edge[W][32];
+};
+
+__device__ __forceinline__ _GpuHspRec record(uint8_t* bytes,int cap){
+    _GpuHspRec r{};
+    r.cap=cap;
+    r.dv=reinterpret_cast<float*>(bytes);
+    r.qa=bytes+8*cap;
+    r.ta=r.qa+cap;
+    return r;
+}
+
+// One byte per cell: predecessor, horizontal extend, vertical extend.
+// The address follows the systolic clock so all 32 lanes write a single
+// contiguous cache line, including the first and last partial diagonals.
+template<int Step>
+__global__ void __launch_bounds__(32*W) align(
+    int n_pairs,const int4* pairs,const int64_t* offsets,const int64_t* qo,const uint8_t* qa,
+    const int8_t* qdm,const int8_t* qdp,const int64_t* to,const uint8_t* ta,const uint8_t* t3,const uint16_t* rvq,
+    float go,float ge,float fs,float stop,int workers,int64_t slot,uint8_t* arena,
+    int* cursor,int* summary,uint8_t* records,int2* meta){
+    __shared__ Board buf;
+    constexpr int H=Step==1?1:4;
+    const int lane=threadIdx.x&31,warp=threadIdx.x>>5,worker=W*blockIdx.x+warp;
+    for(int i=threadIdx.x;i<1280;i+=32*W)buf.rvq[i]=c_rvq_T[i];
+    for(int i=threadIdx.x;i<400;i+=32*W)buf.b62[i]=c_b62_T[i];
+    __syncthreads();
+    if(worker>=workers)return;
+    uint8_t* base=arena+worker*slot;
+    auto edge=reinterpret_cast<float2*>(base);
+    for(;;){
+        int p=lane?0:atomicAdd(cursor,1);
+        p=__shfl_sync(~0u,p,0);
+        if(p>=n_pairs)break;
+        const auto in=pairs[p];
+        const int n=in.w;
+        const int64_t qs=qo[in.x]+in.z,ts=to[in.y];
+        const int m=int(to[in.y+1]-ts);
+        const int cap=min(n,m);
+        const int64_t span=int64_t(n+31)*width;
+        int* row=summary+int64_t(p)*9;
+        if(n<Step || m<=0){
+            if(lane<9)row[lane]=0;
+            if(!lane)meta[p]={0,0};
+            continue;
+        }
+        const int strips=(m-1)/width;
+        if(int64_t(n)*sizeof(float2)*strips+span>slot
+           ||offsets[p+1]-offsets[p]<10LL*cap){
+            if(!lane){row[4]=-1;meta[p]={0,0};}
+            continue;
+        }
+        using Word=typename std::conditional<V==4,uint32_t,uint16_t>::type;
+        auto tape=reinterpret_cast<Word*>(edge+n*strips);
+        _GpuHspRec rec=record(records+offsets[p],cap);
+        rec.t_3di=t3+ts;rec.t_rvq=rvq+ts;rec.sh_b62=buf.b62;rec.sh_rvq=buf.rvq;
+        rec.go=go;rec.ge=ge;rec.fs=fs;rec.stop_pen=stop;
+        rec.q_dm_i8=qdm?qdm+20*qs:nullptr;
+        rec.q_dp_i8=qdp?qdp+20*qs:nullptr;
+        int ri=0,rj=0,gap=0;
+        int first=0,second=0,count=0,id=0,miss=0,opens=0,shifts=0;
+        float best=0.f;
+        int where=0;
+        int start=0,high=n;
+        bool replay=false;
+        // Checkpoints store only the two affine-gap boundary values
+        // needed by the next strip. Once the terminal maximum is known,
+        // regenerate one strip at a time in reverse order, stopping at
+        // the first reset. A single strip needs no replay.
+        for(;;){
+            const bool write=replay || !strips;
+            const int id_tile=start/width;
+            const int left=start+V*lane;
+            // The forward path and the reverse local walk use the same
+            // twenty symmetric profile terms. Each signed dot is exact:
+            // the largest possible sum is 20*128*127, below 2^24.
+            int packed[V][5];
+            int symbol[V];
+            #pragma unroll
+            for(int c=0;c<V;++c){
+                const int j=left+c;
+                const int64_t k=ts+j;
+                const int y=j<m?ta[k]:20;
+                const int r=j<m?rvq[k]:0;
+                const float sh=j<m?c_rvq_conf[t3[k]>>5]:0.f;
+                symbol[c]=y;
+                #pragma unroll
+                for(int j=0;j<5;++j){
+                    unsigned word=0;
+                    #pragma unroll
+                    for(int k=0;k<4;++k){
+                    const int a=4*j+k;
+                    const float* x=buf.rvq+64*a;
+                    const float corr=sh*(x[r&15]+x[16+((r>>4)&15)]+x[32+((r>>8)&15)]+x[48+(r>>12)]);
+                    buf.sub[warp][a][c][lane]=y<20?buf.b62[20*a+y]+corr:(y==20?stop:-.25f);
+                    int quant=__float2int_rn(fminf(127.f,fmaxf(-127.f,corr*32.f)));
+                    word|=unsigned(quant&255)<<(8*k);
+                    }
+                    packed[c][j]=y<20?int(word):0;
+                }
+                buf.sub[warp][20][c][lane]=stop;
+                buf.sub[warp][21][c][lane]=y==20?stop:-.25f;
+            }
+            __syncwarp();
+            float prev[V][H]={},vert[V][Step]={},old[H]={};
+            float last=0.f,ext=0.f;
+            for(int tick=0;tick<high+31;++tick){
+                const int i=tick-lane;
+                const bool valid=unsigned(i)<unsigned(high);
+                const int a=valid?min(21,int(qa[qs+i])):20;
+                if(!(tick&31)){
+                    const int r=tick+lane;
+                    buf.edge[warp][lane]=(start && r<high)?edge[(id_tile-1)*n+r]:make_float2(0.f,0.f);
+                    __syncwarp();
+                }
+                const auto carry=buf.edge[warp][tick&31];
+                const float l=__shfl_up_sync(~0u,last,1),f=__shfl_up_sync(~0u,ext,1);
+                last=lane?l:carry.x;ext=lane?f:carry.y;
+                float pred[H];
+                #pragma unroll
+                for(int k=0;k<H;++k)pred[k]=old[k];
+                #pragma unroll
+                for(int k=H-1;k>0;--k)old[k]=old[k-1];
+                old[0]=last;
+                const int64_t src=valid?qs+i:qs;
+                const bool profile=qdm && qdp && a<20;
+                const auto* mat=qdp?reinterpret_cast<const int*>(qdp)+5*src:nullptr;
+                int coeff[5];
+                #pragma unroll
+                for(int k=0;k<5;++k)coeff[k]=profile?__ldg(mat+k):0;
+                unsigned actions=0;
+                #pragma unroll
+                for(int c=0;c<V;++c){
+                    int from=1;
+                    float par=pred[Step-1];
+                    if constexpr(Step==3){
+                        if(pred[1]-fs>par){par=pred[1]-fs;from=2;}
+                        if(pred[3]-fs>par){par=pred[3]-fs;from=3;}
+                    }
+                    int dot=0;
+                    #pragma unroll
+                    for(int k=0;k<5;++k)dot=_dp4a_s8(packed[c][k],coeff[k],dot);
+                    const int dm=profile && symbol[c]<20?qdm[src*20+symbol[c]]:0;
+                    const float sub=(buf.sub[warp][a][c][lane]+float(dm)*.03125f)+float(dot)*(1.f/4064.f);
+                    const float diag=par+sub;
+                    const float vo=prev[c][Step-1]-go,ve=vert[c][Step-1]-ge;
+                    const float ho=last-go,he=ext-ge;
+                    const float ins=fmaxf(vo,ve),del=fmaxf(ho,he);
+                    const float main=fmaxf(0.f,diag);
+                    const float now=fmaxf(main,del);
+                    int code=diag>0.f?from:0;
+                    if(del>main)code=4;
+                    if(ins>now)code=5;
+                    code|=int(he>ho)<<3;
+                    code|=int(ve>vo)<<4;
+                    actions|=unsigned(code)<<(8*c);
+                    last=fmaxf(now,ins);ext=del;
+                    #pragma unroll
+                    for(int k=0;k<H;++k)pred[k]=prev[c][k];
+                    #pragma unroll
+                    for(int k=H-1;k>0;--k)prev[c][k]=prev[c][k-1];
+                    prev[c][0]=last;
+                    #pragma unroll
+                    for(int k=Step-1;k>0;--k)vert[c][k]=vert[c][k-1];
+                    vert[c][0]=ins;
+                    const int pos=int(unsigned(i)*unsigned(m)+unsigned(left+c));
+                    if(!replay && valid && left+c<m && (last>best || (last==best && pos<where))){best=last;where=pos;}
+                }
+                if(write)tape[int64_t(tick)*32+lane]=Word(actions);
+                if(lane==31 && !write && valid && start+width<m)
+                    edge[id_tile*n+i]=make_float2(last,ext);
+            }
+            __syncwarp();
+            if(!replay){
+                if(start+width<m){start+=width;continue;}
+                #pragma unroll
+                for(int k=16;k>0;k>>=1){
+                    const float score=__shfl_down_sync(~0u,best,k);
+                    const int at=__shfl_down_sync(~0u,where,k);
+                    if(score>best || (score==best && at<where)){best=score;where=at;}
+                }
+                if(!lane){
+                    ri=where/m;rj=where%m;
+                    first=ri;second=rj;
+                    row[1]=ri;row[3]=rj;
+                }
+                if(__shfl_sync(~0u,best,0)<=0.f)break;
+            }
+            if(write){
+                int done=0;
+                if(!lane)done=_walk_bt_block<Step,false,V>(
+                    reinterpret_cast<const uint8_t*>(tape),n,start,qa+qs,ta+ts,
+                    ri,rj,gap,first,second,count,id,miss,opens,shifts,0,&rec);
+                if(__shfl_sync(~0u,done,0))break;
+            }
+            high=__shfl_sync(~0u,ri,0)+1;
+            start=(__shfl_sync(~0u,rj,0)/width)*width;
+            replay=true;
+        }
+        if(!lane){
+            row[0]=first;row[2]=second;row[4]=count;row[5]=id;
+            row[6]=miss;row[7]=opens;row[8]=shifts;
+            meta[p]={rec.count,cap};
+        }
+        __syncwarp();
+    }
+}
+
+__global__ void adjust(int n,const int64_t* offsets,uint8_t* records,const int2* meta,
+                       const double* grid,float* weights){
+    const int p=blockDim.x*blockIdx.x+threadIdx.x;
+    if(p>=n)return;
+    _GpuHspRec rec=record(records+offsets[p],meta[p].y);
+    rec.count=meta[p].x;
+    weights[p]=_gpu_finalize_hsp_ema<true>(rec,grid);
+}
+
+extern "C" int parallax_cuda_hsp_workers(int step){
+    auto fn=step==1?align<1>:align<3>;
+    int active=0;
+    if(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&active,fn,W*32,0)!=cudaSuccess)return 0;
+    return active*W;
+}
+
+extern "C" int parallax_cuda_local_hsp(
+    int n,int step,const int4* pairs,const int64_t* offsets,const int64_t* qo,const uint8_t* qa,
+    const int8_t* qdm,const int8_t* qdp,const int64_t* to,const uint8_t* ta,const uint8_t* t3,const uint16_t* rvq,
+    float go,float ge,float fs,float stop,int workers,int64_t slot,uint8_t* arena,
+    int* cursor,int* summary,uint8_t* records,int2* meta,float* weights,double* grid,int length,cudaStream_t s){
+    if(n<=0)return 0;
+    if(workers<=0 || (step!=1 && step!=3) || slot<=0 || slot%alignof(float2))return int(cudaErrorInvalidValue);
+    auto rc=cudaMemsetAsync(cursor,0,sizeof(int),s);
+    if(rc!=cudaSuccess)return int(rc);
+    if(length>0){
+        fill<<<(max(length,grid_rows*frequencies)+255)/256,256,0,s>>>(grid,length);
+        if(auto e=cudaGetLastError())return int(e);
+    }
+    auto fn=step==1?align<1>:align<3>;
+    fn<<<(workers+W-1)/W,32*W,0,s>>>(n,pairs,offsets,qo,qa,qdm,qdp,to,ta,t3,rvq,go,ge,fs,stop,
+        workers,slot,arena,cursor,summary,records,meta);
+    if(auto e=cudaGetLastError())return int(e);
+    adjust<<<(n+127)/128,128,0,s>>>(n,offsets,records,meta,grid,weights);
+    return int(cudaGetLastError());
+}
+} // namespace local_hsp
 
 __device__ __forceinline__ bool trace_slot_fits(const int64_t* starts, int id, int n_slots,
                                                 int64_t bytes, int64_t arena_bytes) {
@@ -2890,22 +3851,38 @@ struct alignas(16) QRecord {unsigned row; float al, om, bh;};
 // extend six codons past either end. Padding the query in shared memory
 // allows uniform loads; no padded element enters the score recurrence.
 constexpr int HALO = 3 * (PACK - 1);
+// Reverse seven 18-bit symbols. Halfwords carry the low bits, and the
+// two-bit trailer requires a lane reversal, not a bitwise reversal.
+__device__ __forceinline__ Packet reverse_packet(Packet a){
+    const unsigned bits=__brev(a.words[3]);
+    const unsigned top=((bits&0xaaaau)>>1)|((bits&0x5555u)<<1);
+    return Packet{{__byte_perm(a.words[3],a.words[2],0x7610),
+                   __byte_perm(a.words[2],a.words[1],0x7610),
+                   __byte_perm(a.words[1],a.words[0],0x7610),
+                   (a.words[0]&65535u)|(top<<14)}};
+}
 __device__ __forceinline__ float packet_extension(
     const float* __restrict__ b62, const float* __restrict__ m3di,
     const QRecord* __restrict__ rec, int q_len, int q_pos, int q_step,
     const uint32_t* data, int64_t ts, int t_len, int t_pos, bool has_tbias,
-    const int8_t* __restrict__ qprof_w = nullptr
+    const int8_t* __restrict__ qprof_w
 ) {
     const auto* packets = reinterpret_cast<const Packet*>(data);
-    float emax[2] = {}, jmax[2] = {};
+    float emax[2],jmax[2],ae[2],aj[2]; int remain[2];
     const int lq = (q_step == 1 ? q_pos : q_pos / 3) + 1;
     const int rq = (q_step == 1 ? q_len - q_pos - 1 : (q_len - q_pos - 1) / 3);
     // Both directions used to decode this same target packet. Its query
     // and target symbols correspond one-to-one even at a sequence boundary:
-    // HALO covers the other six positions, and dist excludes them below.
+    // The halo covers the other six positions. End checks apply to
+    // the physical query and target, including at a partial packet.
     const unsigned at = unsigned(ts) + t_pos;
     const int block = at / PACK, split = at % PACK;
+    // Fetch the two adjacent packets concurrently with the pivot. Never
+    // walk outside the physical stream, even when the center is at a cap.
     const Packet pivot = packets[block];
+    const Packet prefix=packets[block-int(min(t_pos+1,lq)>split+1)];
+    const Packet suffix=packets[block+int(min(t_len-1-t_pos,rq)>PACK-1-split)];
+
     float u[PACK], v[PACK];
     #pragma unroll
     for (int m = 0; m < PACK; ++m) {
@@ -2915,12 +3892,11 @@ __device__ __forceinline__ float packet_extension(
         const QRecord q = rec[q_idx_m];
         const float bi = q.bh + (has_tbias ? float(w >> 10) * .01f : 0.f);
         u[m] = b62[(q.row & 65535u) + a];
-        const float sp = (qprof_w != nullptr && (unsigned)q_idx_m < (unsigned)q_len && q.al > 0.f && t < 20u) ? (float(__ldg(&qprof_w[(int64_t)q_idx_m * 20 + int(t)])) * 0.0625f) : m3di[(q.row >> 16) + t];
+        const float sp = qprof_w ? float(qprof_w[q_idx_m*20+int(t)])*.0625f : m3di[(q.row>>16)+t];
         v[m] = (a < 20 && t < 20) ? q.om * u[m] + q.al * (sp - bi) : u[m];
     }
     #pragma unroll
     for (int dir = 0; dir < 2; ++dir) {
-        const int sign = dir ? 1 : -1, stride = q_step * sign;
         int left = dir ? min(rq, t_len - t_pos - 1) : min(lq, t_pos + 1);
         const int covered = dir ? PACK - 1 - split : split + 1;
         float e = 0.f, j = 0.f, be = 0.f, bj = 0.f;
@@ -2928,45 +3904,61 @@ __device__ __forceinline__ float packet_extension(
         for (int m = 0; m < PACK; ++m) {
             const int x = dir ? m : PACK - 1 - m;
             const int dist = dir ? x - split - 1 : split - x;
-            if (unsigned(dist) < unsigned(left)) {
+            if ((unsigned(dist)<unsigned(left))) {
                 e += u[x]; j += v[x]; be = fmaxf(be, e); bj = fmaxf(bj, j);
                 if ((be - e > 5.5f) & (bj - j > 5.5f)) left = 0;
             }
         }
-        int p = block + sign;
-        int qi = q_pos + (covered + dir) * stride;
-        left -= covered;
-        while (left > 0) {
-            const Packet packet = packets[p];
+        ae[dir]=e; aj[dir]=j; emax[dir]=be;jmax[dir]=bj; remain[dir]=left-covered;
+    }
+    // The two ordered extensions have independent stopping times. Schedule
+    // the right suffix as soon as the left is done, rather than waiting
+    // for the longest left suffix of the entire warp.
+    const int second=q_pos+q_step*(PACK-split);
+    int left=remain[0], p=block-1, qi=q_pos-q_step*(split+1);
+    float e=ae[0], j=aj[0],be=emax[0],bj=jmax[0];
+    Packet raw=prefix;
+    bool right=false;
+    while(true){
+        if(left<=0){
+            if(right || remain[1]<=0)break;
+            right=true; emax[0]=be; jmax[0]=bj;
+            e=ae[1];j=aj[1];be=emax[1];bj=jmax[1];
+            left=remain[1];p=block+1;qi=second;raw=suffix;
+        }
+        const int sign=right?1:-1, stride=q_step*sign;
+        const Packet next=packets[p+(left>PACK?sign:0)];
+        const Packet packet=right?raw:reverse_packet(raw);
             float se[PACK], sj[PACK];
             #pragma unroll
             for (int m = 0; m < PACK; ++m) {
-                const unsigned v = packet.symbol(dir ? m : PACK - 1 - m);
+                const unsigned v = packet.symbol(m);
                 const unsigned a = v & 31u, t = (v >> 5) & 31u;
                 const int q_idx_s = qi + stride * m;
                 const QRecord q = rec[q_idx_s];
                 const float bi = q.bh + (has_tbias ? float(v >> 10) * .01f : 0.f);
                 se[m] = b62[(q.row & 65535u) + a];
-                const float sp = (qprof_w != nullptr && (unsigned)q_idx_s < (unsigned)q_len && q.al > 0.f && t < 20u) ? (float(__ldg(&qprof_w[q_idx_s * 20 + int(t)])) * 0.0625f) : m3di[(q.row >> 16) + t];
+                const float sp = qprof_w ? float(qprof_w[q_idx_s*20+int(t)])*.0625f : m3di[(q.row>>16)+t];
                 sj[m] = (a < 20 && t < 20) ? q.om * se[m] + q.al * (sp - bi) : se[m];
             }
             // Preserve the first simultaneous drop, independently on each
             // side. Invalid suffixes cannot update either reported maximum.
             unsigned dropped = 0;
+            float peak_e=be,peak_j=bj;
             #pragma unroll
-            for (int m = 0; m < PACK; ++m) {
-                e += se[m]; j += sj[m];
-                const bool live = (dropped == 0) & (m < left);
-                be = live ? fmaxf(be, e) : be;
-                bj = live ? fmaxf(bj, j) : bj;
-                dropped |= (be - e > 5.5f) & (bj - j > 5.5f);
+            for(int m=0;m<PACK;++m){
+                e+=se[m]; j+=sj[m];
+                const bool stop=(peak_e-e>5.5f)&(peak_j-j>5.5f);
+                peak_e=fmaxf(peak_e,e);
+                peak_j=fmaxf(peak_j,j);
+                const bool live=(dropped==0)&(m<left);
+                if(live){be=peak_e;bj=peak_j;}
+                dropped|=stop;
             }
-            if (dropped) break;
-            left -= PACK; qi += stride * PACK; p += sign;
-        }
-        emax[dir] = be; jmax[dir] = bj;
+        left=dropped?0:left-PACK;
+        qi+=stride*PACK;p+=sign;raw=next;
     }
-    return fmaxf(emax[0] + emax[1], jmax[0] + jmax[1]);
+    return fmaxf(be+(right?emax[0]:emax[1]),bj+(right?jmax[0]:jmax[1]));
 }
 
 template<bool PACKETS>
@@ -3037,6 +4029,224 @@ __device__ __forceinline__ float _gpu_ungapped_packed(
     return fmaxf(ble + bre, blj + brj);
 }
 
+
+namespace bound {
+constexpr int Scale=64, Words=42, Width=8, Edge=(Width-1)*3;
+constexpr unsigned Origin=0x80008000u,Flags=Origin;
+static_assert(Width*24*Scale < (1<<14));
+struct Upper {int amino[21],state[21];};
+static_assert(sizeof(Upper)==Words*4);
+// For screening only: remove the nonnegative target composition charge.
+// The remaining joint contribution separates into one weighted amino
+// term and one weighted state term, each rounded towards positive infinity.
+__global__ void condense(const int64_t* starts,int n,const Packet* data,uint4* out){
+    const auto size=starts[n];
+    const int64_t width=(size+7)/8+4;
+    for(int64_t index=blockIdx.x*blockDim.x+threadIdx.x;index<width;index+=int64_t(gridDim.x)*blockDim.x){
+        uint4 v{};
+        #pragma unroll
+        for(int k=0;k<Width;k++){
+            const int64_t at=(index-2)*8+k;
+            unsigned x=0;
+            if(uint64_t(at)<uint64_t(size)){
+                x=data[at/PACK].symbol(at%PACK)&1023u;
+                if((x&31)>=20)x=20*33;
+            }
+            if(k/2==0)v.x|=x<<(16*(k&1));
+            if(k/2==1)v.y|=x<<(16*(k&1));
+            if(k/2==2)v.z|=x<<(16*(k&1));
+            if(k/2==3)v.w|=x<<(16*(k&1));
+        }
+        out[index]=v;
+    }
+}
+__global__ void prepare(int first,int sw,int stride,int count,int charge,
+        const int* wq,const int* off,const int* len,const int64_t* starts,
+        const uint8_t* aa,const uint8_t* st,const float* al,const float* bi,
+        const int8_t* pr,Upper* field,int* status){
+    const int w=blockIdx.x,i=w+first,n=len[i];
+    const auto qs=starts[wq[i]]+off[i];
+    auto dst=field+w*count;
+    for(int k=threadIdx.x;k<20*20;k+=blockDim.x){
+        if(!(fabsf(c_b62_T[k])<=4.f))atomicExch(status+w*2+1,1);
+    }
+    // At most 1088 terms of magnitude below 24. The error in each
+    // rounded addition plus eight elementary operations on operands
+    // of magnitude below 32 is covered by this additive allowance.
+    constexpr double u=0x1p-24;
+    double r=(n+8.)*u;
+    const double margin=32.*r/(1.-r);
+    for(int p=threadIdx.x;p<n+2*Edge;p+=blockDim.x){
+        const int j=p-Edge;
+        Upper row={};
+        if(unsigned(j)<unsigned(n)){
+            const auto here=qs+j;
+            const int x=aa[here],t=st[here]&31;
+            const float weight=x<20 && t<20 && al[here]>0?al[here]:0.f;
+            const float b=bi[here]*(charge?.5f:1.f);
+            if(!(weight<=1.f && fabsf(b)<=8.f))atomicExch(status+2*w+1,1);
+            #pragma unroll
+            for(int h=0;h<21;h++){
+                const float e=(x>=20 || h==20)?-2.f:c_b62_T[x*20+h];
+                const int hi=__double2int_ru((double(e)+margin)*Scale);
+                const int lo=__double2int_ru((double((1.f-weight)*e)+margin)*Scale);
+                row.amino[h]=hi*65536+lo;
+                const double value=h<20 ? double(pr[here*20+h])*.0625-double(b) : 4.;
+                row.state[h]=__double2int_ru(double(weight)*value*Scale);
+            }
+        }
+        dst[p]=row;
+    }
+}
+// The pilot already evaluated exact scores in every warp-sized group
+// of seed tasks. Since each occupied target holds an attained maximum,
+// the bottom of the kth occupied score bin is a lower bound on the final
+// kth distinct target, including collisions and ties. A sparse pilot can
+// only make the bound looser.
+__global__ void floor_scores(int n,int k,uint64_t* scores,int* cuts){
+    __shared__ unsigned bins[256];
+    int w=blockIdx.x;
+    if(threadIdx.x<256)bins[threadIdx.x]=0;
+    __syncthreads();
+    for(int j=threadIdx.x;j<n;j+=blockDim.x){
+        auto u=scores[int64_t(w)*n+j];
+        if(u){
+            unsigned v=__float2uint_rd(__uint_as_float(unsigned(u>>32)));
+            atomicAdd(bins+min(v,255u),1u);
+        }
+    }
+    __syncthreads();
+    if(threadIdx.x==0){
+        int need=k,floor=2;
+        for(int j=255;j>2;--j){need-=int(bins[j]);if(need<=0){floor=j;break;}}
+        cuts[2*w]=floor;
+    }
+}
+__device__ unsigned highest(unsigned x,unsigned y,unsigned z){
+#if __CUDA_ARCH__>=900 && __CUDACC_VER_MAJOR__>=12
+    return __vimax3_u16x2(x,y,z);
+#else
+    return __vmaxu2(__vmaxu2(x,y),z);
+#endif
+}
+
+// Return the eight consecutive lanes beginning at residue r of the pair.
+__device__ __forceinline__ uint4 span_words(uint4 a,uint4 b,int r){
+    const bool h=r&4,m=r&2;
+    const unsigned v0=h?a.z:a.x,v1=h?a.w:a.y,v2=h?b.x:a.z;
+    const unsigned v3=h?b.y:a.w,v4=h?b.z:b.x,v5=h?b.w:b.y;
+    const unsigned u0=m?v1:v0,u1=m?v2:v1,u2=m?v3:v2,u3=m?v4:v3,u4=m?v5:v4;
+    return make_uint4(__funnelshift_r(u0,u1,r*16),__funnelshift_r(u1,u2,r*16),
+                      __funnelshift_r(u2,u3,r*16),__funnelshift_r(u3,u4,r*16));
+}
+template<bool Forward>
+__device__ __forceinline__ unsigned stream_upper(const Upper* field,int step,int remaining,
+        const uint4* text,int offset,uint4 pivot,uint4 raw,unsigned drop){
+    constexpr int sign=Forward?1:-1;
+    unsigned sum=Origin,peak=sum;
+    while(remaining>0){
+        const uint4 next=text[remaining>8?sign*2:0];
+        const uint4 v=span_words(Forward?pivot:raw,Forward?raw:pivot,offset);
+        unsigned score[Width];
+        #pragma unroll
+        for(int m=0;m<Width;m++){
+            int k=Forward?m:7-m;
+            const unsigned w=k<4?(k<2?v.x:v.y):(k<6?v.z:v.w);
+            const auto& r=field[m*(step*sign)];
+            const unsigned a=(w>>(16*(k&1)))&31u,t=(w>>(16*(k&1)+5))&31u;
+            score[m]=unsigned(r.amino[a]+r.state[t]);
+        }
+        #pragma unroll
+        for(int m=0;m<Width;m+=2){
+            unsigned s=sum+score[m];sum=s+score[m+1];peak=highest(peak,s,sum);
+        }
+        if(!((peak-sum-drop)&Flags))break;
+        remaining-=8;
+        if(remaining>0 && ((sum^(sum<<1))&Flags)!=Flags)return ~0u;
+        if(remaining>0){text+=sign;pivot=raw;raw=next;field+=step*sign*Width;}
+    }
+    return peak;
+}
+__device__ __forceinline__ bool unresolved(const Upper* field,int n,int qp,int step,
+        const uint4* text,uint4 page,int pos,unsigned drop,unsigned limit){
+    const auto end=int64_t(page.y)+pos+1;
+    auto addr=text+(end>>3);
+    const uint4 l=addr[-1],r=addr[1],mid=addr[0];
+    const int lq=(step==1?qp:qp/3)+1;
+    const int rq=(step==1?n-qp-1:(n-qp-1)/3);
+    unsigned a=stream_upper<false>(field+qp,step,min(lq,pos+1),addr,end&7,mid,l,drop);
+    unsigned b=stream_upper<true>(field+qp+step,step,min(rq,int(page.z-1-pos)),addr,end&7,mid,r,drop);
+    return max((a&65535u)+(b&65535u)-65536u,(a>>16)+(b>>16)-65536u)>=limit;
+}
+
+__global__ void __launch_bounds__(512) screen(int first,int sw,int desired,
+        const int* len,int step,const Upper* field,int count,const uint4* text,
+        const int* cuts,TblPtrs tp,const SeedTask* tasks,const int* nt,int task_width,uint4* proof){
+    const int window=blockIdx.x%sw,g=blockIdx.x/sw,n=nt[window];
+    if(n<=0 || n>task_width)return;
+    const int groups=min(desired,(n+15)/16);
+    if(g>=groups)return;
+    const int lower=int(int64_t(g)*n/groups),upper=int(int64_t(g+1)*n/groups);
+    const auto mt=tasks+int64_t(window)*task_width+(n<=task_width/2?task_width-n:0);
+    extern __shared__ int local[];
+    const auto source=reinterpret_cast<const int*>(field+window*count);
+    const int width=len[first+window];
+    const int threshold=cuts[2*window];
+    bool needed=cuts[2*window+1]==0 && threshold>2;
+    if(needed){
+        for(int k=threadIdx.x;k<Words*(width+2*Edge);k+=blockDim.x)local[k]=source[k];
+    }
+    __shared__ int next;
+    if(threadIdx.x==0)next=lower;
+    __syncthreads();
+    // A final float subtraction or sum is smaller than one quantum
+    // away from its real value. Do not reject equality.
+    const unsigned drop=(unsigned(5.5*Scale)+1u)*65537u;
+    const unsigned floor=threshold*Scale-1;
+    const auto rec=reinterpret_cast<const Upper*>(local)+Edge;
+    const int lane=threadIdx.x&31;
+    while(true){
+        int slot=!lane?atomicAdd(&next,1):0;
+        slot=__shfl_sync(~0u,slot,0);
+        if(slot>=upper)break;
+        const SeedTask st=mt[slot];
+        const auto ptr=tp.pt[st.tbl&127]+st.ls;
+        uint4 row={};
+        // Every 32nd task already contributed its exact scores.
+        if(!(slot%32)){
+            if(!lane)proof[int64_t(window)*task_width+slot]=row;
+            continue;
+        }
+        for(int base=0;base<st.len;base+=32){
+            const int offset=base+lane;
+            bool keep=offset<st.len;
+            if(keep && needed){
+                const unsigned code=__ldcs(ptr+offset);
+                auto page=__ldg(tp.pages+(code>>tp.page_bits));
+                const int pos=page.w+(code&((1u<<tp.page_bits)-1u));
+                keep=unresolved(rec,width,st.pos,step,text,page,pos,drop,floor);
+            }
+            const unsigned mask=__ballot_sync(~0u,keep);
+            if(!base)row.x=mask;
+            if(base==32)row.y=mask;
+            if(base==64)row.z=mask;
+            if(base==96)row.w=mask;
+        }
+        if(!lane)proof[int64_t(window)*task_width+slot]=row;
+    }
+}
+}  // namespace bound
+extern "C" int parallax_cuda_cert_span(int width){
+    if(width<1 || width>1088)return 0;
+    const int bytes=(int(sizeof(bound::Upper))*(width+2*bound::Edge)+15)&~15;
+    cudaFuncAttributes attr{};
+    if(cudaFuncGetAttributes(&attr,bound::screen)!=cudaSuccess || attr.binaryVersion<90)return 0;
+    int dev=0,max_dynamic=0;
+    if(cudaGetDevice(&dev)!=cudaSuccess || cudaDeviceGetAttribute(&max_dynamic,cudaDevAttrMaxSharedMemoryPerBlockOptin,dev)!=cudaSuccess
+            || bytes+int(attr.sharedSizeBytes)>max_dynamic)return 0;
+    if(cudaFuncSetAttribute(bound::screen,cudaFuncAttributeMaxDynamicSharedMemorySize,bytes)!=cudaSuccess)return 0;
+    return bytes;
+}
 template <int PASS, bool PACKETS>
 __global__ void __launch_bounds__(256, 3) pref_pass_multi_kernel(
     int32_t w_base, int32_t s_win, int32_t g_ctas,
@@ -3049,7 +4259,7 @@ __global__ void __launch_bounds__(256, 3) pref_pass_multi_kernel(
     int32_t max_tpw, int32_t* __restrict__ cursors,
     uint64_t* __restrict__ scratch_b1, uint32_t* __restrict__ scratch_b2,
     float* __restrict__ replay, int32_t replay_tiles,
-    const int8_t* __restrict__ qprof_f = nullptr
+    const int8_t* __restrict__ qprof_f = nullptr,const uint4* proof=nullptr
 ) {
     int32_t sw = blockIdx.x % s_win;
     if (sw >= s_win) return;
@@ -3061,15 +4271,20 @@ __global__ void __launch_bounds__(256, 3) pref_pass_multi_kernel(
     // has a separate cursor; both passes use the same physical slot for
     // score replay even when the claiming warps or block order differ.
     const int group = blockIdx.x / s_win;
-    const int chunks = min(g_ctas, 1 + (nt_w - 1) / int(blockDim.x / warpSize));
+    const int jobs=PASS==2?1+(nt_w-1)/32:PASS==3?1+(nt_w-1)/8:nt_w;
+    const int chunks = min(g_ctas, 1 + (jobs - 1) / int(blockDim.x / warpSize));
     if (group >= chunks) return;
-    const int first = int(int64_t(group) * nt_w / chunks);
-    const int stop = int(int64_t(group + 1) * nt_w / chunks);
+    const int first = int(int64_t(group) * jobs / chunks);
+    const int stop = int(int64_t(group + 1) * jobs / chunks);
     __shared__ int next_in_group;
     if (!threadIdx.x) next_in_group = first;
     __shared__ float sh_b62[441], sh_m3di[441];
     __shared__ QRecord window[1088 + 2 * HALO];
     QRecord* rec = window + HALO;
+    // Shared signed rows include both query overhangs. One extra
+    // byte also covers sentinel column 20 in the final padded row.
+    __shared__ int8_t bands[PACKETS?20*(1088+2*HALO)+1:1];
+    int8_t* table=bands+(PACKETS?20*HALO:0);
 
 
     int32_t wi = w_base + sw;
@@ -3084,7 +4299,14 @@ __global__ void __launch_bounds__(256, 3) pref_pass_multi_kernel(
         sh_b62[i]=ok?c_b62_T[row*20+col]:-2.f;
         sh_m3di[i]=ok?c_m3di[row*20+col]:0.f;
     }
-    if (q_in_smem && (PASS == 0 || nt_w > replay_tiles)) {
+    if (q_in_smem && (PASS != 1 || nt_w > replay_tiles)) {
+        if (qprof_f) {
+            const unsigned count=unsigned(q_len)*20;
+            for(int i=threadIdx.x;i<(q_len+2*HALO)*20+1;i+=blockDim.x){
+                const int j=i-HALO*20;
+                bands[i]=unsigned(j)<count?qprof_f[qs*20+j]:0;
+            }
+        }
         if (threadIdx.x < HALO) {
             rec[int(threadIdx.x) - HALO] = {0, 0, 1, 0};
             rec[q_len + threadIdx.x] = {0, 0, 1, 0};
@@ -3112,10 +4334,59 @@ __global__ void __launch_bounds__(256, 3) pref_pass_multi_kernel(
     const int lane = threadIdx.x & 31;
     const bool htb = (has_tbias != 0);
 
+    if constexpr(PASS==3){
+        // Thirty-two masks describe eight complete posting packets.
+        // Scan their cardinalities, then gather every unresolved occurrence
+        // into a coalesced warp before running the literal score operation.
+        __shared__ unsigned active[8][32];
+        unsigned* list=active[threadIdx.x/32];
+        const auto* mask=reinterpret_cast<const unsigned*>(proof+int64_t(sw)*max_tpw);
+        while(true){
+            int id=!lane?atomicAdd(&next_in_group,1):0;
+            id=__shfl_sync(~0u,id,0);
+            if(id>=stop)break;
+            const int base=8*id,task=base+(lane>>2);
+            unsigned set=task<nt_w?mask[int64_t(base)*4+lane]:0u;
+            const int own=__popc(set);
+            int last=own;
+            #pragma unroll
+            for(int k=1;k<32;k<<=1){
+                int add=__shfl_up_sync(~0u,last,k);
+                if(lane>=k)last+=add;
+            }
+            int rank=last-own;
+            const int count=__shfl_sync(~0u,last,31);
+            for(int start=0;start<count;start+=32){
+                while(rank<last && rank<start+32){
+                    list[rank-start]=lane*32+__ffs(set)-1;
+                    set&=set-1;
+                    ++rank;
+                }
+                __syncwarp();
+                if(start+lane<count){
+                    const unsigned x=list[lane];
+                    const SeedTask st=mt[base+(x>>7)];
+                    const unsigned code=tp.pt[st.tbl&127u][st.ls+(x&127)];
+                    const uint4 page=tp.pages[code>>tp.page_bits];
+                    const int pos=page.w+(code&((1u<<tp.page_bits)-1u));
+                    const float score=packet_extension(sh_b62,sh_m3di,rec,q_len,st.pos,q_step,
+                            tp32,page.y,page.z,pos,htb,table);
+                    if(score>=2.f){
+                        const int diag=st.pos-q_step*pos;
+                        const auto key=(uint64_t(_f2u_pos(score))<<32)|uint32_t(diag+0x40000000);
+                        if(key>s_b1[page.x])atomicMax((unsigned long long*)(s_b1+page.x),(unsigned long long)key);
+                    }
+                }
+                __syncwarp();
+            }
+        }
+        return;
+    } else {
     while (true) {
         int32_t ti_idx = (lane == 0) ? atomicAdd(&next_in_group, 1) : 0;
         ti_idx = __shfl_sync(0xffffffffu, ti_idx, 0);
         if (ti_idx >= stop) break;
+        if constexpr(PASS==2)ti_idx*=32;
         SeedTask st = mt[ti_idx];
         if constexpr (PASS == 1) { if (st.tbl & 0x80u) continue; }
         const uint8_t real_tbl = st.tbl & 0x7Fu;
@@ -3138,10 +4409,10 @@ __global__ void __launch_bounds__(256, 3) pref_pass_multi_kernel(
                 tpos = (int32_t)__ldcs(&pp_arr[off]);
             }
             int32_t diag = (q_step == 1) ? (pos - tpos) : (pos - 3 * tpos);
-            if constexpr (PASS == 0) {
+            if constexpr (PASS != 1) {
                 int64_t ts = tp.pages ? (int64_t)page.y : __ldg(&t_offsets[t_id]);
                 int64_t te = tp.pages ? ts + (int64_t)page.z : __ldg(&t_offsets[t_id + 1]);
-                float u = q_in_smem ? packet_extension(sh_b62, sh_m3di, rec, q_len, pos, q_step, tp32, ts, (int32_t)(te - ts), tpos, htb, qprof_w) : _gpu_ungapped_packed<PACKETS>(sh_b62, sh_m3di, qa, q3, qal, qbi, q_len, pos, q_step, tp32, ts, (int32_t)(te - ts), tpos, htb, qprof_w);
+                float u = q_in_smem ? packet_extension(sh_b62, sh_m3di, rec, q_len, pos, q_step, tp32, ts, (int32_t)(te - ts), tpos, htb, qprof_w?table:nullptr) : _gpu_ungapped_packed<PACKETS>(sh_b62, sh_m3di, qa, q3, qal, qbi, q_len, pos, q_step, tp32, ts, (int32_t)(te - ts), tpos, htb, qprof_w);
                 if (cache) values[off] = u;
                 if (u >= 2.0f) {
                     uint64_t pack = ((uint64_t)_f2u_pos(u) << 32) | (uint64_t)(uint32_t)(diag + 0x40000000);
@@ -3156,10 +4427,11 @@ __global__ void __launch_bounds__(256, 3) pref_pass_multi_kernel(
                 else { if (dd == 0 || ((dd % 3) == 0 && dd <= 9) || dd > 180) continue; }
                 int64_t ts = tp.pages ? (int64_t)page.y : __ldg(&t_offsets[t_id]);
                 int64_t te = tp.pages ? ts + (int64_t)page.z : __ldg(&t_offsets[t_id + 1]);
-                float u = cache ? values[off] : (q_in_smem ? packet_extension(sh_b62, sh_m3di, rec, q_len, pos, q_step, tp32, ts, (int32_t)(te - ts), tpos, htb, qprof_w) : _gpu_ungapped_packed<PACKETS>(sh_b62, sh_m3di, qa, q3, qal, qbi, q_len, pos, q_step, tp32, ts, (int32_t)(te - ts), tpos, htb, qprof_w));
+                float u = cache ? values[off] : (q_in_smem ? packet_extension(sh_b62, sh_m3di, rec, q_len, pos, q_step, tp32, ts, (int32_t)(te - ts), tpos, htb, qprof_w?table:nullptr) : _gpu_ungapped_packed<PACKETS>(sh_b62, sh_m3di, qa, q3, qal, qbi, q_len, pos, q_step, tp32, ts, (int32_t)(te - ts), tpos, htb, qprof_w));
                 if (u >= 2.0f) { uint32_t u_u = _f2u_pos(u); if (u_u > s_b2[t_id]) atomicMax(&s_b2[t_id], u_u); }
             }
         }
+    }
     }
 }
 
@@ -3262,7 +4534,65 @@ __device__ __forceinline__ TopKey top_sorted_tile(TopKey key, bool descending, T
     return key;
 }
 
-__global__ void pref_topk_finalize_kernel(
+// One register per 512-key strip. Sort alternating strips in opposite
+// directions. The long-distance half of each subsequent bitonic merge
+// is lane-local; the short-distance half reuses the warp/CTA network.
+template<int N> struct PrefixKeys {
+    static_assert(N>0 && !(N&(N-1)));
+    TopKey data[N];
+    __device__ void merge(int span,bool descending,TopKey* workspace){
+        #pragma unroll
+        for(int s=N/2;s;s>>=1){
+            if(s>=span)continue;
+            #pragma unroll
+            for(int i=0;i<N;++i){
+                if(i&s)continue;
+                const TopKey a=data[i],b=data[i|s];
+                const bool larger=(!(i&span))==descending;
+                data[i]=larger?max(a,b):min(a,b);
+                data[i|s]=larger?min(a,b):max(a,b);
+            }
+        }
+        #pragma unroll
+        for(int i=0;i<N;++i)
+            data[i]=top_merge(data[i],512,(!(i&span))==descending,workspace);
+    }
+    template<typename Getter>
+    __device__ void take(int n,Getter value,TopKey* workspace){
+        #pragma unroll
+        for(int i=0;i<N;++i)data[i]=0;
+        for(int base=0;base<n;base+=512*N){
+            PrefixKeys block;
+            #pragma unroll
+            for(int i=0;i<N;++i){
+                int at=base+512*i+int(threadIdx.x);
+                TopKey key=at<n?value(at):0;
+                block.data[i]=top_sorted_tile(key,(!(i&1))==(!base),workspace);
+            }
+            #pragma unroll
+            for(int width=2;width<=N;width*=2)block.merge(width,!base,workspace);
+            #pragma unroll
+            for(int i=0;i<N;++i)data[i]=base?max(data[i],block.data[i]):block.data[i];
+            if(base)merge(N,true,workspace);
+        }
+    }
+    __device__ void store(int k,int *ids,float *values) const {
+        #pragma unroll
+        for(int i=0;i<N;++i){
+            int j=512*i+int(threadIdx.x);
+            if(j<k){ids[j]=int(~unsigned(data[i]));values[j]=__uint_as_float(data[i]>>32);}
+        }
+    }
+};
+
+template<typename Getter>
+__device__ inline void ordered_keys(int count,int k,int* ids,float* values,Getter get,TopKey* tmp){
+    // Four stripes give one 32-byte vector of key state per thread.
+    if(k<=512){PrefixKeys<1> panel;panel.take(count,get,tmp);panel.store(k,ids,values);}
+    else {PrefixKeys<4> panel;panel.take(count,get,tmp);panel.store(k,ids,values);}
+}
+
+__global__ void __launch_bounds__(512) pref_topk_finalize_kernel(
     int32_t w_base, int32_t s_win, int32_t n_targets, int32_t top_k_out, int32_t max_fin,
     uint32_t* __restrict__ scratch_b2, const int32_t* __restrict__ g_nfin,
     int32_t* __restrict__ g_fin_tid, float* __restrict__ g_fin_sc,
@@ -3283,25 +4613,13 @@ __global__ void pref_topk_finalize_kernel(
     float* fs = g_fin_sc + (int64_t)sw * max_fin;
     int32_t k_lim = min(top_k_out, n_targets);
 
-    if (nf <= max_fin && k_lim <= 512) {
+    if (nf <= max_fin && k_lim <= 4*512) {
         __shared__ TopKey tmp[512];
-        TopKey prefix = 0;
-        for (int j = 0; j < nf; j += 512) {
-            const int i = j + tid;
-            TopKey key = 0;
-            if (i < nf) {
-                const uint32_t t = (uint32_t)ft[i];
-                key = ((TopKey)__float_as_uint(fs[i]) << 32) | (TopKey)(~t);
-                s_b2[t] = 0u;
-            }
-            key = top_sorted_tile(key, j == 0, tmp);
-            if (j == 0) prefix = key;
-            else prefix = top_merge(prefix > key ? prefix : key, 512, true, tmp);
-        }
-        if (tid < k_lim && prefix) {
-            out_t[tid] = (int32_t)(~(uint32_t)prefix);
-            out_s[tid] = __uint_as_float((uint32_t)(prefix >> 32));
-        }
+        ordered_keys(nf,k_lim,out_t,out_s,[&](int i){
+            const uint32_t t=uint32_t(ft[i]);
+            s_b2[t]=0u;
+            return (TopKey(__float_as_uint(fs[i]))<<32)|TopKey(~t);
+        },tmp);
         return;
     }
 
@@ -3500,9 +4818,10 @@ int parallax_cuda_profile_packets(
     const float *exponential, float* table, cudaStream_t stream, int lanes
 ) {
     if(rows<=0)return 0;
-    if(lanes!=4 && lanes!=6)return int(cudaErrorInvalidValue);
+    if(lanes!=4 && lanes!=6 && lanes!=8)return int(cudaErrorInvalidValue);
     const int grid=1+(rows-1)/lanes;
     if(lanes==4)profile_packets_kernel<4><<<grid,256,0,stream>>>(base,rows,query,centroid,exponential,table);
+    else if(lanes==8)profile_packets_kernel<8><<<grid,256,0,stream>>>(base,rows,query,centroid,exponential,table);
     else if(lanes==6)profile_packets_kernel<6><<<grid,256,0,stream>>>(base,rows,query,centroid,exponential,table);
     else return int(cudaErrorInvalidValue);
     return int(cudaGetLastError());
@@ -3790,6 +5109,7 @@ int parallax_cuda_prefilter_prof(
     if (W <= 0 || n_targets <= 0 || top_k_out <= 0) return 0;
     const int32_t q_step = (q_stride == 1) ? 1 : 3;
     TblPtrs tp; tp.pages = pages; tp.page_bits = page_bits;
+    const bool screening=(has_tbias&8) && nb_only && pages && replay && qprof;
     tp.ranked = pages && (has_tbias & 4);
     has_tbias &= 3;
     tp.ind[0]=m6_i;  tp.pt[0]=m6_t;  tp.pp[0]=m6_p;
@@ -3800,6 +5120,12 @@ int parallax_cuda_prefilter_prof(
     tp.ind[5]=d5s_i; tp.pt[5]=d5s_t; tp.pp[5]=d5s_p;
 
     cudaMemsetAsync(d_overflow, 0, sizeof(int32_t), stream);
+    uint4* condensed=nullptr;
+    if(screening){
+        auto tail=reinterpret_cast<unsigned char*>(replay)+int64_t(s_win)*replay_tiles;
+        condensed=reinterpret_cast<uint4*>(tail)+int64_t(s_win)*max_tpw;
+        bound::condense<<<g_ctas,256,0,stream>>>(to,n_targets,reinterpret_cast<const Packet*>(tp32),condensed);
+    }
     for (int32_t wb = 0; wb < W; wb += s_win) {
         int32_t sw = min(s_win, W - wb);
         pref_prep_tasks_kernel<<<sw, 256, 0, stream>>>(
@@ -3809,12 +5135,27 @@ int parallax_cuda_prefilter_prof(
         );
         // A packed view is advertised only by the packet encoder.
         // Legacy callers pass 0 (plain) or 1 (plain with bias).
-        if (has_tbias & 2) {
+        if(screening){
+            const int nbytes=replay_tiles;
+            const int count=nbytes/int(sizeof(bound::Upper));
+            auto field=reinterpret_cast<bound::Upper*>(replay);
+            auto proof=reinterpret_cast<uint4*>(reinterpret_cast<uint8_t*>(replay)+int64_t(s_win)*nbytes);
+            pref_pass_multi_kernel<2,true><<<sw*g_ctas,256,0,stream>>>(
+                wb,sw,g_ctas,wq,wo,wl,qo,qa,q3,qal,qbi,to,tp32,tp,n_targets,q_step,has_tbias&1,
+                (SeedTask*)tasks_buf,n_tasks,max_tpw,cursors,s_b1,s_b2,nullptr,0,qprof);
+            bound::prepare<<<sw,256,0,stream>>>(wb,sw,q_step,count,has_tbias&1,wq,wo,wl,qo,qa,q3,qal,qbi,qprof,field,cursors);
+            bound::floor_scores<<<sw,512,0,stream>>>(n_targets,top_k_out,s_b1,cursors);
+            bound::screen<<<sw*g_ctas,512,nbytes,stream>>>(wb,sw,g_ctas,wl,q_step,field,count,
+                condensed+2,cursors,tp,(SeedTask*)tasks_buf,n_tasks,max_tpw,proof);
+            pref_pass_multi_kernel<3,true><<<sw*g_ctas,256,0,stream>>>(
+                wb,sw,g_ctas,wq,wo,wl,qo,qa,q3,qal,qbi,to,tp32,tp,n_targets,q_step,has_tbias&1,
+                (SeedTask*)tasks_buf,n_tasks,max_tpw,cursors,s_b1,s_b2,nullptr,0,qprof,proof);
+        }else if (has_tbias & 2) {
             pref_pass_multi_kernel<0,true><<<sw * g_ctas, 256, 0, stream>>>(
                 wb, sw, g_ctas, wq, wo, wl, qo, qa, q3, qal, qbi, to, tp32, tp,
                 n_targets, q_step, has_tbias & 1, (SeedTask*)tasks_buf, n_tasks, max_tpw, cursors, s_b1, s_b2, replay, replay_tiles, qprof
             );
-            pref_pass_multi_kernel<1,true><<<sw * g_ctas, 256, 0, stream>>>(
+            if(!nb_only)pref_pass_multi_kernel<1,true><<<sw * g_ctas, 256, 0, stream>>>(
                 wb, sw, g_ctas, wq, wo, wl, qo, qa, q3, qal, qbi, to, tp32, tp,
                 n_targets, q_step, has_tbias & 1, (SeedTask*)tasks_buf, n_tasks, max_tpw, cursors, s_b1, s_b2, replay, replay_tiles, qprof
             );
@@ -3823,7 +5164,7 @@ int parallax_cuda_prefilter_prof(
                 wb, sw, g_ctas, wq, wo, wl, qo, qa, q3, qal, qbi, to, tp32, tp,
                 n_targets, q_step, has_tbias, (SeedTask*)tasks_buf, n_tasks, max_tpw, cursors, s_b1, s_b2, replay, replay_tiles, qprof
             );
-            pref_pass_multi_kernel<1,false><<<sw * g_ctas, 256, 0, stream>>>(
+            if(!nb_only)pref_pass_multi_kernel<1,false><<<sw * g_ctas, 256, 0, stream>>>(
                 wb, sw, g_ctas, wq, wo, wl, qo, qa, q3, qal, qbi, to, tp32, tp,
                 n_targets, q_step, has_tbias, (SeedTask*)tasks_buf, n_tasks, max_tpw, cursors, s_b1, s_b2, replay, replay_tiles, qprof
             );
@@ -3930,7 +5271,7 @@ int parallax_cuda_prefilter_unified(
         g_hist, g_nfin, g_fin_tid, g_fin_sc, d_overflow, s_b1, s_b2, cand_t, cand_s, nullptr, 0, 0);
 }
 
-int32_t parallax_native_abi_version() { return 24; }
+int32_t parallax_native_abi_version() { return 25; }
 
 } // extern "C"
 
@@ -5324,6 +6665,17 @@ __device__ inline double fold_cf(double a, double b, double x) {
     return h;
 }
 
+// The CPU and GPU use the same operation order, with precise division
+// and no FMA contraction. Keep the platform log/exp on the CPU.
+__global__ void fold_fractions(int n,const double* input,double nu,double scale,double* cf){
+    const int64_t i=int64_t(blockIdx.x)*blockDim.x+threadIdx.x;
+    if(i>=n)return;
+    const double z=input[i];
+    if(z<=0.){cf[i]=0.;return;}
+    const double a=.5*nu,b=.5,u=z/scale,v=u*u,x=nu/(nu+v);
+    cf[i]=(x<(a+1.)/(a+b+2.))?fold_cf(a,b,x):fold_cf(b,a,fmax(1e-300,v/(nu+v)));
+}
+
 struct FoldLaw { double mu, sigma, nu, scale, beta, cal; };
 __device__ inline double fold_nats(float cos, double ql, double tl, double cf, FoldLaw law) {
     const double z = ((double)cos - law.mu) / law.sigma;
@@ -5371,6 +6723,12 @@ __global__ void fold_calibrate(int64_t count, int frames, const int32_t* qi, con
     }
     score[p] = v;
 }
+}
+
+extern "C" int parallax_cuda_fold_cf(int n,const double* z,double nu,double scale,double* cf,cudaStream_t stream){
+    if(n<=0)return int(cudaErrorInvalidValue);
+    fold_fractions<<<(int64_t(n)+255)/256,256,0,stream>>>(n,z,nu,scale,cf);
+    return int(cudaGetLastError());
 }
 
 extern "C" int parallax_cuda_fold_pairs(int64_t count, int width, int frames,
@@ -5638,4 +6996,34 @@ extern "C" int parallax_cuda_pack_profile_dual(
         t_vq, t_pq4, qp, ta, ts, tc, out_vq, out_pq4, out_hts, bad
     );
     return (int)cudaGetLastError();
+}
+
+// Read the centered target rows at the pair indices. All three frame
+// scores, including invalid-query placeholders, feed the original law.
+__global__ void fold_projections_1024(int n,int frames,const int* qi,const int* ti,
+             const float4* q,const float4* t,float* out,int up){
+    const int p=(int64_t(blockIdx.x)*blockDim.x+threadIdx.x)/32;
+    if(p>=n)return;
+    const int64_t k=int64_t(qi[p])*frames;
+    const float4 *b=t+int64_t(ti[p])*256;
+    for(int f=0;f<frames;++f){
+        const float4* a=q+(k+f)*256;
+        float4 s={};
+        #pragma unroll
+        for(int j=threadIdx.x&31;j<256;j+=32){
+            const float4 x=a[j], y=b[j];
+            s.x+=__fmul_rn(x.x,y.x);s.y+=__fmul_rn(x.y,y.y);
+            s.z+=__fmul_rn(x.z,y.z);s.w+=__fmul_rn(x.w,y.w);
+        }
+        float v=s.x+s.y+s.z+s.w;
+        #pragma unroll
+        for(int j=1;j<32;j<<=1)v+=__shfl_down_sync(~0u,v,up?j:16/j);
+        if(!(threadIdx.x&31))out[int64_t(p)*frames+f]=v<-1?-1:v>1?1:v;
+    }
+}
+extern "C" int parallax_cuda_fold_read(int n,int frames,const int* qi,const int* ti,
+             const float4* q,const float4* t,float* out,int up,cudaStream_t stream){
+    if(n<=0 || (frames!=1 && frames!=3))return int(cudaErrorInvalidValue);
+    fold_projections_1024<<<(int64_t(n)+7)/8,256,0,stream>>>(n,frames,qi,ti,q,t,out,up);
+    return int(cudaGetLastError());
 }

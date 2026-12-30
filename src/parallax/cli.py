@@ -44,8 +44,11 @@ def _apply_threads(threads: int | None, skip_heavy_imports: bool = False):
     if skip_heavy_imports:
         return
     try:
-        import torch
-        torch.set_num_threads(int(threads))
+        # New libraries read OMP_NUM_THREADS on import. Only an existing
+        # CPU pool needs a call into an already initialized framework.
+        loaded = sys.modules.get('torch')
+        if loaded is not None:
+            loaded.set_num_threads(int(threads))
     except Exception:
         pass
     try:
@@ -140,11 +143,11 @@ def build_native(cxx: str = "auto", nvcc: str = "nvcc", cuda_arch: str = "auto")
     if nvcc_bin:
         arch = cuda_arch
         if arch == "auto":
-            import torch
-            if torch.cuda.is_available():
-                maj, mn = torch.cuda.get_device_capability(0)
-                arch = f"sm_{maj}{mn}"
-            else:
+            from . import _cuda_runtime as driver
+            try:
+                active = driver.get_device_properties(0)
+                arch = f"sm_{active.major}{active.minor}"
+            except (OSError, AttributeError, driver.DriverError):
                 arch = "sm_80"
         out_cu = pkg_dir / "libparallax_cuda.so"
         try:
@@ -155,6 +158,16 @@ def build_native(cxx: str = "auto", nvcc: str = "nvcc", cuda_arch: str = "auto")
             print(f"Built {out_cu} (arch={arch})")
         except subprocess.CalledProcessError as e:
             print(f"CUDA build failed ({e}); CPU backend remains active.")
+        else:
+            from ._cuda_build import build_image
+            image = pkg_dir / "_native" / "encoder.fatbin"
+            flags = ["-ccbin", str(cxx_bin)] if cxx_bin else []
+            try:
+                build_image(nvcc_bin, csrc / "encoder.cu", image, flags)
+            except subprocess.CalledProcessError as e:
+                print(f"CUDA encoder build failed ({e}); existing GPU backends are unchanged.")
+            else:
+                print(f"Built {image}")
     else:
         print(f"Skipping CUDA build: {nvcc} not found.")
 
@@ -318,10 +331,11 @@ def _run(args, is_light):
             context = nullcontext()
             replicas = ()
             if args.devices:
-                import torch
-                if max(args.devices) >= torch.cuda.device_count():
+                from ._device import select
+                xp = select(args.devices[0])
+                if max(args.devices) >= xp.cuda.device_count():
                     raise ValueError("CUDA device does not exist")
-                context = torch.cuda.device(args.devices[0])
+                context = xp.cuda.device(args.devices[0])
                 args.device, replicas = "cuda", args.devices[1:]
             with context:
                 index(

@@ -10,6 +10,7 @@ for both blastx (q_stride=3) and blastp (q_stride=1).
 """
 
 from __future__ import annotations
+from ._device import backend, driver, fetch as to_host, send as to_device
 import ctypes
 import math
 import numpy as np
@@ -559,7 +560,7 @@ def _posting_tiles(offsets, residues, keys, tile):
     """Cut only between records. A single giant target stays whole."""
     if not 0 < tile < residues:
         return (), 0
-    starts = offsets.cpu().numpy()
+    starts = to_host(offsets)
     chunks = []
     peak = lo = 0
     while lo < len(starts) - 1:
@@ -577,16 +578,21 @@ def _posting_tiles(offsets, residues, keys, tile):
 
 
 def _mask_on_device(mask, device):
-    import torch
-    if not isinstance(mask, torch.Tensor):
+    xp = backend(device)
+    if xp.cuda is driver:
+        if isinstance(mask, xp.Buffer):
+            if mask.device != device or mask.dtype != xp.bool:
+                raise ValueError('Incompatible exclusion mask')
+            return mask
+        return to_device(np.ascontiguousarray(mask, dtype=bool), device)
+    if not isinstance(mask, xp.Tensor):
         data = np.ascontiguousarray(mask, dtype=bool)
-        mask = torch.from_numpy(data if data.flags.writeable else data.copy())
-    return mask.to(device=device, dtype=torch.bool)
+        mask = xp.from_numpy(data if data.flags.writeable else data.copy())
+    return mask.to(device=device, dtype=xp.bool)
 
 
 def build_block_seed_csr_cuda(t_gpu: dict, budget: int, stride: int = 1, seed_params=None, ban_masks=None, *, residue_tile=0, slab_bytes=None, _channels=(True, True), _images=None, _exclusions=None) -> dict | None:
     """Construct the exact transient CSR directly in device memory on the current stream."""
-    import torch
     offsets = t_gpu["t_offsets"]
     n_targets = offsets.numel() - 1
     n_aa = t_gpu["t_aa"].numel()
@@ -596,22 +602,25 @@ def build_block_seed_csr_cuda(t_gpu: dict, budget: int, stride: int = 1, seed_pa
         seed_params = choose_block_seed_params(n_aa)
     wm, nm, w3, n3, max_df = seed_params
     dev = offsets.device
+    xp = backend(dev)
     names = _TABLES
     nkeys = (nm,) * 4 + (n3,) * 2
+    arr_type = xp.Buffer if xp.cuda is driver else xp.Tensor
     if _images is not None and (_EMIT_IMAGE is None or len(_images) != len(nkeys) or any(
-            not isinstance(x, torch.Tensor) or x.device != dev or x.dtype != torch.int32
+            not isinstance(x, arr_type) or x.device != dev or x.dtype != xp.int32
             or not x.is_contiguous() or x.numel() != 2*((width+31)//32)+1 or x.ndim != 1
             for x, width in zip(_images, nkeys))):
         raise ValueError('Invalid device image for posting table')
     if _images is not None:
         if residue_tile or slab_bytes is not None:
             raise ValueError('A ranked view must cover one complete, prefiltered interval')
-        occupied = tuple(torch.stack([image[-1] for image in _images]).tolist())
+        tails = [image[-1] for image in _images]
+        occupied = tuple(xp.read_limits(tails) if xp.cuda is driver else xp.stack(tails).tolist())
         if any(not 0 <= a <= b for a, b in zip(occupied, nkeys)):
             raise ValueError('Invalid visible key count')
         nkeys = occupied
     page_bits, n_pages, need = _posting_layout(n_aa, n_targets, nkeys)
-    with torch.cuda.device(dev):
+    with xp.cuda.device(dev):
         if slab_bytes is not None and need + n_aa * len(names) * 4 > min(slab_bytes, budget):
             # Every projected word can contribute one 32-bit posting. One
             # additional word covers a packed target residue, even on older
@@ -629,20 +638,26 @@ def build_block_seed_csr_cuda(t_gpu: dict, budget: int, stride: int = 1, seed_pa
                 return None
         elif need > budget:
             return None
-        aa2m11 = torch.from_numpy(np.ascontiguousarray(AA_TO_M11, dtype=np.uint8)).to(dev)
+        aa2m11 = to_device(np.ascontiguousarray(AA_TO_M11, dtype=np.uint8), dev)
         counted = getattr(t_gpu, 'counted', None)
         def _is_int_df(m):
             if m is None:
                 return False
-            if isinstance(m, torch.Tensor):
-                return m.dtype in (torch.int32, torch.int64)
+            if isinstance(m, arr_type):
+                return m.dtype in (xp.int32, xp.int64)
             return isinstance(m, np.ndarray) and np.issubdtype(m.dtype, np.integer)
 
         def _gdf_on_device(m):
-            if isinstance(m, torch.Tensor):
-                return m.to(device=dev, dtype=torch.int64).contiguous()
+            if xp.cuda is driver:
+                if isinstance(m, xp.Buffer) and m.device == dev and m.dtype == xp.int64 and m.is_contiguous():
+                    return m
+                if isinstance(m, xp.Buffer):
+                    m = to_host(m)
+                return to_device(np.ascontiguousarray(m, dtype=np.int64), dev)
+            if isinstance(m, xp.Tensor):
+                return m.to(device=dev, dtype=xp.int64).contiguous()
             arr = np.ascontiguousarray(m, dtype=np.int64)
-            return torch.from_numpy(arr if arr.flags.writeable else arr.copy()).to(device=dev, dtype=torch.int64)
+            return xp.from_numpy(arr if arr.flags.writeable else arr.copy()).to(device=dev, dtype=xp.int64)
 
         if (shards and counted is not None and ban_masks is not None and stride == 1
                 and counted[0] == tuple(seed_params) and counted[1] is ban_masks):
@@ -652,7 +667,7 @@ def build_block_seed_csr_cuda(t_gpu: dict, budget: int, stride: int = 1, seed_pa
                 if _is_int_df(m):
                     g_d = _gdf_on_device(m)
                     gdf_list.append(g_d)
-                    ex_list.append(torch.zeros(g_d.numel(), dtype=torch.bool, device=dev))
+                    ex_list.append(xp.zeros(g_d.numel(), dtype=xp.bool, device=dev))
                 else:
                     gdf_list.append(None)
                     ex_list.append(_mask_on_device(m, dev))
@@ -660,13 +675,13 @@ def build_block_seed_csr_cuda(t_gpu: dict, budget: int, stride: int = 1, seed_pa
                         parameters=tuple(seed_params), aa2m11=aa2m11,
                         exclusions=ex_list, global_df=gdf_list,
                         w_m11=wm, n_m11_keys=nm, w_3di=w3, n_3di_keys=n3, max_df=max_df)
-        pages = torch.empty((n_pages, 4), dtype=torch.int32, device=dev)
-        stream = torch.cuda.current_stream(dev).cuda_stream
+        pages = xp.empty((n_pages, 4), dtype=xp.int32, device=dev)
+        stream = xp.cuda.current_stream(dev).cuda_stream
         out = {
             "w_m11": wm, "n_m11_keys": nm, "w_3di": w3, "n_3di_keys": n3, "max_df": max_df,
             "aa2m11": aa2m11, "page_bits": page_bits, "pages": pages,
         }
-        scratch = torch.empty(max(nkeys), dtype=torch.int32, device=dev)
+        scratch = xp.empty(max(nkeys), dtype=xp.int32, device=dev)
 
         def launch(tbl, ind=None, pt=None, seq_h=None, key_thr=None):
             cursor = scratch[:nkeys[tbl]].zero_()
@@ -697,15 +712,27 @@ def build_block_seed_csr_cuda(t_gpu: dict, budget: int, stride: int = 1, seed_pa
             gdf_list = []
             for table in range(len(names)):
                 counts = launch(table)
-                c64 = counts.to(torch.int64)
                 bm_t = ban_masks[table] if (ban_masks is not None and ban_masks[table] is not None) else None
-                if _is_int_df(bm_t):
-                    c64 = torch.maximum(c64, _gdf_on_device(bm_t))
-                    ban = torch.zeros(counts.numel(), dtype=torch.bool, device=dev)
-                elif bm_t is not None:
-                    ban = _mask_on_device(bm_t, dev)
+                if xp.cuda is driver:
+                    c64_np = to_host(counts).astype(np.int64)
+                    if _is_int_df(bm_t):
+                        bm_np = to_host(bm_t) if isinstance(bm_t, xp.Buffer) else np.asarray(bm_t, dtype=np.int64)
+                        c64_np = np.maximum(c64_np, bm_np.astype(np.int64, copy=False))
+                        ban = xp.zeros(counts.numel(), dtype=xp.bool, device=dev)
+                    elif bm_t is not None:
+                        ban = _mask_on_device(bm_t, dev)
+                    else:
+                        ban = xp.zeros(counts.numel(), dtype=xp.bool, device=dev)
+                    c64 = to_device(np.ascontiguousarray(c64_np, dtype=np.int64), dev)
                 else:
-                    ban = torch.zeros(counts.numel(), dtype=torch.bool, device=dev)
+                    c64 = counts.to(xp.int64)
+                    if _is_int_df(bm_t):
+                        c64 = xp.maximum(c64, _gdf_on_device(bm_t))
+                        ban = xp.zeros(counts.numel(), dtype=xp.bool, device=dev)
+                    elif bm_t is not None:
+                        ban = _mask_on_device(bm_t, dev)
+                    else:
+                        ban = xp.zeros(counts.numel(), dtype=xp.bool, device=dev)
                 if max_df > 0 and (_CUDA_INV_DF_THR is None or _CUDA_DIGEST64 is None):
                     ban.logical_or_(c64 > max_df)
                 masks.append(ban)
@@ -721,19 +748,19 @@ def build_block_seed_csr_cuda(t_gpu: dict, budget: int, stride: int = 1, seed_pa
 
         seq_hash_dev = None
         thr_by_tbl = [None] * len(names)
-        any_flag = torch.zeros(1, dtype=torch.int32, device=dev)
+        any_flag = xp.zeros(1, dtype=xp.int32, device=dev)
         full_nkeys = (nm,) * 4 + (n3,) * 2
         for table, name in enumerate(names):
             if not _channels[int(table >= 4)]:
                 if table == 0:
                     launch(0)
-                out[name + '_ind'] = torch.zeros(1, dtype=torch.int64, device=dev)
+                out[name + '_ind'] = xp.zeros(1, dtype=xp.int64, device=dev)
                 continue
             counts = launch(table)
             bm_t = ban_masks[table] if (ban_masks is not None and ban_masks[table] is not None) else None
             gdf_d = _gdf_on_device(bm_t) if _is_int_df(bm_t) else None
             if max_df > 0 and _CUDA_INV_DF_THR is not None and _CUDA_DIGEST64 is not None and _images is None:
-                thr_d = torch.empty(full_nkeys[table], dtype=torch.int32, device=dev)
+                thr_d = xp.empty(full_nkeys[table], dtype=xp.int32, device=dev)
                 any_flag.zero_()
                 rc = _CUDA_INV_DF_THR(
                     full_nkeys[table], counts.data_ptr(), gdf_d.data_ptr() if gdf_d is not None else 0,
@@ -743,7 +770,7 @@ def build_block_seed_csr_cuda(t_gpu: dict, budget: int, stride: int = 1, seed_pa
                     raise RuntimeError(f"CUDA inv_df_thr failed with error {rc}")
                 if int(any_flag.item()):
                     if seq_hash_dev is None:
-                        seq_hash_dev = torch.empty(n_targets, dtype=torch.int64, device=dev)
+                        seq_hash_dev = xp.empty(n_targets, dtype=xp.int64, device=dev)
                         rc_h = _CUDA_DIGEST64(
                             n_targets, offsets.data_ptr(), t_gpu["t_aa"].data_ptr(), t_gpu["t_3di"].data_ptr(),
                             seq_hash_dev.data_ptr(), stream,
@@ -756,8 +783,8 @@ def build_block_seed_csr_cuda(t_gpu: dict, budget: int, stride: int = 1, seed_pa
                 if gdf_d is not None:
                     full_cnt_ptr, gdf_ptr = 0, gdf_d.data_ptr()
                     check_thr = True
-                elif counts.numel() > 0 and int(counts.max().item()) > max_df:
-                    full_cnt = torch.zeros(full_nkeys[table], dtype=torch.int32, device=dev)
+                elif counts.numel() > 0 and (int(to_host(counts).max()) if xp.cuda is driver else int(counts.max().item())) > max_df:
+                    full_cnt = xp.zeros(full_nkeys[table], dtype=xp.int32, device=dev)
                     rc_fc = _CUDA_LIB.parallax_cuda_build_seed_table_paged(
                         n_targets, offsets.data_ptr(), t_gpu["t_aa"].data_ptr(), t_gpu["t_3di"].data_ptr(),
                         aa2m11.data_ptr(), table, wm, nm, w3, n3, max(1, int(stride)), full_cnt.data_ptr(),
@@ -770,7 +797,7 @@ def build_block_seed_csr_cuda(t_gpu: dict, budget: int, stride: int = 1, seed_pa
                 else:
                     full_cnt_ptr, gdf_ptr, check_thr = 0, 0, False
                 if check_thr:
-                    thr_d = torch.empty(full_nkeys[table], dtype=torch.int32, device=dev)
+                    thr_d = xp.empty(full_nkeys[table], dtype=xp.int32, device=dev)
                     any_flag.zero_()
                     rc = _CUDA_INV_DF_THR(
                         full_nkeys[table], full_cnt_ptr, gdf_ptr, int(max_df), thr_d.data_ptr(), any_flag.data_ptr(), stream,
@@ -779,7 +806,7 @@ def build_block_seed_csr_cuda(t_gpu: dict, budget: int, stride: int = 1, seed_pa
                         raise RuntimeError(f"CUDA inv_df_thr failed with error {rc}")
                     if int(any_flag.item()):
                         if seq_hash_dev is None:
-                            seq_hash_dev = torch.empty(n_targets, dtype=torch.int64, device=dev)
+                            seq_hash_dev = xp.empty(n_targets, dtype=xp.int64, device=dev)
                             rc_h = _CUDA_DIGEST64(
                                 n_targets, offsets.data_ptr(), t_gpu["t_aa"].data_ptr(), t_gpu["t_3di"].data_ptr(),
                                 seq_hash_dev.data_ptr(), stream,
@@ -794,22 +821,23 @@ def build_block_seed_csr_cuda(t_gpu: dict, budget: int, stride: int = 1, seed_pa
                 counts.masked_fill_(_mask_on_device(bm_t, dev), 0)
             if _exclusions is not None and _exclusions[table] is not None:
                 counts.masked_fill_(_mask_on_device(_exclusions[table], dev), 0)
-            ind = torch.empty(nkeys[table] + 1, dtype=torch.int64, device=dev)
-            ind[0] = 0
-            torch.cumsum(counts, dim=0, dtype=torch.int64, out=ind[1:])
+            ind = xp.empty(nkeys[table] + 1, dtype=xp.int64, device=dev)
+            ind[:1].zero_()
+            xp.cumsum(counts, dim=0, dtype=xp.int64, out=ind[1:])
             out[name + "_ind"] = ind
-        sizes = torch.stack([out[name + "_ind"][-1] for name in names]).tolist()
+        tails = [out[name + "_ind"][-1] for name in names]
+        sizes = xp.read_limits(tails) if xp.cuda is driver else xp.stack(tails).tolist()
         if need + sum(sizes) * 4 > budget:
             del out, pages, scratch, aa2m11
-            torch.cuda.empty_cache()
+            xp.cuda.empty_cache()
             return None
         for table, (name, n) in enumerate(zip(names, sizes)):
-            pt = torch.empty(n, dtype=torch.int32, device=dev)
+            pt = xp.empty(n, dtype=xp.int32, device=dev)
             if n:
                 launch(table, out[name + "_ind"], pt, seq_h=seq_hash_dev, key_thr=thr_by_tbl[table])
             out[name + "_t"] = pt
             out[name + "_p"] = (_images[table] if _images is not None else
-                                torch.empty(0, dtype=torch.int32, device=dev))
+                                xp.empty(0, dtype=xp.int32, device=dev))
         if _images is not None:
             out['ranked_bytes'] = need + sum(sizes) * 4
         return out
@@ -895,7 +923,6 @@ def _projected_csr(windows, q_gpu, t_gpu, plan, channels, q_stride, top_k_out, n
     on the original bounded whole-target intervals. Nothing here survives
     between calls: even unchanged query letters can have a new profile.
     """
-    import torch
     if _MARK_QUERY is None or _EMIT_IMAGE is None or q_stride not in (1, 3):
         return None
     _qp_g = q_gpu.get('q_3di_prof') if nb_only else None
@@ -908,24 +935,23 @@ def _projected_csr(windows, q_gpu, t_gpu, plan, channels, q_stride, top_k_out, n
     widths = (nm,)*4 + (n3,)*2
     nw = len(windows[0])
     marker_bytes = 4 * sum(2*((x+31)//32)+1 for x in widths)
-    # Window triples and top-k outputs cannot be shrunk by choosing fewer
-    # simultaneous windows. The original directory budget includes one lane.
     limit = plan['shard_bytes'] - marker_bytes - nw * (12 + 8 * top_k_out)
     _, _, base = _posting_layout(residues, n, (0,)*len(widths))
     if limit < base:
         return None
-    with torch.cuda.device(dev):
-        meta = [torch.as_tensor(np.ascontiguousarray(x, np.int32), device=dev) for x in windows]
+    xp = backend(dev)
+    with xp.cuda.device(dev):
+        meta = [to_device(np.ascontiguousarray(x, np.int32), dev) for x in windows]
         handles = [x.data_ptr() for x in (*meta, q_gpu['s_offsets'], q_gpu['q_aa'], q_gpu['q_3di'], plan['aa2m11'])]
-        stream = torch.cuda.current_stream(dev).cuda_stream
+        stream = xp.cuda.current_stream(dev).cuda_stream
         images = []
         for table, width in enumerate(widths):
             span = (width + 31) // 32
-            words = torch.zeros(2*span+1, dtype=torch.int32, device=dev)
+            words = xp.zeros(2*span+1, dtype=xp.int32, device=dev)
             images.append(words)
             if channels[int(table>=4)] and (not nb_only or table >= 4):
                 excluded = plan['exclusions'][table].contiguous()
-                if excluded.dtype != torch.bool or excluded.device != dev or excluded.numel() != width:
+                if excluded.dtype != xp.bool or excluded.device != dev or excluded.numel() != width:
                     raise ValueError('Wrong exclusion map for query projection')
                 if nb_only:
                     qbi_g = q_gpu.get('q_bias')
@@ -951,54 +977,50 @@ def _projected_csr(windows, q_gpu, t_gpu, plan, channels, q_stride, top_k_out, n
 
 
 def _posting_runs(target, plan, windows, top_k):
-    """Prove a smaller representation can cover the entire posting interval.
-
-    Exclusions already count every physical occurrence. Position, both
-    directions of extension and the diagonal tie depend only on these
-    three operand columns, including their boundaries. Only adjacent
-    identical rows share computation. The normal interval stays live for
-    the exact fallback and subsequent physical-target scoring.
-    """
-    import torch
+    """Prove a smaller representation can cover the entire posting interval."""
     if _RUN_HEADS is None or _RUN_COPY is None or _RUN_EXPAND is None:
         return None
     offsets = target['t_offsets']
     n = offsets.numel() - 1
     dev = offsets.device
     room = plan['shard_bytes']
-    # Head flags, head indices, source starts, ends, differences and offsets.
     i8 = offsets.element_size()
+    xp = backend(dev)
     if not (1 < n < 2**31 and 0 < windows < 2**31 and 0 < top_k < 2**31
-            and offsets.dtype == torch.int64 and offsets.ndim == 1 and offsets.is_contiguous()
+            and offsets.dtype == xp.int64 and offsets.ndim == 1 and offsets.is_contiguous()
             and (n+1)*(1 + 5*i8) <= room):
         return None
     keys = ['t_aa', 't_3di']
     if target['t_bias'] is not None and target['t_bias'].numel():
         keys.append('t_bias')
     length = target['t_aa'].numel()
-    if not length or any(x.dtype != torch.uint8 or x.device != dev or x.ndim != 1
+    if not length or any(x.dtype != xp.uint8 or x.device != dev or x.ndim != 1
                          or not x.is_contiguous() or x.numel() != length for x in (target[k] for k in keys)):
         return None
     def data(columns):
         return tuple(columns[k].data_ptr() if k in keys else 0 for k in ('t_aa', 't_3di', 't_bias'))
-    stream = torch.cuda.current_stream(dev).cuda_stream
-    flags = torch.empty(n+1, device=dev, dtype=torch.uint8)
+    stream = xp.cuda.current_stream(dev).cuda_stream
+    flags = xp.empty(n+1, device=dev, dtype=xp.uint8)
     src = data(target)
     rc = _RUN_HEADS(n, offsets.data_ptr(), *src, flags.data_ptr(), stream)
     if rc:
         raise RuntimeError(f'CUDA posting comparison failed with error {rc}')
-    heads = flags.nonzero().reshape(-1)
+    if xp.cuda is driver:
+        heads, compact = xp.posting_offsets(offsets, flags)
+        if heads is None:
+            return None
+        rows = len(heads) - 1
+        residues = int(compact[-1].item())
+    else:
+        heads = flags.nonzero().reshape(-1)
+        rows = heads.numel() - 1
+        if rows == n:
+            return None
+        compact = xp.empty_like(heads)
+        compact[0] = 0
+        compact[1:] = (offsets[heads[:-1]+1] - offsets[heads[:-1]]).cumsum(0)
+        residues = int(compact[-1])
     del flags
-    rows = heads.numel() - 1
-    if rows == n:
-        return None
-    compact = torch.empty_like(heads)
-    compact[0] = 0
-    compact[1:] = (offsets[heads[:-1]+1] - offsets[heads[:-1]]).cumsum(0)
-    residues = int(compact[-1])
-    # Both offset tapes, the operand bytes and restoration slots remain
-    # live during the join. Use a worst-case upper bound of one posting
-    # per table per residue, before allocating or copying these columns.
     wm, nm, w3, n3, _ = plan['parameters']
     widths = (nm,)*4 + (n3,)*2
     required = _posting_layout(residues, rows, widths)[2] + 4 * residues * len(widths)
@@ -1008,7 +1030,7 @@ def _posting_runs(target, plan, windows, top_k):
         return None
     sub = dict(t_offsets=compact, t_bias=None)
     for k in keys:
-        sub[k] = torch.empty(residues, dtype=torch.uint8, device=dev)
+        sub[k] = xp.empty(residues, dtype=xp.uint8, device=dev)
     rc = _RUN_COPY(rows, heads.data_ptr(), offsets.data_ptr(), *src,
                    compact.data_ptr(), *data(sub), stream)
     if rc:
@@ -1018,9 +1040,9 @@ def _posting_runs(target, plan, windows, top_k):
 
 def _projected_search(windows, query, target, plan, rvq_cb, b62, m3di, top_k, max_df,
                       min_u_score, use_aa, use_3di, q_stride, on_device, nb_only=False):
-    import torch
     count = len(windows[0])
-    with torch.cuda.device(target['t_offsets'].device):
+    xp = backend(target['t_offsets'].device)
+    with xp.cuda.device(target['t_offsets'].device):
         runs = _posting_runs(target, plan, count, top_k)
         if runs is not None:
             target, heads, plan = runs
@@ -1038,13 +1060,13 @@ def _projected_search(windows, query, target, plan, rvq_cb, b62, m3di, top_k, ma
         if runs is None:
             return result
         ids, scores = result
-        out = torch.full((count, top_k), -1, dtype=ids.dtype, device=ids.device)
-        values = torch.zeros_like(out, dtype=scores.dtype)
+        out = xp.full((count, top_k), -1, dtype=ids.dtype, device=ids.device)
+        values = xp.zeros_like(out, dtype=scores.dtype)
         rc = _RUN_EXPAND(count, width, top_k, heads.data_ptr(), ids.data_ptr(), scores.data_ptr(),
-                         out.data_ptr(), values.data_ptr(), torch.cuda.current_stream().cuda_stream)
+                         out.data_ptr(), values.data_ptr(), xp.cuda.current_stream().cuda_stream)
         if rc:
             raise RuntimeError(f'CUDA posting expansion failed with error {rc}')
-        return out if on_device else (out.cpu().numpy(), values.cpu().numpy())
+        return out if on_device else (to_host(out), to_host(values))
 
 
 def _prefilter_shards(
@@ -1052,16 +1074,14 @@ def _prefilter_shards(
     top_k_out, max_df, min_u_score, use_aa, use_3di, q_stride, on_device, nb_only=False,
 ):
     """Use the same total order on disjoint whole-target intervals."""
-    import torch
     wm, nm, w3, n3, _ = plan['parameters']
     device = t_gpu['t_offsets'].device
     n_windows = len(win_q_idx)
-    # The query image may make the entire interval smaller than one tile.
-    # Check live room before either traversal (also after a retained plan).
-    if torch.cuda.mem_get_info(device)[0] < plan['shard_bytes']:
-        torch.cuda.empty_cache()
-        if torch.cuda.mem_get_info(device)[0] < plan['shard_bytes']:
-            raise torch.cuda.OutOfMemoryError('No room for a target posting tile')
+    xp = backend(device)
+    if xp.cuda.mem_get_info(device)[0] < plan['shard_bytes']:
+        xp.cuda.empty_cache()
+        if xp.cuda.mem_get_info(device)[0] < plan['shard_bytes']:
+            raise xp.cuda.OutOfMemoryError('No room for a target posting tile')
     try:
         result = _projected_search(
             (win_q_idx, win_q_off, win_q_len), q_gpu, t_gpu, plan, rvq_cb, b62, m3di,
@@ -1069,21 +1089,17 @@ def _prefilter_shards(
         )
         if result is not None:
             return result
-    except torch.cuda.OutOfMemoryError:
-        torch.cuda.empty_cache()
-    # At most one cacheful of extra keys: current slice, concatenation and
-    # top-k values/indices. The survivors themselves are eight bytes per hit.
+    except xp.cuda.OutOfMemoryError:
+        xp.cuda.empty_cache()
     rows = max(1, _get_cuda_l2_sm(device.index)[0] // (5 * 8 * top_k_out))
-    merged = torch.empty((n_windows, top_k_out), dtype=torch.int64, device=device)
+    merged = None if xp.cuda is driver else xp.empty((n_windows, top_k_out), dtype=xp.int64, device=device)
     for lo, hi, start, end in plan['shards']:
-        # The encoder may have reloaded, or the device may have a new tenant.
-        # The caller handles an allocation failure exactly like a failed upload.
-        room = torch.cuda.mem_get_info(device)[0]
+        room = xp.cuda.mem_get_info(device)[0]
         if room < plan['shard_bytes']:
-            torch.cuda.empty_cache()
-            room = torch.cuda.mem_get_info(device)[0]
+            xp.cuda.empty_cache()
+            room = xp.cuda.mem_get_info(device)[0]
         if room < plan['shard_bytes']:
-            raise torch.cuda.OutOfMemoryError('No room for a target posting tile')
+            raise xp.cuda.OutOfMemoryError('No room for a target posting tile')
         chunk = {'t_offsets': t_gpu['t_offsets'][lo:hi + 1] - start}
         for key in ('t_aa', 't_3di', 't_bias'):
             chunk[key] = None if t_gpu[key] is None else t_gpu[key][start:end]
@@ -1093,33 +1109,37 @@ def _prefilter_shards(
             _exclusions=plan['exclusions'],
         )
         if csr is None:
-            raise torch.cuda.OutOfMemoryError('Cannot allocate target posting tile')
+            raise xp.cuda.OutOfMemoryError('Cannot allocate target posting tile')
         ids, scores = prefilter_unified_cuda(
             win_q_idx, win_q_off, win_q_len, q_gpu, chunk, csr, rvq_cb, b62, m3di,
             hi-lo, top_k_out, max_df, min_u_score, use_aa, use_3di, wm, nm, w3, n3,
             q_stride, _return_tensors=True, nb_only=nb_only,
         )
         del csr, chunk
+        if xp.cuda is driver:
+            merged = xp.merge_postings(merged, ids, scores, lo)
+            del ids, scores
+            continue
         for begin in range(0, n_windows, rows):
             sl = slice(begin, begin + rows)
-            # The high word orders positive scores by their exact bits. The
-            # low word orders tied hits by ascending global ID. Zero is empty.
-            keys = scores[sl].view(torch.int32).long().bitwise_left_shift_(32)
+            keys = scores[sl].view(xp.int32).long().bitwise_left_shift_(32)
             keys.bitwise_or_((~(ids[sl] + lo)).long().bitwise_and_(0xffffffff))
             keys.masked_fill_(ids[sl] < 0, 0)
             if lo:
-                keys = torch.topk(torch.cat((merged[sl], keys), dim=1), top_k_out, dim=1).values
+                keys = xp.topk(xp.cat((merged[sl], keys), dim=1), top_k_out, dim=1).values
             merged[sl] = keys
             del keys
         del ids, scores
+    if xp.cuda is driver:
+        return xp.read_postings(merged, on_device)
     if on_device:
         return merged.int().bitwise_not_()
     ids = np.empty((n_windows, top_k_out), np.int32)
     scores = np.empty((n_windows, top_k_out), np.float32)
     for begin in range(0, n_windows, rows):
         sl = slice(begin, begin + rows)
-        ids[sl] = merged[sl].int().bitwise_not_().cpu().numpy()
-        scores[sl] = (merged[sl] >> 32).int().view(torch.float32).cpu().numpy()
+        ids[sl] = to_host(merged[sl].int().bitwise_not_())
+        scores[sl] = to_host((merged[sl] >> 32).int().view(xp.float32))
     return ids, scores
 
 
@@ -1137,42 +1157,44 @@ def prefilter_unified_cuda(
     nb_only: bool = False,
 ):
     """Multi-CTA L2-resident packed-target GPU prefilter (exact parity with C++ & Numba, multi-GPU safe!)."""
-    import torch
     W = len(win_q_idx)
     if W == 0 or n_targets <= 0 or top_k_out <= 0:
         return np.full((W, max(0, top_k_out)), -1, dtype=np.int32), np.zeros((W, max(0, top_k_out)), dtype=np.float32)
 
+    dev = q_gpu["q_aa"].device
+    xp = backend(dev)
     if 'shards' in csr_gpu:
         if (w_m11, n_m11_keys, w_3di, n_3di_keys, max_df) != csr_gpu['parameters']:
             raise ValueError('Posting tiles must use their global word parameters and frequency limit')
         if n_targets + 1 != t_gpu['t_offsets'].numel():
             raise ValueError('Posting tiles must cover the target block')
-        return _prefilter_shards(
+        xp.cuda.empty_cache()
+        result = _prefilter_shards(
             win_q_idx, win_q_off, win_q_len, q_gpu, t_gpu, csr_gpu, rvq_cb, b62, m3di,
             top_k_out, max_df, min_u_score, use_aa, use_3di, q_stride, keep_ids_on_device, nb_only=nb_only,
         )
-    dev = q_gpu["q_aa"].device
-    dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
-    torch.cuda.set_device(dev_idx)
+        xp.cuda.empty_cache()
+        return result
+    dev_idx = dev.index if dev.index is not None else xp.cuda.current_device()
+    xp.cuda.set_device(dev_idx)
     _ensure_cuda_tables(rvq_cb, b62, m3di, device=dev)
     l2_bytes, sm_count = _get_cuda_l2_sm(dev_idx)
 
-    # Seven 18-bit residues per 16-byte aligned packet, including the
-    # full target composition bias. Old libraries accept only plain words.
     has_tb = bool(t_gpu['t_bias'] is not None and t_gpu['t_bias'].numel() > 0)
     n_aa = int(t_gpu['t_aa'].numel())
+    xp.cuda.empty_cache()
     packets = n_aa < (1 << 32) and hasattr(_CUDA_LIB, 'parallax_cuda_pack_target_packets')
     pack_key = 't_packets' if packets else 't_pack_u32'
     words = 4 * ((n_aa + 6) // 7) if packets else n_aa
     target = csr_gpu.get(pack_key)
     if target is None or target.numel() != words:
-        target = torch.empty(words, dtype=torch.int32, device=dev)
+        target = xp.empty(words, dtype=xp.int32, device=dev)
         args = (n_aa, t_gpu['t_aa'].data_ptr(), t_gpu['t_3di'].data_ptr(),
                 t_gpu['t_bias'].data_ptr() if has_tb else 0, target.data_ptr())
         if packets:
-            rc = _CUDA_LIB.parallax_cuda_pack_target_packets(*args, torch.cuda.current_stream(dev).cuda_stream)
+            rc = _CUDA_LIB.parallax_cuda_pack_target_packets(*args, xp.cuda.current_stream(dev).cuda_stream)
         elif hasattr(_CUDA_LIB, 'parallax_cuda_pack_target_u32_stream'):
-            rc = _CUDA_LIB.parallax_cuda_pack_target_u32_stream(*args, torch.cuda.current_stream(dev).cuda_stream)
+            rc = _CUDA_LIB.parallax_cuda_pack_target_u32_stream(*args, xp.cuda.current_stream(dev).cuda_stream)
         else:
             rc = _default_stream_only(_CUDA_LIB.parallax_cuda_pack_target_u32, dev)(*args)
         if rc:
@@ -1180,11 +1202,11 @@ def prefilter_unified_cuda(
         csr_gpu[pack_key] = target
     target_format = int(has_tb) | (2 if packets else 0) | (4 if "ranked_bytes" in csr_gpu else 0)
     wl_np = np.ascontiguousarray(win_q_len, dtype=np.int32)
-    wq_t = torch.from_numpy(np.ascontiguousarray(win_q_idx, dtype=np.int32)).to(dev, non_blocking=True)
-    wo_t = torch.from_numpy(np.ascontiguousarray(win_q_off, dtype=np.int32)).to(dev, non_blocking=True)
-    wl_t = torch.from_numpy(wl_np).to(dev, non_blocking=True)
+    wq_t = to_device(np.ascontiguousarray(win_q_idx, dtype=np.int32), dev, non_blocking=True)
+    wo_t = to_device(np.ascontiguousarray(win_q_off, dtype=np.int32), dev, non_blocking=True)
+    wl_t = to_device(wl_np, dev, non_blocking=True)
 
-    free_b, _ = torch.cuda.mem_get_info(dev_idx)
+    free_b, _ = xp.cuda.mem_get_info(dev_idx)
     per_win_b = max(1, int(n_targets) * 12)
     # Group consecutive windows to share reads of the same posting ranks.
     # The working set of a resident wave is the corresponding fraction
@@ -1197,6 +1219,8 @@ def prefilter_unified_cuda(
     s_win_l2 = max(1, cache // per_win_b)
     max_fin = _FINAL
     max_q_len = int(wl_np.max()) if W > 0 else 1
+    cert = getattr(_CUDA_LIB, 'parallax_cuda_cert_span', None)
+    nbytes = int(cert(max_q_len)) if (nb_only and cert and packets and 'pages' in csr_gpu and use_3di and q_gpu.get('q_3di_prof') is not None) else 0
     # Size task buffer generously (max_q_len * 96) so multi-domain proteins never trigger full-batch rc<0 replay!
     max_tpw = max(_TASKS, max_q_len * 96)
     task_b_per_win = max_tpw * 16 + max_fin * 8 + 4 * 1024 * 1024
@@ -1209,31 +1233,39 @@ def prefilter_unified_cuda(
         s_win = min(s_win, 1 + n_extra)
     g_ctas = ranks
     g_tk = max(1, min(sm_count * 2, (int(n_targets) + 4095) // 4096))
-    b1_scr = torch.zeros((s_win, n_targets), dtype=torch.int64, device=dev)
-    b2_scr = torch.zeros((s_win, n_targets), dtype=torch.int32, device=dev)
-    ntasks_g = torch.empty(s_win, dtype=torch.int32, device=dev)
-    cursors_g = torch.empty(s_win * 2, dtype=torch.int32, device=dev)
-    ghist_g = torch.empty((s_win, 256), dtype=torch.int32, device=dev)
-    gnfin_g = torch.empty(s_win, dtype=torch.int32, device=dev)
-    gft_g = torch.empty((s_win, max_fin), dtype=torch.int32, device=dev)
-    gfs_g = torch.empty((s_win, max_fin), dtype=torch.float32, device=dev)
-    ovf_g = torch.zeros(1, dtype=torch.int32, device=dev)
-    cand_t_g = torch.empty((W, top_k_out), dtype=torch.int32, device=dev)
-    cand_s_g = torch.empty((W, top_k_out), dtype=torch.float32, device=dev)
+    b1_scr = xp.zeros((s_win, n_targets), dtype=xp.int64, device=dev)
+    b2_scr = xp.zeros((s_win, n_targets), dtype=xp.int32, device=dev)
+    ntasks_g = xp.empty(s_win, dtype=xp.int32, device=dev)
+    cursors_g = xp.empty(s_win * 2, dtype=xp.int32, device=dev)
+    ghist_g = xp.empty((s_win, 256), dtype=xp.int32, device=dev)
+    gnfin_g = xp.empty(s_win, dtype=xp.int32, device=dev)
+    gft_g = xp.empty((s_win, max_fin), dtype=xp.int32, device=dev)
+    gfs_g = xp.empty((s_win, max_fin), dtype=xp.float32, device=dev)
+    ovf_g = xp.zeros(1, dtype=xp.int32, device=dev)
+    cand_t_g = xp.empty((W, top_k_out), dtype=xp.int32, device=dev)
+    cand_s_g = xp.empty((W, top_k_out), dtype=xp.float32, device=dev)
 
-    _stream_cur = torch.cuda.current_stream(dev).cuda_stream
+    _stream_cur = xp.cuda.current_stream(dev).cuda_stream
     while True:
-        tasks_g = torch.empty((s_win, max_tpw, 2), dtype=torch.int64, device=dev)
+        tasks_g = xp.empty((s_win, max_tpw, 2), dtype=xp.int64, device=dev)
         is_paged = "pages" in csr_gpu
         replay = None
         cached = getattr(_CUDA_LIB, "parallax_cuda_prefilter_cache", None)
-        if is_paged and cached is not None:
+        if nbytes:
+            tiles = 0
+            try:
+                replay = xp.empty(s_win*(nbytes + 16*max_tpw) + 16*((n_aa+7)//8+4), dtype=xp.uint8, device=dev)
+                target_format |= 8
+                tiles = nbytes
+            except xp.cuda.OutOfMemoryError:
+                target_format &= ~8
+        if is_paged and cached is not None and not nb_only:
             allowance = max(per_win_b, int(l2_bytes) // s_win)
             tiles = min(max_tpw, allowance // (4 * 128))
             if tiles > 0:
                 try:
-                    replay = torch.empty((s_win, tiles, 128), device=dev, dtype=torch.float32)
-                except torch.cuda.OutOfMemoryError:
+                    replay = xp.empty((s_win, tiles, 128), device=dev, dtype=xp.float32)
+                except xp.cuda.OutOfMemoryError:
                     replay = None
         run_prefilter = (
             _CUDA_LIB.parallax_cuda_prefilter_paged if is_paged else
@@ -1283,7 +1315,7 @@ def prefilter_unified_cuda(
         return cand_t_g, cand_s_g
     if keep_ids_on_device:
         return cand_t_g
-    return cand_t_g.cpu().numpy(), cand_s_g.cpu().numpy()
+    return to_host(cand_t_g), to_host(cand_s_g)
 
 def prefilter_unified_fast(
     win_q_idx, win_q_off, win_q_len,
@@ -1381,19 +1413,19 @@ def count_block_seed_df(
     wm, nm, w3, n3, _ = seed_params
     nkeys = (nm,) * 4 + (n3,) * 2
     if t_gpu is not None and _HAS_CUDA_PREF:
-        import torch
         offsets = t_gpu["t_offsets"]
         n_targets = offsets.numel() - 1
         n_aa = t_gpu["t_aa"].numel()
         if n_targets >= 0 and n_aa < (1 << 31) and n_targets < (1 << 31):
             dev = offsets.device
-            with torch.cuda.device(dev):
-                stream = torch.cuda.current_stream(dev).cuda_stream
-                aa2m11 = torch.from_numpy(np.ascontiguousarray(AA_TO_M11, dtype=np.uint8)).to(dev)
+            xp = backend(dev)
+            with xp.cuda.device(dev):
+                stream = xp.cuda.current_stream(dev).cuda_stream
+                aa2m11 = to_device(np.ascontiguousarray(AA_TO_M11, dtype=np.uint8), dev)
                 page_bits = min(31, (((1 << 32) - n_aa) // max(1, n_targets)).bit_length() - 1)
                 n_pages = n_targets + (n_aa >> page_bits)
-                pages = torch.empty((n_pages, 4), dtype=torch.int32, device=dev)
-                scratch = torch.empty(max(nkeys), dtype=torch.int32, device=dev)
+                pages = xp.empty((n_pages, 4), dtype=xp.int32, device=dev)
+                scratch = xp.empty(max(nkeys), dtype=xp.int32, device=dev)
                 out_c = []
                 for tbl in range(6):
                     cur = scratch[:nkeys[tbl]].zero_()
@@ -1403,7 +1435,7 @@ def count_block_seed_df(
                     )
                     if rc:
                         raise RuntimeError(f"CUDA count_block_seed_df failed with error {rc}")
-                    out_c.append(cur.cpu().numpy().astype(np.int64))
+                    out_c.append(to_host(cur).astype(np.int64))
                 return tuple(out_c)
     # CPU fallback using build_block_seed_csr with max_df=0 (no per-block drop!)
     csr0 = build_block_seed_csr(t_offsets, t_aa, t_3di, seed_params=(wm, nm, w3, n3, 0))

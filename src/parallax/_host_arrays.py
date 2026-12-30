@@ -1,6 +1,7 @@
 """Internal precompiled C++ array & Layer-2 MGF kernels (-fno-fast-math -ffp-contract=off).
 Stock Numba modules remain the fallback when libparallax_arrays is unavailable."""
 from __future__ import annotations
+from ._device import backend, fetch as to_host, send as to_device
 from pathlib import Path
 import ctypes as C
 import sys
@@ -8,7 +9,7 @@ import numpy as np
 from . import tables as t, dp as d, evalue as e
 
 _I, _L, _D, _P = C.c_int32, C.c_int64, C.c_double, C.c_void_p
-ARRAYS_ABI_VERSION = 11
+ARRAYS_ABI_VERSION = 12
 _EXT = ".dylib" if sys.platform == "darwin" else ".so"
 try:
     lib = C.CDLL(str(Path(__file__).parent / "_native" / f"libparallax_arrays{_EXT}"))
@@ -124,22 +125,22 @@ def compute_target_3di_bias_u8(o, a, s, m, *, device=None):
             and o[0] == 0 and o[-1] == len(a)
             and array(a, 'u1') and array(s, 'u1', len(a))
             and m.shape == (20, 20) and m.dtype == np.float32 and m.flags.c_contiguous):
-        import torch
         from ._stream import upload
-        with torch.cuda.device(device):
-            if not torch.cuda.is_current_stream_capturing():
-                budget = d._get_cuda_l2_sm(torch.cuda.current_device())[0]
+        xp = backend(device)
+        with xp.cuda.device(device):
+            if not xp.cuda.is_current_stream_capturing():
+                budget = d._get_cuda_l2_sm(xp.cuda.current_device())[0]
                 _, mu, radius = d.derive_3di_ka_equilibrium(m)
                 try:
                     args = tuple(upload(x, device, budget) for x in (o, a, s, m.reshape(-1)))
-                    out = torch.empty(len(a), dtype=torch.uint8, device=device)
+                    out = xp.empty(len(a), dtype=xp.uint8, device=device)
                     rc = d._CUDA_LIB.parallax_cuda_target_bias(
                         len(o)-1, *(x.data_ptr() for x in args), mu, d._COMP_BIAS_PRIOR_MASS,
-                        radius, out.data_ptr(), torch.cuda.current_stream(device).cuda_stream)
+                        radius, out.data_ptr(), xp.cuda.current_stream(device).cuda_stream)
                     if rc:
                         raise RuntimeError(f'CUDA target bias failed with error {rc}')
-                    return out.cpu().numpy()
-                except torch.cuda.OutOfMemoryError:
+                    return to_host(out)
+                except xp.cuda.OutOfMemoryError:
                     pass
     return _bias(o, a, s, m, 1, True, q_prof=None)
 
@@ -662,6 +663,8 @@ def merge_translated_hits_fast(first, previous, refined, qi, profile, digests, r
 # The extensions are optional. Bind once before the library is used by any
 # query worker; an earlier library falls back to the same Python ordering.
 for _name, _signature, _returns in (
+    ('parallax_three_paths', [_L, _D, _P, _P, _P], _D),
+    ('parallax_add_vectors', [_L, _L] + [_P]*5, None),
     ('parallax_rank_named_hits', [_L, _I, _I, _L] + [_P]*7, _L),
     ('parallax_seed_rows', [_I, _I, _I, _D] + [_P]*10, None),
     ('parallax_merge_lists', [_L, _I, _I, _I, _I, _L, _P, _P, _P, _L, _P, _P, _P, _P], _I),
@@ -745,6 +748,30 @@ def profile_seed_rows(q, target, ev, bits, h, query_digest, cap, inclusion, name
 
 class _RowColumns(C.Structure):
     _fields_ = [(key, _P) for key in ('block','target','value','hi','lo')]
+
+
+def prototype_union(ids, scores, source, scale, origin, loci, digests):
+    """Collapse compact prototype hits without expanding shared or absent rows."""
+    fn = getattr(lib, 'parallax_prototype_union', None)
+    if fn is None:
+        return None
+    hi, lo = digests
+    if not (loci > 0 and array(source, 'i8') and len(source) % loci == 0
+            and array(scale, 'f4', len(source)) and array(hi, 'u8')
+            and array(lo, 'u8', len(hi)) and ids.ndim == 2 and scores.shape == ids.shape
+            and ids.dtype == np.int32 and scores.dtype == np.float32
+            and all(a.flags.c_contiguous and a.flags.aligned for a in (ids, scores))):
+        return None
+    rows, k = ids.shape
+    slots = len(source) // loci
+    if not (len(hi) > 0 and 0 < k <= k * slots < 2**31):
+        return None
+    out = np.empty((loci, k), np.int32), np.empty((loci, k), np.float32)
+    fn.argtypes = [_L, _L, _I, _L, _L, C.c_float] + [_P] * 8
+    fn.restype = _I
+    ok = fn(loci, slots, k, rows, len(hi), float(origin),
+            *map(ptr, (ids, scores, source, scale, hi, lo, *out)))
+    return out if ok else None
 
 
 def merge_lists(prev, block, ids, values, k, offsets, digests):
@@ -880,3 +907,291 @@ def henikoff_dual_profiles_batch_fast(
         ptr(out_tok_enc) if out_tok_enc is not None else 0,
     )
     return True
+
+
+def raw_moments(starts, index, cb, weight, phi, lengths):
+    fn = getattr(lib, 'parallax_raw_moments', None)
+    if fn is None or cb.ndim != 3 or not all(cb.shape) or index.shape != (len(weight), cb.shape[0]):
+        return None
+    if (not len(index) or cb.shape[0]*cb.shape[2] > np.getbufsize() or index.dtype != np.uint8 or (cb.shape[1] < 256 and index.size and int(index.max()) >= cb.shape[1])
+            or not offsets_ok(starts, len(index)) or np.shape(phi) != (len(index),)
+            or np.shape(lengths) != (len(index),) or np.shape(weight) != (len(index),)):
+        return None
+    weights = [np.ascontiguousarray(x, dtype=np.float64) for x in (weight, phi, lengths)]
+    index = np.ascontiguousarray(index)
+    cb = np.ascontiguousarray(cb, dtype=np.float32)
+    n = len(starts) - 1
+    sums = np.empty((n, cb.shape[0]*cb.shape[2]), dtype=np.float64)
+    statistics = np.empty((n, 4), dtype=np.float64)
+    fn.argtypes = [_L] * 4 + [_P] * 8
+    fn.restype = None
+    fn(n, *cb.shape, *map(ptr, (starts, index, cb, *weights, sums, statistics)))
+    return sums, statistics
+
+
+def folded_prefix(toff,t3,c_lut,chunk):
+    fn=getattr(lib,'folded_prefix',None)
+    if (fn is None or chunk<=0 or not offsets_ok(toff,len(t3)) or
+        not array(t3,'u1') or not array(c_lut,'f4',8)):
+        return None
+    fn.argtypes=[_L,_L,_P,_P,_P,_P]
+    fn.restype=None
+    out=np.empty(len(toff)-1,np.float64)
+    fn(len(out),chunk,ptr(toff),ptr(t3),ptr(c_lut),ptr(out))
+    return out
+
+
+def fold_plan(target, count):
+    # The 32K rows are the existing whitening GEMM geometry. Keeping the
+    # final short tile unchanged is required for the same FP32 products.
+    width = 32768
+    ut, inv = fast_unique_int32_inverse(target, max_val_hint=count)
+    fn = getattr(lib, 'parallax_fold_scatter', None)
+    if fn is not None and array(inv, 'i8') and len(inv) and inv.min() >= 0 and inv.max() < len(ut):
+        order = np.empty(len(inv), np.int64)
+        stops = np.empty((len(ut) + width - 1) // width, np.int64)
+        fn.argtypes = [_L]*3 + [_P]*3
+        fn.restype = None
+        fn(len(inv), width, len(stops), ptr(inv), ptr(order), ptr(stops))
+    else:
+        buckets = inv // width
+        order = np.argsort(buckets, kind='stable')
+        stops = np.cumsum(np.bincount(buckets))
+    return ut, inv, width, order, stops
+
+
+def fold_frames(ids, scores, label, value):
+    fn = getattr(lib, 'parallax_fold_frames', None)
+    if fn is None or ids.ndim != 2 or label.ndim != 2:
+        return False
+    n, k = label.shape
+    if (n <= 0 or k <= 0 or ids.shape != (n, 3*k) or scores.shape != ids.shape
+            or not all(a.dtype == dtype and a.flags.c_contiguous and a.flags.aligned
+                       for a, dtype in ((ids,'i4'), (scores,'f4'), (label,'i4')))
+            or not np.isfinite(scores).all() or not label.flags.writeable):
+        return False
+    if value is not None and (value.shape!=label.shape or value.dtype!='f4'
+            or not value.flags.c_contiguous or not value.flags.writeable or not value.flags.aligned):
+        return False
+    fn.argtypes = [_L, _L]+[_P]*4
+    fn.restype = None
+    fn(n, k, ptr(ids), ptr(scores), ptr(label), ptr(value))
+    return True
+
+
+def frame_path(emissions, penalty):
+    fn = getattr(lib, 'parallax_frame_path', None)
+    if (fn is None or emissions.ndim != 2 or emissions.shape[0] != 3 or not emissions.shape[1]
+            or not np.isfinite(penalty) or not np.isfinite(emissions).all()):
+        return None
+    n = emissions.shape[1]
+    emissions = np.ascontiguousarray(emissions, dtype=np.float64)
+    path = np.empty(n, np.int64)
+    pred = np.empty((n, 3), np.uint8)
+    fn.argtypes = [_L, _P, _D, _P, _P]
+    fn.restype = _D
+    score = fn(n, ptr(emissions), penalty, ptr(pred), ptr(path))
+    return score, path
+
+
+def cluster_windows(h, cap, slope):
+    fn = getattr(lib, 'parallax_cluster_windows', None)
+    n = len(h.si)
+    parts = (h.si, h.target, h.off, h.span, h.ev, h.bits, h.trace)
+    if (fn is None or not n or not 0 <= cap <= np.iinfo(np.int64).max
+            or not 0. < slope < np.iinfo(np.int32).max
+            or not all(array(a, tp, n) for a, tp in zip(parts, ['i4']*4+['f8','f4']))
+            or not (h.trace.dtype == np.int32 and h.trace.shape == (n, 9)
+                    and h.trace.flags.c_contiguous and h.trace.flags.aligned)
+            or int(h.off.min()) < 0 or int(h.span.min()) < 0
+            or int(h.off.max())+int(h.span.max()) > np.iinfo(np.int32).max
+            or not np.isfinite(h.ev).all() or not np.isfinite(h.bits).all()):
+        return None
+    q = h.si >> 1
+    if (q[1:] < q[:-1]).any():
+        return None
+    start = np.r_[0, np.flatnonzero(q[1:] != q[:-1]) + 1, n].astype('i8')
+    out = [np.empty(n, dtype) for dtype in ('i8','i8','i4','i4','u1')]
+    fn.argtypes = [_L, _P, _L, _D] + [_P]*12
+    fn.restype = _L
+    count = fn(len(start)-1, ptr(start), cap, slope, *map(ptr, (*parts, *out)))
+    if count < 0:
+        return None
+    w, rank, lo, width, flag = out
+    multi = np.flatnonzero(flag[:count])
+    return w[:count], rank[:count], multi, lo[multi], width[multi]
+
+
+def segment_order(group, *, hits=None, source=None, path=None, reflected=None):
+    fn = getattr(lib, 'parallax_segment_order', None)
+    n = len(group)
+    if (fn is None or not n or not (array(group, 'i4') or array(group, 'i8'))
+            or np.any(group[1:] < group[:-1])):
+        return None
+    size = side = trace = offset = keep = None
+    ev = bits = ti = start = span = None
+    cap = 0
+    if reflected is not None:
+        ti, start, span = reflected
+        if (not array(ti, 'i4', n) or not array(start, 'i8', n)
+                or not array(span, 'i4', n)):
+            return None
+    else:
+        ev, bits = hits.ev, hits.bits
+        if (not array(source, 'i8', n) or not array(ev, 'f8') or not array(bits, 'f4', len(ev))
+                or not bounded(source, len(ev)) or not np.isfinite(ev).all() or not np.isfinite(bits).all()):
+            return None
+        if path is not None:
+            trace, offset, limit, lens = path
+            side = hits.si
+            if (not array(side, 'i4', len(ev)) or not bounded(side, 2*len(lens))
+                    or not array(offset, 'i4', n) or not array(lens, 'i4')
+                    or trace.shape != (n, 9) or trace.dtype != np.int32
+                    or not trace.flags.c_contiguous or not trace.flags.aligned):
+                return None
+            size = lens.astype('i8')
+            cap = min(n, max(1, int(limit)))
+            keep = np.ones(n, np.bool_)
+    starts = np.r_[0, np.flatnonzero(group[1:] != group[:-1]) + 1, n].astype('i8')
+    order = np.empty(n, 'i8')
+    fn.argtypes = [_L] + [_P]*8 + [_L] + [_P]*5
+    fn.restype = _I
+    fn(len(starts)-1, *map(ptr, (starts, source, ev, bits, size, side, trace, offset)),
+       cap, *map(ptr, (ti, start, span, order, keep)))
+    return order if keep is None else order[keep]
+
+def trace_rank(group, target, values, visited, valid, limit, factor=1.):
+    """Mark unvisited rows whose optimistic E-value can still enter the prefix."""
+    n = len(group)
+    if not n:
+        return np.empty(0, bool)
+    fn = getattr(lib, 'parallax_trace_rank', None)
+    grouped = not np.any(group[1:] < group[:-1])
+    if (fn is not None and grouped and array(values, 'f8', n) and np.isfinite(values).all()
+            and array(visited, '?', n) and array(valid, '?', n)
+            and (target is None or array(target, 'i4', n) or array(target, 'i8', n))
+            and np.isfinite(factor)):
+        starts = np.r_[0, np.flatnonzero(group[1:] != group[:-1])+1, n].astype('i8')
+        source = None if target is None else np.ascontiguousarray(target, np.int64)
+        pending = np.empty(n, bool)
+        fn.argtypes = [_L] + [_P]*5 + [_L, _D, _P]
+        fn.restype = _I
+        if fn(len(starts)-1, *map(ptr, (starts, source, values, visited, valid)),
+              min(n+1, max(int(limit), 0)), factor, ptr(pending)):
+            return pending
+    ok = np.flatnonzero(visited & valid)
+    if target is not None and len(ok):
+        ix = ok[np.lexsort((values[ok], target[ok], group[ok]))]
+        a, b = ix[:-1], ix[1:]
+        ok = ix[np.r_[True, (group[a] != group[b]) | (target[a] != target[b])]]
+    scores = ok[np.lexsort((values[ok], group[ok]))]
+    cut = {}
+    if len(scores) and limit > 0:
+        keys = group[scores]
+        starts = np.r_[0, np.flatnonzero(keys[1:] != keys[:-1])+1, len(keys)]
+        for a,b in zip(starts, starts[1:]):
+            if b-a >= limit:
+                cut[keys[a]] = factor * values[scores[a+limit-1]]
+    pending = ~visited & (values <= np.fromiter((cut.get(q, np.inf) for q in group), np.float64, n))
+    if target is not None and np.any(pending):
+        keys = set(zip(group[pending], target[pending]))
+        pending = ~visited & np.fromiter((x in keys for x in zip(group, target)), bool, n)
+    return pending
+
+
+def work_order(width, height):
+    fn = getattr(lib, 'parallax_work_order', None)
+    widths = np.ascontiguousarray(width, dtype=np.int64)
+    if fn is not None and array(widths, 'i8') and array(height, 'i4', len(widths)):
+        order = np.empty(len(widths), np.int64)
+        fn.restype = _I
+        fn.argtypes = [_L, _P, _P, _P]
+        if fn(len(order), ptr(widths), ptr(height), ptr(order)):
+            return order
+    return np.argsort(-(widths*height), kind='stable')
+
+
+def fold_survival(z, nu, scale, log_beta, device=None):
+    fn = getattr(lib, 'parallax_fold_survival', None)
+    if (fn is None or not array(z, 'f8') or not np.isfinite(z).all()
+            or not np.isfinite([nu, scale, log_beta]).all()):
+        return None
+    fn.argtypes = [_L, _P, _D, _D, _D, _P]
+    fn.restype = None
+    out = np.empty_like(z)
+
+    if device is not None and str(device).startswith('cuda') and 0<len(z)<2**31:
+        from .dp import _CUDA_LIB
+        kernel = getattr(_CUDA_LIB, 'parallax_cuda_fold_cf', None)
+        finish = getattr(lib, 'parallax_fold_log_tail', None)
+        xp = backend(device)
+        if kernel is not None and finish is not None and xp.cuda.is_available():
+            fractions = None
+            try:
+                with xp.cuda.device(device):
+                    from .dp import _get_cuda_l2_sm
+                    stream = xp.cuda.current_stream(device)
+                    l2, _ = _get_cuda_l2_sm(stream.device.index)
+                    rows = max(1, l2 // (2*z.itemsize))
+                    fractions = np.empty_like(z)
+                    kernel.argtypes = [_I, _P, _D, _D, _P, _P]
+                    kernel.restype = _I
+                    for a in range(0, len(z), rows):
+                        x = to_device(z[a:a+rows], device)
+                        cf = xp.empty_like(x)
+                        rc = kernel(len(x), x.data_ptr(), nu, scale, cf.data_ptr(), stream.cuda_stream)
+                        if rc:
+                            raise RuntimeError(f'Fold fraction evaluation failed: {rc}')
+                        fractions[a:a+rows] = to_host(cf)
+                        del x, cf
+            except xp.cuda.OutOfMemoryError:
+                fractions = None
+            if fractions is not None:
+                finish.argtypes = [_L,_P,_D,_D,_D,_P,_P]
+                finish.restype = None
+                finish(len(z), ptr(z), nu, scale, log_beta, ptr(out), ptr(fractions))
+                return out
+    fn(len(z), ptr(z), nu, scale, log_beta, ptr(out))
+    return out
+
+
+def three_paths(emission, cost):
+    """Best path and value for a uniform switch cost between three states."""
+    a = np.require(emission, dtype=np.float64, requirements=['A', 'C'])
+    if a.ndim != 2 or a.shape[0] != 3:
+        raise ValueError('Expected an emission matrix with three rows')
+    n = a.shape[1]
+    back = np.empty((n, 3), dtype=np.uint8)
+    path = np.empty(n, dtype=np.int64)
+    fn = getattr(lib, 'parallax_three_paths', None)
+    if fn is not None:
+        return fn(n, cost, ptr(a), ptr(back), ptr(path)), path
+    scores = np.zeros(3, dtype=np.float64)
+    for k in range(n):
+        best = int(np.argmax(scores))
+        change = scores[best] - cost
+        for p in range(3):
+            stay = scores[p] >= change
+            scores[p] = (scores[p] if stay else change) + a[p, k]
+            back[k, p] = p if stay else best
+    end = p = int(np.argmax(scores))
+    for k in range(n - 1, -1, -1):
+        path[k] = p
+        p = int(back[k, p])
+    return scores[end], path
+
+
+def add_vectors(total, rows, valid, weights, values):
+    """Add complete weighted rows with unbuffered, ordered double rounding."""
+    fn = getattr(lib, 'parallax_add_vectors', None)
+    n = len(rows)
+    if (fn is not None and total.ndim == values.ndim == 2
+            and total.dtype == values.dtype == np.float64
+            and total.flags.writeable and values.shape == (n, total.shape[1])
+            and all(a.flags.c_contiguous and a.flags.aligned for a in (values, total))
+            and array(valid, np.bool_, n) and array(weights, np.float64, n)
+            and array(rows, np.int64) and bounded(rows, len(total))
+            and not any(np.may_share_memory(total, a) for a in (rows, valid, weights, values))):
+        fn(n, total.shape[1], ptr(rows), ptr(valid), ptr(weights), ptr(values), ptr(total))
+        return
+    np.add.at(total, rows[valid], weights[valid, None] * values[valid])

@@ -14,11 +14,11 @@ Zero-LUT compact architecture (`66 B/residue` query overhead, `6 B/residue` targ
     `MAT3DI_NATS` Karlin-Altschul window `half_w = 23` on both queries and targets.
 """
 from __future__ import annotations
+from ._device import backend, driver, inference, send as to_device
 
 import math
 from pathlib import Path
 import numpy as np
-import torch
 
 from .dp import _TCONF_SQRT_LUT, compute_tok_self_bias_i8_cpu, derive_3di_ka_equilibrium
 from .tables import AA_BG_PROBS, BLOSUM62_NATS, MAT3DI_NATS, PROF_3DI_SCALE
@@ -90,32 +90,32 @@ class UniversalTokenManifold:
             and getattr(runner, "arch", "prostt5_enc") == "prostt5_enc"
         )
 
-    def _dev_tensors(self, dev: torch.device) -> dict[str, torch.Tensor]:
-        key = str(dev)
+    def _dev_tensors(self, dev) -> dict:
+        key = (type(dev), str(dev))
         dt = self._dev_cache.get(key)
         if dt is None:
             dt = {
-                "mu_aa": torch.from_numpy(self.mu_aa).to(dev),
-                "W_tok": torch.from_numpy(self.W_tok).to(dev),
+                "mu_aa": to_device(self.mu_aa, dev),
+                "W_tok": to_device(self.W_tok, dev),
                 **(
                     {
-                        "mu_aa_mid": torch.from_numpy(self.mu_aa_mid).to(dev),
-                        "W_tok_mid": torch.from_numpy(self.W_tok_mid).to(dev),
-                        "W_tok_32": torch.from_numpy(np.ascontiguousarray(self.W_tok[:, :32])).to(dev),
-                        "W_tok_16": torch.from_numpy(np.ascontiguousarray(self.W_tok[:, 32:])).to(dev),
+                        "mu_aa_mid": to_device(self.mu_aa_mid, dev),
+                        "W_tok_mid": to_device(self.W_tok_mid, dev),
+                        "W_tok_32": to_device(np.ascontiguousarray(self.W_tok[:, :32]), dev),
+                        "W_tok_16": to_device(np.ascontiguousarray(self.W_tok[:, 32:]), dev),
                     }
                     if self.is_dual_depth else {}
                 ),
-                "pq_cb": torch.from_numpy(self.pq_cb).to(dev),
-                "pq_cb_n2": torch.from_numpy(self.pq_cb_norm2).to(dev),
-                "c256_sq": torch.from_numpy(self.c256_sqrt).to(dev),
-                "c256_n2": torch.from_numpy(self.c256_sq_norm2).to(dev),
-                "d_cb_i8": torch.from_numpy(self.cb_i8).to(dev).contiguous(),
-                "d_c256_f32": torch.from_numpy(self.c256_f32).to(dev).contiguous(),
-                "d_exp_prof_lut": torch.from_numpy(self.exp_prof_lut).to(dev).contiguous(),
-                "aa_bg_log": torch.from_numpy(np.log(np.maximum(1e-12, self.aa_bg))).to(dev),
-                "b62_probs": torch.from_numpy(self.b62_probs).to(dev),
-                "b62_nats": torch.from_numpy(np.ascontiguousarray(BLOSUM62_NATS[:20, :20], dtype=np.float32)).to(dev),
+                "pq_cb": to_device(self.pq_cb, dev),
+                "pq_cb_n2": to_device(self.pq_cb_norm2, dev),
+                "c256_sq": to_device(self.c256_sqrt, dev),
+                "c256_n2": to_device(self.c256_sq_norm2, dev),
+                "d_cb_i8": to_device(self.cb_i8, dev).contiguous(),
+                "d_c256_f32": to_device(self.c256_f32, dev).contiguous(),
+                "d_exp_prof_lut": to_device(self.exp_prof_lut, dev).contiguous(),
+                "aa_bg_log": to_device(np.log(np.maximum(1e-12, self.aa_bg)), dev),
+                "b62_probs": to_device(self.b62_probs, dev),
+                "b62_nats": to_device(np.ascontiguousarray(BLOSUM62_NATS[:20, :20], dtype=np.float32), dev),
             }
             self._dev_cache[key] = dt
         return dt
@@ -136,7 +136,7 @@ class UniversalTokenManifold:
             phi = np.where(enc_mask > 0, phi, np.float32(0.0))
         return np.clip(np.rint(phi * np.float32(255.0)), 0.0, 255.0).astype(np.uint8)
 
-    @torch.no_grad()
+    @inference
     def project_batch_on_device(
         self,
         h_f: torch.Tensor,         # (B, L, 1024) float32 or bfloat16
@@ -156,6 +156,7 @@ class UniversalTokenManifold:
         on power-of-two blocks `16`, `32`, `16`) so every persisted token code is 100% invariant to
         batch height, multi-GPU sharding, and block partitioning.
         """
+        import torch
         dev = h_f.device
         dt = self._dev_tensors(dev)
         B, L, D = h_f.shape
@@ -305,6 +306,7 @@ class UniversalTokenManifold:
         damp_pssm_by_mol_fold: bool = True,
         q_dm_raw_i8_flat: np.ndarray | None = None,
         q_dp_raw_i8_flat: np.ndarray | None = None,
+        in_place_z: bool = False,
     ) -> dict[str, np.ndarray | float]:
         """Build compact `66 B/res` (+ optional `40 B/res` symmetric 20-AA PP) query buffers."""
         from .dp import _DUAL_LIB
@@ -328,7 +330,7 @@ class UniversalTokenManifold:
         qdp_raw_save: np.ndarray | None = q_dp_raw_i8_flat
 
         if (do_z_damp or do_sym_cpp) and Ns > 0 and _DUAL_LIB is not None and hasattr(_DUAL_LIB, "parallax_mol_damp_and_sym_pp_cpp"):
-            qz = np.empty_like(qz_in) if do_z_damp else qz_in
+            qz = (qz_in if (in_place_z and qz_in.flags.writeable) else np.empty_like(qz_in)) if do_z_damp else qz_in
             phi_mol_seq = np.zeros(Ns, dtype=np.float32) if do_z_damp else np.ones(Ns, dtype=np.float32)
             wq_lut = np.ascontiguousarray(self.wq_lut8(c_cal), dtype=np.float32)
             if do_sym_cpp:
@@ -619,14 +621,16 @@ class UniversalTokenManifold:
         if q_gpu is None or q_tok is None:
             return
         dt = self._dev_tensors(dev)
-        q_gpu["q_z_i8"] = torch.from_numpy(q_tok["q_z_i8"])
-        q_gpu["q_phi_u8"] = torch.from_numpy(q_tok["q_phi_u8"]).to(dev, non_blocking=True)
-        q_gpu["q_tok_bias_u8"] = torch.from_numpy(q_tok["q_tok_bias_u8"]).to(dev, non_blocking=True)
+        xp = backend(dev)
+        q_gpu["q_z_i8"] = (q_tok["q_z_i8"] if xp.cuda is driver
+                           else xp.from_numpy(q_tok["q_z_i8"]))
+        q_gpu["q_phi_u8"] = to_device(q_tok["q_phi_u8"], dev, non_blocking=True)
+        q_gpu["q_tok_bias_u8"] = to_device(q_tok["q_tok_bias_u8"], dev, non_blocking=True)
         if q_tok.get("q_dm_i8") is not None and q_tok.get("q_dp_i8") is not None:
             if not reuse_dm_dp or "q_dm_i8" not in q_gpu or q_gpu["q_dm_i8"].shape != q_tok["q_dm_i8"].shape:
-                q_gpu["q_dm_i8"] = torch.from_numpy(q_tok["q_dm_i8"]).to(dev, non_blocking=True)
+                q_gpu["q_dm_i8"] = to_device(q_tok["q_dm_i8"], dev, non_blocking=True)
             if not reuse_dm_dp or "q_dp_i8" not in q_gpu or q_gpu["q_dp_i8"].shape != q_tok["q_dp_i8"].shape:
-                q_gpu["q_dp_i8"] = torch.from_numpy(q_tok["q_dp_i8"]).to(dev, non_blocking=True)
+                q_gpu["q_dp_i8"] = to_device(q_tok["q_dp_i8"], dev, non_blocking=True)
         q_gpu["_tok_cb_i8"] = dt["d_cb_i8"]
         q_gpu["_tok_c256_f32"] = dt["d_c256_f32"]
         q_gpu["_tok_exp_prof_lut"] = dt["d_exp_prof_lut"]

@@ -20,6 +20,7 @@ Mathematical formulation:
      + henikoff_3di_profiles_batch_cpp) with seed targets excluded from Pass-2 re-alignment.
 """
 from __future__ import annotations
+from ._device import backend, driver, send as to_device
 
 import hashlib
 import math
@@ -154,97 +155,30 @@ def _retrieve_seed_columns_for_manifold(starts, blocks, targets, weights, blks_l
 
     # Build Spherical-Henikoff de-clumped multi-clade prototype rows [barycenter, seed_1, ..., seed_16]
     # sorted strictly by (w_hen descending, 128-bit digest ascending) for exact 1b == 4b == shuf4b invariance!
-    proto_list = [bary_wq]
-    proto_wscale = [np.ones(M, dtype=np.float32)]
+    bank, stack_sc, source, P_num = bary_wq, None, None, 1
     if mat_keep is not None and M > 0:
         MAX_S = 16
-        loc_seeds = []
-        max_found = 0
-        for i_l in range(M):
-            j0, j1 = int(starts[i_l]), int(starts[i_l + 1])
-            if j1 <= j0:
-                loc_seeds.append(())
-                continue
-            ded_dig: dict[tuple[int, int], tuple[int, float]] = {}
-            for jj in range(j0, j1):
-                wj = float(weights[jj])
-                if wj > 1e-6:
-                    uid = int(inverse[jj])
-                    dk = (int(u_dig0[uid]), int(u_dig1[uid]))
-                    prev = ded_dig.get(dk)
-                    if prev is None or wj > prev[1]:
-                        ded_dig[dk] = (uid, wj)
-            if not ded_dig:
-                loc_seeds.append(())
-                continue
-            ord_dks = sorted(ded_dig.keys())
-            uids = np.array([ded_dig[dk][0] for dk in ord_dks], dtype=np.int64)
-            ws_u = np.array([ded_dig[dk][1] for dk in ord_dks], dtype=np.float64)
-            d0_u = np.array([dk[0] for dk in ord_dks], dtype=np.uint64)
-            d1_u = np.array([dk[1] for dk in ord_dks], dtype=np.uint64)
-            U_mat = mat_keep[uids].astype(np.float64)
-            u_norms = np.linalg.norm(U_mat, axis=1)
-            ok_n = np.isfinite(u_norms) & (u_norms > 1e-6)
-            if not np.any(ok_n):
-                loc_seeds.append(())
-                continue
-            uids = uids[ok_n]; ws_u = ws_u[ok_n]; d0_u = d0_u[ok_n]; d1_u = d1_u[ok_n]; U_mat = U_mat[ok_n]
-            sim_pos = np.maximum(0.0, U_mat @ U_mat.T)
-            red_u = np.maximum(1.0, np.sum(sim_pos * sim_pos, axis=1))
-            w_hen_q = np.rint((ws_u / red_u) * 1e12)
-            ord_h = np.lexsort((d1_u, d0_u, -w_hen_q))[:MAX_S]
-            w_max_l = max(1e-8, float(ws_u.max()))
-            picked = [(int(uids[r]), float(math.sqrt(float(ws_u[r]) / w_max_l))) for r in ord_h]
-            loc_seeds.append(picked)
-            if len(picked) > max_found:
-                max_found = len(picked)
-        for s_slot in range(max_found):
-            p_vec = np.zeros((M, fm.dim), dtype=np.float32)
-            p_wsc = np.zeros(M, dtype=np.float32)
-            for i_l, pk in enumerate(loc_seeds):
-                if s_slot < len(pk):
-                    uid_s, wsc_s = pk[s_slot]
-                    p_vec[i_l] = mat_keep[uid_s]
-                    p_wsc[i_l] = wsc_s
-            proto_list.append(p_vec)
-            proto_wscale.append(p_wsc)
+        from ._spherical import prototypes, query_rows
+        indices, charges = prototypes(starts, weights, inverse, u_dig0, u_dig1, mat_keep, MAX_S)
+        bank, stack_sc, source = query_rows(bary_wq, mat_keep, indices, charges)
+        P_num += len(indices)
     del mat_keep
-
-    P_num = len(proto_list)
-    stack_wq = proto_list[0] if P_num == 1 else np.concatenate(proto_list, axis=0)  # (P_num * M, D)
-    stack_sc = proto_wscale[0] if P_num == 1 else np.concatenate(proto_wscale, axis=0)  # (P_num * M,)
-    # Lossless exact deduplication of shared/zero prototype vectors across loci (0.000 bit diff!)
     _mu_rev_cos = float(getattr(fm, "mu_rev_cos", 0.0))
-    _active_rows = np.flatnonzero(np.linalg.norm(stack_wq, axis=1) > 1e-6)
-    _uniq_wq = None
-    _inv_map = None
-    if P_num > 1 and len(_active_rows) > 0:
-        _act_v = np.ascontiguousarray(stack_wq[_active_rows], dtype=np.float32)
-        _seen_r: dict[bytes, int] = {}
-        _u_idx: list[int] = []
-        _inv_a = np.empty(len(_active_rows), dtype=np.int32)
-        for _ri in range(len(_active_rows)):
-            _kb = _act_v[_ri].tobytes()
-            _ui = _seen_r.get(_kb)
-            if _ui is None:
-                _ui = len(_u_idx)
-                _seen_r[_kb] = _ui
-                _u_idx.append(int(_active_rows[_ri]))
-            _inv_a[_ri] = _ui
-        if len(_u_idx) < len(stack_wq):
-            _uniq_wq = np.ascontiguousarray(stack_wq[_u_idx], dtype=np.float32)
-            _inv_map = (_active_rows, _inv_a)
 
     def _query_stack_block(blk, K_blk: int, digs_b):
-        if _uniq_wq is not None and _inv_map is not None:
-            di_u, ds_u = fm.dense_topk_whitened(_uniq_wq, blk, K_blk, device=dev, return_scores=True, blk_digs=digs_b)
-            di_all = np.full((len(stack_wq), K_blk), -1, dtype=np.int32)
-            ds_all = np.full((len(stack_wq), K_blk), -1e9, dtype=np.float32)
-            act_r, inv_a = _inv_map
-            di_all[act_r] = di_u[inv_a]
-            ds_all[act_r] = ds_u[inv_a]
-            return di_all, ds_all
-        return fm.dense_topk_whitened(stack_wq, blk, K_blk, device=dev, return_scores=True, blk_digs=digs_b)
+        from ._host_arrays import prototype_union
+        ids, scores = fm.dense_topk_whitened(bank, blk, K_blk, device=dev, return_scores=True, blk_digs=digs_b)
+        if P_num == 1:
+            return ids, scores
+        result = prototype_union(ids, scores, source, stack_sc, _mu_rev_cos, M, digs_b)
+        if result is not None:
+            return result
+        di_all = np.full((len(source), K_blk), -1, dtype=np.int32)
+        ds_all = np.full((len(source), K_blk), -1e9, dtype=np.float32)
+        active = source >= 0
+        di_all[active] = ids[source[active]]
+        ds_all[active] = scores[source[active]]
+        return _collapse_proto_per_block(di_all, ds_all, K_blk, digs_b)
 
     def _collapse_proto_per_block(di_all: np.ndarray, ds_all: np.ndarray, K_blk: int, digs_b: tuple[np.ndarray, np.ndarray]):
         if P_num == 1:
@@ -290,7 +224,6 @@ def _retrieve_seed_columns_for_manifold(starts, blocks, targets, weights, blks_l
             return np.full((M, 0), -1, dtype=np.int32), np.full((M, 0), -1, dtype=np.int32)
         K_b0 = min(blk.n_targets, k_bary)
         di_b, ds_b = _query_stack_block(blk, K_b0, blk_digs[0])
-        di_b, ds_b = _collapse_proto_per_block(di_b, ds_b, K_b0, blk_digs[0])
         return _merge_digest_tiebreak_topk([di_b], [ds_b], k_bary, blk_digs)
     best = BlockTopK(k_bary, digests=blk_digs)
     for bi, blk in enumerate(blks_list):
@@ -298,7 +231,6 @@ def _retrieve_seed_columns_for_manifold(starts, blocks, targets, weights, blks_l
             continue
         K_bi = min(blk.n_targets, k_bary)
         di_b, ds_b = _query_stack_block(blk, K_bi, blk_digs[bi])
-        di_b, ds_b = _collapse_proto_per_block(di_b, ds_b, K_bi, blk_digs[bi])
         best.add(bi, di_b, ds_b)
         del di_b, ds_b
         if hasattr(blk, "release_transient"):
@@ -902,7 +834,12 @@ def _profile_groups(plans, boxes, q_gpu):
         yield plans, boxes
         return
     from .dp import _get_cuda_l2_sm
-    capacity = _get_cuda_l2_sm(q_gpu['q_aa'].device.index)[0] // (2 * np.dtype('i4').itemsize)
+    l2 = _get_cuda_l2_sm(q_gpu['q_aa'].device.index)[0]
+    position = np.dtype(np.int32).itemsize
+    payload = 2 * position + np.dtype(np.float32).itemsize + 4 * np.dtype(np.uint8).itemsize
+    pair = 2 * position
+    live = pair + 2 * payload if driver.owns(q_gpu['q_aa'].device) else pair
+    capacity = max(1, l2 // live)
     costs = np.zeros(len(plans)+1, dtype=np.int64)
     starts = {}
     for b, spans in boxes.items():
@@ -1214,9 +1151,14 @@ def _spherical_fold_barycenter(
                 and float(np.linalg.norm(q_raw_1d.astype(np.float64))) > 1e-6
             )
             if has_qw:
-                wq0_t, vq0_t = fm.whiten_queries(q_raw_1d[None, :], "cpu")
-                wq0_1d = wq0_t[0].numpy()
-                has_qw = bool(vq0_t[0].item())
+                if hasattr(fm, "whiten_queries_np"):
+                    wq0_t, vq0_t = fm.whiten_queries_np(q_raw_1d[None, :])
+                else:
+                    from ._device import fetch as _to_host
+                    wq0_t, vq0_t = fm.whiten_queries(q_raw_1d[None, :], "cpu")
+                    wq0_t, vq0_t = _to_host(wq0_t), _to_host(vq0_t)
+                wq0_1d = wq0_t[0]
+                has_qw = bool(vq0_t[0])
             else:
                 wq0_1d = np.zeros(fm.dim, dtype=np.float32)
         phi_q0w = float(np.clip((float(q_conf_raw) - float(mu_rev)) / denom_w, 0.0, 1.0)) if has_qw else 0.0
@@ -1420,144 +1362,41 @@ def _build_whitened_stouffer_info_blastp(
     blk_digs: list,
     c_cal: float,
     mu_rev: float,
+    plan=None,
 ) -> dict:
     """Spherical-Henikoff de-clumped Whitened-Stouffer ensemble barycenter on S^{d-1}_whiten."""
-    Na = len(active_list)
-    denom_phi = max(1e-6, float(c_cal) - float(mu_rev))
-    wq0_top, val0_t = fm.whiten_queries(q_pooled_orig[active_list], "cpu")
-    wq0_top_np = wq0_top.numpy()
-    val0_np = val0_t.numpy()
+    wq0_top_np, val0_np = fm.whiten_queries_np(q_pooled_orig[active_list])
     has_mid = (fmm is not None and mid_idx_bp is not None and q_mid_pooled_orig is not None and len(q_mid_pooled_orig) > max(active_list, default=-1))
     if has_mid:
-        wq0_mid, _ = fmm.whiten_queries(q_mid_pooled_orig[active_list], "cpu")
-        wq0_mid_np = wq0_mid.numpy()
+        wq0_mid_np, _ = fmm.whiten_queries_np(q_mid_pooled_orig[active_list])
     else:
         wq0_mid_np = None
 
-    bary_wq_top = np.zeros((Na, fm.dim), dtype=np.float32)
-    bary_wq_mid = np.zeros((Na, fmm.dim), dtype=np.float32) if has_mid else None
-    bary_lens = np.zeros(Na, dtype=np.int32)
-    bary_phi = np.zeros(Na, dtype=np.float64)
-
-    # Pass 1: collect deduplicated seeds per active query & unique (bi, lti) per block
-    dedup_by_ai: list[dict[tuple[int, int], tuple[int, int, float]]] = []
-    uniq_by_bi: dict[int, set[int]] = {}
-    for qi_p in active_list:
-        tk_p = sel_map.get(int(qi_p), ())
-        dedup: dict[tuple[int, int], tuple[int, int, float]] = {}
-        for ri in tk_p:
-            bi_p = int(b_ids_arr[ri]); lti_p = int(fpt[ri])
-            w_p = float(_smooth_seed_weight(float(f_ev[ri]), inclusion_evalue))
-            if w_p <= 1e-9:
-                continue
-            dig_p = (int(blk_digs[bi_p][0][lti_p]), int(blk_digs[bi_p][1][lti_p]))
-            prev = dedup.get(dig_p)
-            if prev is None or w_p > prev[2]:
-                dedup[dig_p] = (bi_p, lti_p, w_p)
-        dedup_by_ai.append(dedup)
-        for bi_k, lti_k, _ in dedup.values():
-            uniq_by_bi.setdefault(bi_k, set()).add(lti_k)
-
-    # Pass 2: ONE batched whiten_targets_by_idx call per block across all unique seeds!
-    seed_cache_bp: dict[tuple[int, int], tuple[np.ndarray, np.ndarray | None, float, float]] = {}
-    for bi_k, lti_set in uniq_by_bi.items():
-        u_lti = sorted(lti_set)
-        blk_b = idx.blocks[bi_k]
-        wt_t_arr = fm.whiten_targets_by_idx(blk_b, u_lti, device="cpu")
-        wt_m_arr = fmm.whiten_targets_by_idx(mid_idx_bp.blocks[bi_k], u_lti, device="cpu") if has_mid else None
-        tg_b = blk_b.get_target_fold_gate(c_cal) if getattr(blk_b, "has_tok_store", False) else None
-        toff_b = blk_b.t_offsets
-        for pos_i, lti_k in enumerate(u_lti):
-            pt_k = float(tg_b[lti_k]) if tg_b is not None else 1.0
-            lt_k = float(toff_b[lti_k + 1] - toff_b[lti_k])
-            seed_cache_bp[(bi_k, lti_k)] = (
-                wt_t_arr[pos_i],
-                wt_m_arr[pos_i] if wt_m_arr is not None else None,
-                pt_k,
-                lt_k,
-            )
-
-    for ai, qi_p in enumerate(active_list):
-        s0_p, s1_p = int(s_offsets_orig[qi_p]), int(s_offsets_orig[qi_p + 1])
-        lq_p = float(s1_p - s0_p)
-        qc_p = float(np.mean(q_conf_orig[s0_p:s1_p])) if s1_p > s0_p else 0.0
-        phi_q0 = float(np.clip((qc_p - mu_rev) / denom_phi, 0.0, 1.0)) if (val0_np[ai] and math.isfinite(qc_p)) else 0.0
-        dedup = dedup_by_ai[ai]
-        if not dedup:
-            bary_wq_top[ai] = wq0_top_np[ai]
-            if has_mid and bary_wq_mid is not None and wq0_mid_np is not None:
-                bary_wq_mid[ai] = wq0_mid_np[ai]
-            bary_lens[ai] = int(round(lq_p))
-            bary_phi[ai] = phi_q0
-            continue
-
-        seed_items = []
-        for dk in sorted(dedup.keys()):
-            bi_k, lti_k, wf = dedup[dk]
-            wt_t1, wt_m1, pt_k, lt_k = seed_cache_bp[(bi_k, lti_k)]
-            if (not math.isfinite(pt_k)) or (not math.isfinite(lt_k)) or (not bool(np.isfinite(wt_t1).all())):
-                continue
-            if float(np.linalg.norm(wt_t1.astype(np.float64))) <= 1e-6:
-                continue
-            eff_w = wf * pt_k
-            if math.isfinite(eff_w) and eff_w > 1e-12:
-                seed_items.append((eff_w, wt_t1, wt_m1, pt_k, lt_k))
-
-        if not seed_items:
-            bary_wq_top[ai] = wq0_top_np[ai]
-            if has_mid and bary_wq_mid is not None and wq0_mid_np is not None:
-                bary_wq_mid[ai] = wq0_mid_np[ai]
-            bary_lens[ai] = int(round(lq_p))
-            bary_phi[ai] = phi_q0
-            continue
-
-        U_top = np.stack([z[1] for z in seed_items], axis=0).astype(np.float64)
-        sim_m = U_top @ U_top.T
-        if has_mid and all(z[2] is not None for z in seed_items):
-            U_mid = np.stack([z[2] for z in seed_items], axis=0).astype(np.float64)
-            sim_m = 0.5 * (sim_m + (U_mid @ U_mid.T))
-        sim_pos = np.maximum(0.0, sim_m)
-        red_s = np.maximum(1.0, np.sum(sim_pos * sim_pos, axis=1))
-        w_hen = [seed_items[k_i][0] / float(red_s[k_i]) for k_i in range(len(seed_items))]
-
-        wt_phi_sum = sum(w_hen)
-        wt_phi2_sum = sum(w_hen[k_i] * seed_items[k_i][3] for k_i in range(len(seed_items)))
-        wt_len_sum = sum(w_hen[k_i] * seed_items[k_i][4] for k_i in range(len(seed_items)))
-        tot_mass = phi_q0 + wt_phi_sum
-        th0 = phi_q0 / tot_mass
-
-        th_sq_bp = (th0 * th0) if val0_np[ai] else 0.0
-        acc_t = (th0 * wq0_top_np[ai].astype(np.float64)) if val0_np[ai] else np.zeros(fm.dim, dtype=np.float64)
-        for k_i, x in enumerate(seed_items):
-            th_k_bp = w_hen[k_i] / tot_mass
-            th_sq_bp += th_k_bp * th_k_bp
-            acc_t += th_k_bp * x[1].astype(np.float64)
-        rn_t = float(np.linalg.norm(acc_t))
-        r_coh = min(1.0, rn_t) if rn_t > 1e-12 else 0.0
-        gamma_bp = min(1.0, rn_t / math.sqrt(th_sq_bp)) if (rn_t > 1e-12 and th_sq_bp > 1e-18) else 0.0
-        bary_wq_top[ai] = (acc_t / max(1e-12, rn_t)).astype(np.float32) if rn_t > 1e-12 else wq0_top_np[ai]
-
-        if has_mid and bary_wq_mid is not None and wq0_mid_np is not None:
-            acc_m = (th0 * wq0_mid_np[ai].astype(np.float64)) if val0_np[ai] else np.zeros(fmm.dim, dtype=np.float64)
-            for k_i, x in enumerate(seed_items):
-                if x[2] is not None:
-                    acc_m += (w_hen[k_i] / tot_mass) * x[2].astype(np.float64)
-            rn_m = float(np.linalg.norm(acc_m))
-            bary_wq_mid[ai] = (acc_m / max(1e-12, rn_m)).astype(np.float32) if rn_m > 1e-12 else np.zeros(fmm.dim, dtype=np.float32)
-
-        bar_phi = (phi_q0 * phi_q0 + wt_phi2_sum) / tot_mass
-        # Null-normalized spherical ensemble coherence gamma_bp = min(1, ||R||_2 / sqrt(sum theta_k^2)):
-        # equals 1.0 whenever homologs agree (<u_j, u_k> >= 0), while smoothly damping contradictory/antipodal noise -> 0!
-        bary_phi[ai] = min(1.0, gamma_bp * bar_phi)
-        l_seeds_mean = wt_len_sum / wt_phi_sum
-        bary_lens[ai] = int(round(lq_p + r_coh * (1.0 - th0) * max(0.0, l_seeds_mean - lq_p)))
-
+    from . import _spherical as geometry
+    if plan is None:
+        grouped = [sel_map.get(int(q), ()) for q in active_list]
+        ptr = np.r_[np.int64(0), np.cumsum(list(map(len, grouped)), dtype=np.int64)]
+        rows = np.fromiter((t for g in grouped for t in g), np.int64, count=ptr[-1])
+        weight = np.fromiter((_smooth_seed_weight(float(e), inclusion_evalue) for e in f_ev[rows]),
+                             np.float64, count=len(rows))
+        plan = geometry.profile(ptr, b_ids_arr[rows], fpt[rows], weight, blk_digs)
+    dbs = [idx, mid_idx_bp] if has_mid else [idx]
+    models = [fm, fmm] if has_mid else [fm]
+    queries = [wq0_top_np, wq0_mid_np] if has_mid else [wq0_top_np]
+    matrices, inverse, phi, sizes = geometry.layers(plan, dbs, models, c_cal)
+    starts, ends = s_offsets_orig[active_list], s_offsets_orig[np.asarray(active_list)+1]
+    conf = np.fromiter((float(np.mean(q_conf_orig[a:b])) if b>a else 0. for a,b in zip(starts, ends)),
+                       dtype=np.float64, count=len(active_list))
+    directions, reliability, extent, _, _ = geometry.whitened(
+        plan[0], plan[-1], inverse, phi, sizes, matrices, queries, val0_np,
+        conf, (ends-starts).astype(np.float64), float(mu_rev), float(c_cal),
+    )
     return {
         "is_whitened_stouffer": True,
-        "bary_wq_top": bary_wq_top,
-        "bary_wq_mid": bary_wq_mid,
-        "bary_lens": bary_lens,
-        "bary_phi": bary_phi,
+        "bary_wq_top": directions[0],
+        "bary_wq_mid": directions[1] if has_mid else None,
+        "bary_lens": np.rint(extent).astype(np.int32),
+        "bary_phi": reliability,
     }
 
 
@@ -1863,40 +1702,56 @@ def build_blastp_round_profiles_columnar(
         _mid_idx_bp = _MidIdxProxy() if _has_mid_bp else None
         _mu_rev_bp = float(_tm_bp_r.mu_conf_rev) if _tm_bp_r is not None else 0.454634
         _sel_map = {int(q_s): tk_s for q_s, tk_s in selected}
-        _ap_l: list[np.ndarray] = []
-        _amp_l: list[np.ndarray] = []
-        _al_l: list[int] = []
-        _ac_l: list[float] = []
-        for qi_p in active.tolist():
-            s0_p, s1_p = int(s_offsets_orig[qi_p]), int(s_offsets_orig[qi_p + 1])
-            lq_p = float(max(1, s1_p - s0_p))
-            qc_p = float(np.mean(q_conf_orig[s0_p:s1_p])) if s1_p > s0_p else 0.0
-            tk_p = _sel_map.get(int(qi_p), ())
-            srecs_p = []
-            for ri in tk_p:
-                bi_p = int(b_ids_arr[ri]); lti_p = int(fpt[ri])
-                dig_p = (int(blk_digs[bi_p][0][lti_p]), int(blk_digs[bi_p][1][lti_p]))
-                srecs_p.append((dig_p, bi_p, lti_p, _smooth_seed_weight(float(f_ev[ri]), inclusion_evalue)))
-            vp_new, lp_new, cp_new = _spherical_fold_barycenter(
-                q_pooled_orig[qi_p], lq_p, qc_p, srecs_p, idx, _fm_bp_r, _cc_bp_r, _mu_rev_bp,
-            )
-            _ap_l.append(vp_new)
-            _al_l.append(int(round(lp_new)))
-            _ac_l.append(cp_new)
-            if _mid_idx_bp is not None:
-                vmp_new, _, _ = _spherical_fold_barycenter(
-                    q_mid_pooled_orig[qi_p], lq_p, qc_p, srecs_p, _mid_idx_bp, _fmm_bp_r, _cc_bp_r, _mu_rev_bp,
+        from . import _spherical as geometry
+        plan = geometry.profile(ptr, b_ids_arr[plan_rows], fpt[plan_rows], weights, blk_digs)
+        left, right = s_offsets_orig[active], s_offsets_orig[active+1]
+        cf = np.fromiter((float(np.mean(q_conf_orig[i:j])) if i<j else 0. for i,j in zip(left, right)),
+                         np.float64, count=Na)
+        size = np.maximum(1, right-left).astype(np.float64)
+        def centers(db, model, query):
+            return geometry.raw(plan, db, model, query[active], size, cf, _cc_bp_r, _mu_rev_bp)
+        top = centers(idx, _fm_bp_r, q_pooled_orig)
+        mid = centers(_mid_idx_bp, _fmm_bp_r, q_mid_pooled_orig) if _has_mid_bp else None
+        if top is not None and (not _has_mid_bp or mid is not None):
+            act_pooled_out, extent, reliability = top
+            act_mid_pooled_out = mid[0] if _has_mid_bp else None
+            act_fold_aa_len = np.rint(extent).astype(np.int32)
+            act_fold_conf = reliability.astype(np.float32)
+        else:
+            _ap_l: list[np.ndarray] = []
+            _amp_l: list[np.ndarray] = []
+            _al_l: list[int] = []
+            _ac_l: list[float] = []
+            for qi_p in active.tolist():
+                s0_p, s1_p = int(s_offsets_orig[qi_p]), int(s_offsets_orig[qi_p + 1])
+                lq_p = float(max(1, s1_p - s0_p))
+                qc_p = float(np.mean(q_conf_orig[s0_p:s1_p])) if s1_p > s0_p else 0.0
+                tk_p = _sel_map.get(int(qi_p), ())
+                srecs_p = []
+                for ri in tk_p:
+                    bi_p = int(b_ids_arr[ri]); lti_p = int(fpt[ri])
+                    dig_p = (int(blk_digs[bi_p][0][lti_p]), int(blk_digs[bi_p][1][lti_p]))
+                    srecs_p.append((dig_p, bi_p, lti_p, _smooth_seed_weight(float(f_ev[ri]), inclusion_evalue)))
+                vp_new, lp_new, cp_new = _spherical_fold_barycenter(
+                    q_pooled_orig[qi_p], lq_p, qc_p, srecs_p, idx, _fm_bp_r, _cc_bp_r, _mu_rev_bp,
                 )
-                _amp_l.append(vmp_new)
-        act_pooled_out = np.stack(_ap_l, axis=0)
-        if _amp_l:
-            act_mid_pooled_out = np.stack(_amp_l, axis=0)
-        act_fold_aa_len = np.asarray(_al_l, dtype=np.int32)
-        act_fold_conf = np.asarray(_ac_l, dtype=np.float32)
+                _ap_l.append(vp_new)
+                _al_l.append(int(round(lp_new)))
+                _ac_l.append(cp_new)
+                if _mid_idx_bp is not None:
+                    vmp_new, _, _ = _spherical_fold_barycenter(
+                        q_mid_pooled_orig[qi_p], lq_p, qc_p, srecs_p, _mid_idx_bp, _fmm_bp_r, _cc_bp_r, _mu_rev_bp,
+                    )
+                    _amp_l.append(vmp_new)
+            act_pooled_out = np.stack(_ap_l, axis=0)
+            if _amp_l:
+                act_mid_pooled_out = np.stack(_amp_l, axis=0)
+            act_fold_aa_len = np.asarray(_al_l, dtype=np.int32)
+            act_fold_conf = np.asarray(_ac_l, dtype=np.float32)
         act_step_info = _build_whitened_stouffer_info_blastp(
             active.tolist(), s_offsets_orig, q_conf_orig, q_pooled_orig, q_mid_pooled_orig,
             _sel_map, b_ids_arr, fpt, f_ev, inclusion_evalue, idx, _mid_idx_bp,
-            _fm_bp_r, _fmm_bp_r, blk_digs, _cc_bp_r, _mu_rev_bp,
+            _fm_bp_r, _fmm_bp_r, blk_digs, _cc_bp_r, _mu_rev_bp, plan,
         )
     else:
         act_step_info = None
@@ -1983,22 +1838,23 @@ def _best_single_frame_mean_conf(
                 best_cf = ph_cf
     return best_cf
 
+def _selected_strands(off, rows):
+    rows = np.asarray(sorted(rows), dtype=np.int64)
+    starts = np.zeros_like(off)
+    if not len(rows):
+        return starts, np.empty(0, dtype=np.int64)
+    count = off[rows + 1] - off[rows]
+    starts[rows + 1] = count
+    np.cumsum(starts, out=starts)
+    source = np.arange(starts[-1], dtype=np.int64) + np.repeat(off[rows] - starts[rows], count)
+    return starts, source
+
+
 def _trace_repairs(boxes, idx, models, off, aa, structure, alpha, bias, profiles,
                    rvq_lut, q_gpu, use_gpu, tokens):
-    """A repaired strand is needed only while its group is retraced.
-
-    Keep the public strand numbers and the within-strand coordinates. Unused
-    strands occupy no space. Use these exact views for both device and host
-    fallbacks, so no full device replica survives into the next encoder call.
-    """
+    """A repaired strand is needed only while its group is retraced."""
     if use_gpu and q_gpu is not None:
-        import torch
-        rows = np.asarray(sorted({box[2] for block in boxes.values() for box in block}))
-        count = off[rows+1] - off[rows]
-        starts = np.zeros_like(off)
-        starts[rows+1] = count
-        np.cumsum(starts, out=starts)
-        source = np.arange(starts[-1]) + np.repeat(off[rows]-starts[rows], count)
+        starts, source = _selected_strands(off, {box[2] for block in boxes.values() for box in block})
         off, aa, structure = starts, aa[source], structure[source]
         alpha, bias, profiles = alpha[source], bias[source], profiles[source]
         dev = q_gpu['q_aa'].device
@@ -2010,7 +1866,7 @@ def _trace_repairs(boxes, idx, models, off, aa, structure, alpha, bias, profiles
             tokens = {**tokens, **selected}
             if 'q_z_i8' in q_gpu:
                 columns.update(selected)
-        q_gpu = {**q_gpu, **{name: torch.from_numpy(array).to(dev)
+        q_gpu = {**q_gpu, **{name: to_device(np.ascontiguousarray(array), dev)
                             for name, array in columns.items()}, '_host_tok': tokens}
     return _run_box_tracebacks_by_block(
         boxes, idx, models, off, aa, structure, alpha, bias, profiles,
@@ -2068,50 +1924,29 @@ def build_blastx_round_profiles(
     for wi_0, si_0 in enumerate(wq_i_0.tolist()):
         win_slots_by_si.setdefault(si_0, []).append(wi_0)
 
-    for qi in active_q_indices:
-        hits_q = (merged_hits.expand(qi, inclusion_evalue) if hasattr(merged_hits, 'expand')
-                  else merged_hits[qi])
-        if not hits_q:
-            continue
+    from ._compact import frame_digests, profile_rows
+    self_sets = frame_digests(active_q_indices, s_off_0, q_aa_0)
+    for qi, self_frame_digs in zip(active_q_indices, self_sets):
         qnm = str(qdata_orig["q_names"][qi])
-
-        # Exact translated self-frame 128-bit digests across all 6 full-span frames (with & without trailing stop)
-        fr_seqs = []
-        for sb_chk in (0, 1):
-            osi_c = (qi << 1) | sb_chk
-            a_st_c = q_aa_0[int(s_off_0[osi_c]) : int(s_off_0[osi_c + 1])]
-            for ph_c in range(3):
-                fa_c = a_st_c[ph_c::3]
-                if len(fa_c) > 0:
-                    fr_seqs.append(np.ascontiguousarray(fa_c, dtype=np.uint8))
-                    if fa_c[-1] == 20 and len(fa_c) > 1:
-                        fr_seqs.append(np.ascontiguousarray(fa_c[:-1], dtype=np.uint8))
-        self_frame_digs: set[tuple[int, int]] = set()
-        if fr_seqs:
-            f_off = np.zeros(len(fr_seqs) + 1, dtype=np.int64)
-            np.cumsum([len(x) for x in fr_seqs], out=f_off[1:])
-            fh0, fh1 = target_seq_digests_u64(f_off, np.concatenate(fr_seqs))
-            for k_f in range(len(fr_seqs)):
-                self_frame_digs.add((int(fh0[k_f]), int(fh1[k_f])))
-
-        raw_seeds = [
-            h for h in hits_q
-            if float(h["evalue"]) < float(inclusion_evalue)
-            and "block_id" in h
-            and not (excl_self_name and str(h["sseqid"]) == qnm)
-        ]
-        if not raw_seeds:
-            continue
+        by_strand = profile_rows(merged_hits, qi, inclusion_evalue, MAX_PROFILE_SEEDS,
+                                 qnm if excl_self_name else None)
+        if by_strand is None:
+            hits_q = (merged_hits.expand(qi, inclusion_evalue) if hasattr(merged_hits, 'expand')
+                      else merged_hits[qi])
+            raw_seeds = [h for h in hits_q
+                         if float(h["evalue"]) < float(inclusion_evalue) and "block_id" in h
+                         and not (excl_self_name and str(h["sseqid"]) == qnm)]
+            by_strand = [[h for h in raw_seeds if int(h.get("strand", 0)) == bit] for bit in (0, 1)]
+            for group in by_strand:
+                if len(group) > MAX_PROFILE_SEEDS:
+                    group.sort(key=lambda h: (float(h["evalue"]), -float(h["bitscore"])))
 
         seeds: list[tuple] = []
-        for st_bit in (0, 1):
+        for st_bit, st_raw in enumerate(by_strand):
             orig_si = (qi << 1) | st_bit
             Ls = int(s_off_0[orig_si + 1] - s_off_0[orig_si])
-            st_raw = [h for h in raw_seeds if int(h.get("strand", 0)) == st_bit]
-            if not st_raw or Ls <= 0:
+            if Ls <= 0:
                 continue
-            if len(st_raw) > MAX_PROFILE_SEEDS:
-                st_raw.sort(key=lambda h: (float(h["evalue"]), -float(h["bitscore"])))
             keyed_st = []
             seen_d_bx: set[tuple[int, int]] = set()
             cut_bx: tuple[float, float] | None = None
@@ -2347,8 +2182,7 @@ def build_blastx_round_profiles(
                             _b._gpu_csr_tried = False
                         if lazy_loaded and hasattr(_b, "_fm_cache"):
                             _b._fm_cache = None
-                    import torch
-                    torch.cuda.empty_cache()
+                    backend(models.device).cuda.empty_cache()
                 runner = models.acquire_runner() if lazy_loaded else models.runner
                 rep_seqs = [it_r[5] for it_r in rep_candidates]
                 _rep_tok_out: dict = {}
@@ -2368,8 +2202,7 @@ def build_blastx_round_profiles(
                     models.runner = None
                     del runner
                     if use_gpu:
-                        import torch
-                        torch.cuda.empty_cache()
+                        backend(models.device).cuda.empty_cache()
                 accepted_rep = []
                 for k_r, (ai_f, qi_f, sb_f, kept_ids_f, st_qpos, _, cf_bar) in enumerate(rep_candidates):
                     cf_new = cf_r[k_r]
@@ -2585,17 +2418,18 @@ def build_blastx_round_profiles(
     _bx_vq_top_all = None
     _bx_wq_mid_all = None
     _bx_vq_mid_all = None
+    frame_jobs = []
     _bx_seed_top_map: dict[tuple[int, int], tuple[np.ndarray, float, float]] = {}
     _bx_seed_mid_map: dict[tuple[int, int], tuple[np.ndarray, float, float]] = {}
     if _bx_fm_ok:
         _Wp_o = len(_wp_orig)
-        _wqt_f, _vqt_f = _fm_bx_r.whiten_queries(_wp_orig.reshape(_Wp_o * 3, _fm_bx_r.dim), "cpu")
-        _bx_wq_top_all = _wqt_f.numpy().reshape(_Wp_o, 3, _fm_bx_r.dim)
-        _bx_vq_top_all = _vqt_f.numpy().reshape(_Wp_o, 3)
+        _wqt_f, _vqt_f = _fm_bx_r.whiten_queries_np(_wp_orig.reshape(_Wp_o * 3, _fm_bx_r.dim))
+        _bx_wq_top_all = _wqt_f.reshape(_Wp_o, 3, _fm_bx_r.dim)
+        _bx_vq_top_all = _vqt_f.reshape(_Wp_o, 3)
         if _has_mid_bx and _fmm_bx_r is not None and _wmp_0.shape[2] == _fmm_bx_r.dim:
-            _wqm_f, _vqm_f = _fmm_bx_r.whiten_queries(_wmp_0.reshape(_Wp_o * 3, _fmm_bx_r.dim), "cpu")
-            _bx_wq_mid_all = _wqm_f.numpy().reshape(_Wp_o, 3, _fmm_bx_r.dim)
-            _bx_vq_mid_all = _vqm_f.numpy().reshape(_Wp_o, 3)
+            _wqm_f, _vqm_f = _fmm_bx_r.whiten_queries_np(_wmp_0.reshape(_Wp_o * 3, _fmm_bx_r.dim))
+            _bx_wq_mid_all = _wqm_f.reshape(_Wp_o, 3, _fmm_bx_r.dim)
+            _bx_vq_mid_all = _vqm_f.reshape(_Wp_o, 3)
         _ub_bx: dict[int, set[int]] = {}
         for _, _, _, _sds_q, _ in query_plans:
             for _, _, _bi_s, _lti_s, _, _, _, _ in _sds_q:
@@ -2659,8 +2493,9 @@ def build_blastx_round_profiles(
                                     _wmp_dom_raw0 = rmp_v.copy()
                                 _cf_dom_raw0 = float(rp_cf)
                                 _rep_dom = True
+                        srecs_w = []
+                        _pw_q_t = _pw_q_m = wqt_np = wqm_np = None
                         if _fm_bx_r is not None:
-                            srecs_w = []
                             for lp_w in loci_plan:
                                 if lp_w[0] == sb and min(wo + wl, lp_w[2]) > max(wo, lp_w[1]):
                                     for hi_w in lp_w[3]:
@@ -2669,21 +2504,6 @@ def build_blastx_round_profiles(
                                             s_it_w[1], int(s_it_w[2]), int(s_it_w[3]),
                                             _smooth_seed_weight(float(s_it_w[4]["evalue"]), inclusion_evalue),
                                         ))
-                            if srecs_w:
-                                cf_dom0 = float(wf_cur[dom_f])
-                                v_w, l_aa_w, c_w = _spherical_fold_barycenter(
-                                    wp_cur[dom_f], wl / 3.0, cf_dom0,
-                                    srecs_w, idx, _fm_bx_r, _cc_r, _mu_rev_bx,
-                                )
-                                wp_cur[dom_f] = v_w
-                                if wmp_cur is not None and _mid_idx_bx is not None:
-                                    vm_w, _, _ = _spherical_fold_barycenter(
-                                        wmp_cur[dom_f], wl / 3.0, cf_dom0,
-                                        srecs_w, _mid_idx_bx, _fmm_bx_r, _cc_r, _mu_rev_bx,
-                                    )
-                                    wmp_cur[dom_f] = vm_w
-                                wf_cur[dom_f] = c_w
-                                eff_wlen = max(wl, int(round(3.0 * l_aa_w)))
                         if _bx_fm_ok and _bx_wq_top_all is not None and _bx_vq_top_all is not None:
                             wqt_np = np.where(_bx_vq_top_all[wi_orig][:, None], _bx_wq_top_all[wi_orig], 0.0).astype(np.float32)
                             wqm_np = (
@@ -2696,36 +2516,21 @@ def build_blastx_round_profiles(
                                 if (_bx_wq_mid_all is not None and _bx_vq_mid_all is not None) else None
                             )
                             if _rep_dom:
-                                _rw_t, _rv_t = _fm_bx_r.whiten_queries(_wp_dom_raw0[None, :], "cpu")
-                                _pw_q_t = (_rw_t[0].numpy(), bool(_rv_t[0].item()))
+                                _rw_t, _rv_t = _fm_bx_r.whiten_queries_np(_wp_dom_raw0[None, :])
+                                _pw_q_t = (_rw_t[0], bool(_rv_t[0]))
                                 wqt_np[dom_f] = _pw_q_t[0] if _pw_q_t[1] else np.zeros(_fm_bx_r.dim, dtype=np.float32)
                                 if wqm_np is not None and _fmm_bx_r is not None and _wmp_dom_raw0 is not None:
-                                    _rw_m, _rv_m = _fmm_bx_r.whiten_queries(_wmp_dom_raw0[None, :], "cpu")
-                                    _pw_q_m = (_rw_m[0].numpy(), bool(_rv_m[0].item()))
+                                    _rw_m, _rv_m = _fmm_bx_r.whiten_queries_np(_wmp_dom_raw0[None, :])
+                                    _pw_q_m = (_rw_m[0], bool(_rv_m[0]))
                                     wqm_np[dom_f] = _pw_q_m[0] if _pw_q_m[1] else np.zeros(_fmm_bx_r.dim, dtype=np.float32)
-                            if srecs_w:
-                                cf_dom0w = _cf_dom_raw0 if has_wf0 else float(_cc_r)
-                                uw_t, l_aa_w2, c_w2 = _spherical_fold_barycenter(
-                                    _wp_dom_raw0, wl / 3.0, cf_dom0w,
-                                    srecs_w, idx, _fm_bx_r, _cc_r, _mu_rev_bx, return_whitened=True,
-                                    prewhitened_q=_pw_q_t,
-                                    prewhitened_seed_map=_bx_seed_top_map,
-                                )
-                                wqt_np[dom_f] = uw_t
-                                if wqm_np is not None and _mid_idx_bx is not None and _pw_q_m is not None:
-                                    uw_m, _, _ = _spherical_fold_barycenter(
-                                        _wmp_dom_raw0 if _wmp_dom_raw0 is not None else qdata_orig["win_mid_pooled"][wi_orig][dom_f],
-                                        wl / 3.0, cf_dom0w,
-                                        srecs_w, _mid_idx_bx, _fmm_bx_r, _cc_r, _mu_rev_bx, return_whitened=True,
-                                        prewhitened_q=_pw_q_m,
-                                        prewhitened_seed_map=_bx_seed_mid_map,
-                                    )
-                                    wqm_np[dom_f] = uw_m
-                                wf_cur[dom_f] = c_w2
-                                eff_wlen = max(wl, int(round(3.0 * l_aa_w2)))
                             act_win_wq_top_list.append(wqt_np)
                             if wqm_np is not None:
                                 act_win_wq_mid_list.append(wqm_np)
+                        if srecs_w:
+                            frame_jobs.append((len(act_win_fold_nt_len), dom_f, float(wf_cur[dom_f]),
+                                               _cf_dom_raw0 if has_wf0 else float(_cc_r),
+                                               srecs_w, (wp_cur, wmp_cur), (wqt_np, wqm_np),
+                                               (_pw_q_t, _pw_q_m), wf_cur))
                         act_win_pool_list.append(wp_cur)
                         if wmp_cur is not None:
                             act_win_mid_pool_list.append(wmp_cur)
@@ -2737,6 +2542,12 @@ def build_blastx_round_profiles(
 
     if not act_win_si:
         return None
+    from ._spherical import update_frames
+    update_frames(frame_jobs, act_win_fold_nt_len, blk_digs,
+                  ((idx, _fm_bx_r), (_mid_idx_bx, _fmm_bx_r)),
+                  (_bx_seed_top_map, _bx_seed_mid_map), float(_cc_r), _mu_rev_bx,
+                  _spherical_fold_barycenter)
+    del frame_jobs
 
     act_q_tok = None
     if act_z_i8 is not None and act_tok_enc_mask is not None and _tm_bx_r is not None and tot_act_nt > 0:

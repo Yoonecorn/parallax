@@ -69,25 +69,47 @@ class Reflections:
         self.rows = None
         self.source = None
 
-    def refine(self, src, old, old_alpha, old_bias, new, new_alpha, new_bias):
-        self.source = np.asarray(src, dtype=np.int32)
-        self.same = np.zeros(2 * len(src), dtype=bool)
-        if self.rows is None:
-            return
-        fields = [(old[k], new[k]) for k in ('q_aa', 'q_3di', 'q_3di_prof')]
+    @staticmethod
+    def mapping(src, old, old_alpha, old_bias, new, new_alpha, new_bias):
+        """Identify identical inputs by physical row, not name or digest.
+
+        The immutable tables and scalar costs belong to the same search.
+        Check all dynamic token and symmetric-profile fields by exact bytes.
+        """
+        src = np.asarray(src, dtype=np.int32)
+        aa = np.zeros(2 * len(src), dtype=bool)
+        same = np.zeros_like(aa)
+        fields = [(old[k], new[k]) for k in ('q_3di', 'q_3di_prof')]
         fields.extend(((old_alpha, new_alpha), (old_bias, new_bias)))
+        compatible = True
         for _tk_key in ('_q_tok_p3', 'q_tok'):
             old_t, new_t = old.get(_tk_key), new.get(_tk_key)
-            if isinstance(old_t, dict) and isinstance(new_t, dict):
+            if isinstance(old_t, dict) != isinstance(new_t, dict):
+                compatible = False
+                break
+            if isinstance(old_t, dict):
                 for tk in ('q_z_i8', 'q_phi_u8', 'q_tok_bias_u8', 'q_dm_i8', 'q_dp_i8'):
-                    if old_t.get(tk) is not None and new_t.get(tk) is not None:
+                    if (old_t.get(tk) is None) != (new_t.get(tk) is None):
+                        compatible = False
+                        break
+                    if old_t.get(tk) is not None:
                         fields.append((old_t[tk], new_t[tk]))
                 break
+
+        def equal(left, right):
+            return (left.dtype == right.dtype and left.shape == right.shape
+                    and left.tobytes() == right.tobytes())
+
         for qi, original in enumerate(src):
             for strand in (0, 1):
-                i, j = 2 * original + strand, 2 * qi + strand
+                i, j = 2 * int(original) + strand, 2 * qi + strand
                 a = slice(*old['s_offsets'][i:i+2]); b = slice(*new['s_offsets'][j:j+2])
-                self.same[j] = all(np.array_equal(left[a], right[b]) for left, right in fields)
+                aa[j] = equal(old['q_aa'][a], new['q_aa'][b])
+                same[j] = compatible and aa[j] and all(equal(l[a], r[b]) for l, r in fields)
+        return src, aa, same
+
+    def refine(self, src, old, old_alpha, old_bias, new, new_alpha, new_bias):
+        self.source, _, self.same = self.mapping(src, old, old_alpha, old_bias, new, new_alpha, new_bias)
 
     @staticmethod
     def _key(query, target):
@@ -122,12 +144,42 @@ class Reflections:
         return out
 
 
+class ReflectedBlocks:
+    """First-round scores belong to one query chunk and physical block.
+
+    A target's integer key is local to that block. Only the query identity
+    proof is common to all blocks. A block first seen after the profile
+    changed has no previous scores, even if its keys match a known block.
+    """
+    def __init__(self):
+        self.blocks = {}
+        self.collect = True
+
+    def at(self, block):
+        if self.collect and block not in self.blocks:
+            self.blocks[block] = Reflections()
+        return self.blocks.get(block)
+
+    def refine(self, *args):
+        self.collect = False
+        first = next((b for b in self.blocks.values() if b.rows is not None), None)
+        if first is None:
+            self.blocks.clear()
+            return
+        first.refine(*args)
+        for b in self.blocks.values():
+            b.source, b.same = first.source, first.same
+
+
 def reverse_scores(si, ti, off, span, strand_sizes, score, force_fp32, joint, previous=None):
     """Each window belongs to one orbit of two reflected strand coordinates."""
     mirrored = strand_sizes[si] - off - span
     query = si >> 1
     canonical = np.where((si & 1) == 0, off, mirrored)
-    order = np.lexsort((span, canonical, ti, query))
+    from ._host_arrays import segment_order
+    order = segment_order(query, reflected=(ti, canonical, span))
+    if order is None:
+        order = np.lexsort((span, canonical, ti, query))
     left, right = order[:-1], order[1:]
     new = ((query[left] != query[right]) | (ti[left] != ti[right]) |
            (canonical[left] != canonical[right]) | (span[left] != span[right]))
@@ -204,6 +256,35 @@ def shared_span_trace(cache, channel, fields, trace):
     return tb
 
 
+class TraceReaders:
+    """Trace *whole targets* for untruncated, two-round window tables."""
+    def __init__(self, blocks, output_limit, seed_limit):
+        self.report = output_limit
+        self.first = max(output_limit, seed_limit)
+        sizes = [b.n_targets for b in blocks]
+        names = (s for b in blocks for s in target_names(b))
+        keys = np.fromiter(map(hash, names), np.int64, count=sum(sizes))
+        order = np.argsort(keys, kind='stable')
+        same = keys[order[1:]] == keys[order[:-1]]
+        shared = np.zeros(len(keys), dtype=bool)
+        shared[order[1:][same]] = True
+        shared[order[:-1][same]] = True
+        self.serial = dict(zip(map(id, blocks), np.split(shared, np.cumsum(sizes)[:-1])))
+
+    def requested(self, block, si, target, ev, final):
+        needed = np.minimum(ev, 1e300) <= (self.report if final else self.first)
+        if not final:
+            needed |= self.serial[id(block)][target]
+        if np.all(needed):
+            return needed
+        key = ((si.astype(np.int64) >> 1) << 32) | target.astype(np.uint32)
+        order = np.argsort(key, kind='stable')
+        starts = _starts(key[order[1:]] != key[order[:-1]])
+        wanted = np.logical_or.reduceat(needed[order], starts)
+        needed[order] = np.repeat(wanted, np.diff(np.r_[starts, len(order)]))
+        return needed
+
+
 class Windows(NamedTuple):
     block: object
     si: np.ndarray
@@ -225,6 +306,10 @@ class Clusters(NamedTuple):
 
 
 def clusters(h, max_targets, rvq_cb=None):
+    from ._host_arrays import cluster_windows
+    result = cluster_windows(h, max_targets, gotoh_nt_per_target_aa(rvq_cb))
+    if result is not None:
+        return Clusters(*result) if len(result[0]) else None
     # Incoming windows are in stable ascending (query, E, -bits) order. A target's
     # first positive-length window sets its rank, including ties at the retention cut.
     valid = np.flatnonzero(h.trace[:, 4] > 0)
@@ -294,6 +379,10 @@ def select_hsps(h, c, trace, offset, max_hsps, q_lengths):
     # Ordered by target rank, then initial window E/bit score. Traceback changes
     # coordinates and length, not the score. Stable ties keep strand/cluster order.
     i = c.winners
+    from ._host_arrays import segment_order
+    order = segment_order(c.rank, hits=h, source=i, path=(trace, offset, max_hsps, q_lengths))
+    if order is not None:
+        return order
     order = np.lexsort((-h.bits[i], h.ev[i], c.rank))
     ranks = c.rank[order]
     starts = _starts(ranks[1:] != ranks[:-1])
@@ -503,7 +592,10 @@ def chains(h, c, trace, offset, selected, block, qdata):
     scores = np.empty((n, 2), dtype=np.float64)
     if n:
         i = c.winners[selected]
-        order = np.lexsort((-h.bits[i], h.ev[i], h.si[i] >> 1))
+        from ._host_arrays import segment_order
+        order = segment_order(h.si[i] >> 1, hits=h, source=i)
+        if order is None:
+            order = np.lexsort((-h.bits[i], h.ev[i], h.si[i] >> 1))
         i, s = i[order], selected[order]
         r[:, 0], r[:, 1], r[:, 2] = h.target[i], h.si[i], h.off[i]
         r[:, 3], r[:, 4], r[:, 5] = h.span[i], h.joint[i], offset[s]
@@ -641,3 +733,92 @@ def pack_final(tables, blocks):
         first = table.parts[0]
         results.append(Chains(subjects, first.names, first.lengths, starts, rows, scores))
     return results
+
+
+class EvoPaths:
+    """A direct-address column for calibrated evolutionary traces and weights."""
+    def __init__(self, count):
+        self.ratios = np.ones(count, dtype=np.float32)
+        self.paths = np.empty((count, 9), dtype=np.int32)
+        self.available = np.zeros(count, dtype=bool)
+
+    def insert(self, ids, ratios, paths, joint, ev, threshold):
+        self.ratios[ids] = ratios
+        valid = ~joint.astype(bool) & (ev <= threshold)
+        self.available[ids[valid]] = True
+        self.paths[ids[valid]] = paths[valid]
+
+    def read(self, ids, joint):
+        rows = np.flatnonzero(~joint & self.available[ids])
+        return rows, self.paths[ids[rows]]
+
+
+def profile_rows(hits, qi, below, max_seeds, excluded_name):
+    """Yield just the fields consumed by the ordered seed sweep.
+
+    Rows from untrimmed target slices already have a fixed encounter order.
+    A stricter slice limit needs the distinct-target ordering first; use
+    its full expansion rather than treating that limit as a hit count.
+    """
+    if excluded_name is not None:
+        return None
+    if type(hits) is JoinedChains:
+        if sum(t.starts[qi+1]-t.starts[qi] for t in hits.parts) > hits.maximum:
+            return None
+        parts = hits.parts
+    elif type(hits) is Chains:
+        parts = (hits,)
+    else:
+        return None
+    spans = []
+    for t in parts:
+        if type(t) is not Chains or isinstance(t.block, _Subjects):
+            return None
+        sl = t._span(qi)
+        valid = np.flatnonzero(t.scores[sl, 0] < below) + sl.start
+        if len(valid):
+            spans.append((t, valid, target_names(t.block)))
+    if not spans:
+        return (), ()
+    sources = np.repeat(np.arange(len(spans)), [len(ix) for _,ix,_ in spans])
+    indices = np.concatenate([ix for _,ix,_ in spans])
+    strands = np.concatenate([t.rows[ix, 1] & 1 for t,ix,_ in spans])
+    scores = np.concatenate([t.scores[ix] for t,ix,_ in spans])
+
+    def ordered(strand):
+        rows = np.flatnonzero(strands == strand)
+        if len(rows) > max_seeds:
+            rows = rows[np.lexsort((-scores[rows,1], scores[rows,0]))]
+        for k in rows.tolist():
+            t, _, names = spans[sources[k]]
+            row = t.rows[indices[k]]
+            loc, base = int(row[0]), int(row[5])
+            yield {'strand':strand, 'evalue':float(scores[k,0]), 'bitscore':float(scores[k,1]),
+                   'sseqid':names[loc], 'block_id':t.block.block_id, 'loc_ti':loc,
+                   's_qstart':base+int(row[6]), 's_qend':base+int(row[7])+3,
+                   'sstart':int(row[8])+1, 'send':int(row[9])+1}
+    return ordered(0), ordered(1)
+
+
+
+def frame_digests(active, offsets, letters):
+    """Index both strands and three reading frames in a single native call."""
+    from ._host_arrays import target_seq_digests_u64
+    rows = []
+    ends = [0]
+    for q in active:
+        for strand in (0, 1):
+            i = (q << 1) | strand
+            seq = letters[offsets[i]:offsets[i+1]]
+            for phase in range(3):
+                frame = seq[phase::3]
+                if len(frame):
+                    rows.append(frame)
+                    if len(frame) > 1 and frame[-1] == 20:
+                        rows.append(frame[:-1])
+        ends.append(len(rows))
+    if not rows:
+        return [set() for _ in active]
+    starts = np.r_[0, np.cumsum([len(r) for r in rows], dtype=np.int64)]
+    a, b = target_seq_digests_u64(starts, np.concatenate(rows).astype(np.uint8, copy=False))
+    return [set(zip(a[i:j].tolist(), b[i:j].tolist())) for i,j in zip(ends, ends[1:])]

@@ -7,6 +7,7 @@ residue capacity regardless of the input files. The index the caller sees
 is unchanged. Only record metadata scales with database size in RAM.
 """
 from __future__ import annotations
+from ._device import backend, driver
 
 import copy
 import hashlib
@@ -35,6 +36,36 @@ def _ranges(offsets, capacity):
         end = max(end, i + 1)
         yield i, end
         i = end
+
+
+class QueryColumns:
+    """Temporary encoded query fields, private to one call and never deserialized.
+
+    Views keep a private file mapping alive until their last consumer has
+    finished. Mutating one copy cannot affect the next target block. The
+    caller keeps the schema in memory and removes the scratch directory.
+    """
+
+    def __init__(self, path, arrays):
+        self.files = {}
+        self.path = path
+        with path.open('xb') as stream:
+            for name, values in arrays.items():
+                col = np.asarray(values)
+                if col.dtype.hasobject:
+                    raise TypeError('Encoded fields must contain only numeric data')
+                pad = -stream.tell() % max(1, col.dtype.alignment)
+                if pad:
+                    stream.write(bytes(pad))
+                self.files[name] = stream.tell(), col.dtype, col.shape
+                col.tofile(stream)
+
+    def __getitem__(self, name):
+        offset, dtype, shape = self.files[name]
+        if not all(shape):
+            return np.empty(shape, dtype)
+        view = np.memmap(self.path, mode='c', offset=offset, dtype=dtype, shape=shape)
+        return np.asarray(view)
 
 
 class _Slices:
@@ -195,6 +226,23 @@ def _select_rows(src, dst, rows, old, new, base):
         _gather(src, dst, rows, old, new, rows, base)
 
 
+def _select_spans(source, packed, rows, old, new, base, budget):
+    """Limit source pages, not the much smaller gathered result."""
+    mapping = _stream._mapping(source)
+    if mapping is None or not budget or source.nbytes <= budget:
+        _select_rows(source, packed, rows, old, new, base)
+        return
+    capacity = max(1, budget // source.itemsize)
+    ends = old[rows + 1]
+    i = 0
+    while i < len(rows):
+        limit = int(old[rows[i]]) + capacity
+        j = max(i + 1, int(np.searchsorted(ends, limit, side='right')))
+        _select_rows(source, packed, rows[i:j], old, new, base)
+        _stream._forget(mapping)
+        i = j
+
+
 def _call_with_models(fn, *args, models=None):
     if models is None:
         return fn(*args)
@@ -230,6 +278,13 @@ def selected_arrays(block, device, ids, *, models=None):
     np.cumsum(offsets, out=offsets)
     packed = {"t_offsets": offsets}
     active_res = _ALL_RESIDUES if getattr(block, 'has_tok_store', False) else _RESIDUES
+    if driver.owns(device) and all(
+        _stream._mapping(getattr(block, key)) is not None for key in active_res
+    ):
+        row_bytes = sum(getattr(block, key).itemsize for key in active_res)
+        if row_bytes * int(offsets[-1]) > driver.get_device_properties(device).l2_cache_size:
+            return block._target_views(), _call_with_models(block.get_gpu_dp, device, models=models)
+    budget = driver.get_device_properties(device).l2_cache_size if driver.owns(device) else 0
     for key in active_res:
         field = getattr(block, key)
         if not len(field):
@@ -245,7 +300,7 @@ def selected_arrays(block, device, ids, *, models=None):
             end = np.searchsorted(old, stop, side="left")
             right = np.searchsorted(rows, end)
             selected = rows[left:right]
-            _select_rows(piece, out, selected, old, offsets, start)
+            _select_spans(piece, out, selected, old, offsets, start, budget)
             start, left = stop, right
         _drop(field)
         packed[key] = out
@@ -280,7 +335,10 @@ def _materialize(shape, dtype, write, mapped):
 def missing_bias(offsets, aa, structure, compute, matrix, partitioned):
     """Precomputed bias is absent in some v2 indexes. Each row is independent."""
     if len(aa) <= DEFAULT_BLOCK_AA_LIMIT and not partitioned:
-        return compute(offsets, aa, structure, matrix)
+        out = compute(offsets, aa, structure, matrix)
+        _drop(aa)
+        _drop(structure)
+        return out
 
     def write(out):
         for i, j in _ranges(offsets, DEFAULT_BLOCK_AA_LIMIT):
@@ -294,8 +352,8 @@ def missing_bias(offsets, aa, structure, compute, matrix, partitioned):
 
 
 def background(structure):
-    # bincount converts its input to intp; account for that expansion.
-    tile = max(1, DEFAULT_BLOCK_AA_LIMIT // np.dtype(np.intp).itemsize)
+    # bincount converts its input to intp; cap tile to 4M positions (~32 MB peak).
+    tile = min(4_000_000, max(1, DEFAULT_BLOCK_AA_LIMIT // np.dtype(np.intp).itemsize))
     total = np.zeros(20, dtype=np.int64)
     for i in range(0, len(structure), tile):
         total += np.bincount(structure[i:i+tile] & 31, minlength=20)[:20]
@@ -389,20 +447,24 @@ def _column(blocks, key, offsets, moves, ranges):
 
 
 def _release_dp_if_vram_tight(block):
-    """Drop a retained GPU residue copy before encoding only when free CUDA memory is tight."""
+    """Return the native search slab, or free a framework copy under pressure."""
+    if driver.owns(getattr(block, "_gpu_csr_dev", None)):
+        block._gpu_csr = None
+        block._gpu_csr_tried = False
+        block._fm_cache = None
     dp = getattr(block, "_gpu_dp", None)
     if dp is None:
         block._gpu_dp_tried = False
         return
-    import torch
-    if not torch.cuda.is_available():
+    xp = backend(getattr(block, "_gpu_dp_dev", None))
+    if xp.cuda is driver or not xp.cuda.is_available():
         block._release_dp()
         return
     dev_idx = getattr(block, "_gpu_dp_dev", None)
     if dev_idx is None:
-        dev_idx = torch.cuda.current_device()
+        dev_idx = xp.cuda.current_device()
     need_bytes = sum(t.numel() * t.element_size() for t in dp.values() if hasattr(t, 'numel')) if isinstance(dp, dict) else 0
-    free_bytes, _ = torch.cuda.mem_get_info(dev_idx)
+    free_bytes, _ = xp.cuda.mem_get_info(dev_idx)
     if free_bytes < need_bytes + 2 * (1024 ** 3):
         block._release_dp()
 
@@ -416,6 +478,164 @@ def _slice_name_column(blocks, s: int, e: int):
     return None
 
 
+# A five-byte canonical residue store: one full block for streaming
+# target operations. During trace, the transient scratch is separate.
+_WINDOW = 5 * DEFAULT_BLOCK_AA_LIMIT
+
+
+def _capacity(has_tokens, device):
+    width = 11 if has_tokens else 5
+    return (5 * DEFAULT_BLOCK_AA_LIMIT) // width
+
+
+def shared_protein_columns(encoded, match_names):
+    """Factor a single encoded tile into distinct columns and a scatter map."""
+    names, sizes, starts, aa, state, conf, profile, pool, windows, tok = encoded[:10]
+    extra = encoded[10:]
+    mid_pool = extra[0] if len(extra) > 0 else None
+    dm = extra[1] if len(extra) > 1 else None
+    dp_arr = extra[2] if len(extra) > 2 else None
+    n = len(names)
+    other = tuple(x for x in (state, conf, profile, tok, dm, dp_arr) if x is not None)
+    if windows:
+        swq = windows['sub_q_idx']
+        spans = np.searchsorted(swq, np.arange(n+1))
+        fields = [x for k, x in windows.items() if k != 'sub_q_idx']
+
+    def fields_at(i):
+        sl = slice(starts[i], starts[i+1])
+        key = tuple(x[sl].tobytes() for x in other)
+        if pool is not None:
+            key += (pool[i].tobytes(),)
+        if mid_pool is not None:
+            key += (mid_pool[i].tobytes(),)
+        if windows:
+            span = slice(spans[i], spans[i+1])
+            key += tuple(x[span].tobytes() for x in fields)
+        return key
+
+    seen = {}
+    direct = []
+    inverse = np.empty(n, dtype=np.int32)
+    for i, (first, last) in enumerate(zip(starts[:-1], starts[1:])):
+        key = aa[first:last].tobytes()
+        if match_names:
+            key = names[i], key
+        aliases = seen.get(key)
+        if aliases is None:
+            seen[key] = i
+            inverse[i] = len(direct)
+            direct.append(i)
+        else:
+            if isinstance(aliases, int):
+                aliases = seen[key] = {fields_at(aliases): inverse[aliases]}
+            j = aliases.setdefault(fields_at(i), len(direct))
+            if j == len(direct):
+                direct.append(i)
+            inverse[i] = j
+    if len(direct) == n:
+        return encoded, None
+
+    keep = np.zeros(n, dtype=bool)
+    keep[direct] = True
+    positions = np.repeat(keep, sizes)
+    size = sizes[keep]
+    off = np.empty(len(size)+1, dtype=starts.dtype)
+    off[0] = 0
+    np.cumsum(size, out=off[1:])
+    if windows:
+        windows = {k: x[keep[swq]] for k, x in windows.items()}
+        windows['sub_q_idx'] = inverse[windows['sub_q_idx']]
+
+    def select(x):
+        return None if x is None else x[positions]
+
+    rows = (
+        [names[i] for i in direct], size, off, select(aa), select(state), select(conf),
+        select(profile), None if pool is None else pool[keep], windows, select(tok),
+    )
+    if extra:
+        rows = rows + (None if mid_pool is None else mid_pool[keep], select(dm), select(dp_arr))
+    return rows, inverse
+
+
+def physical_protein_rows(query, n, inverse):
+    """Scatter ranked rows including all ties into physical query order."""
+    counts = np.bincount(query, minlength=n)
+    begin = np.cumsum(counts) - counts
+    size = counts[inverse]
+    q = np.repeat(np.arange(len(inverse), dtype=query.dtype), size)
+    displacement = begin[inverse] - (np.cumsum(size) - size)
+    indices = displacement[q]
+    indices += np.arange(len(indices))
+    return q, indices
+
+
+def protein_chunks(records, exhausted, capacity, encode, consume, release):
+    """Finish one external chunk before requesting any more input."""
+    import json
+    from pathlib import Path
+
+    offsets = np.empty(len(records) + 1, np.int64)
+    offsets[0] = 0
+    np.cumsum([len(seq) for _, seq in records], out=offsets[1:])
+    if offsets[-1] <= capacity or len(records) == 1:
+        def prepared():
+            encoded = encode(records)
+            release()
+            return encoded
+
+        consume(prepared(), exhausted)
+        return
+
+    has_extra = [False]
+    def save(path, part):
+        enc = encode(part)
+        names, sizes, starts, aa, state, conf, profile, pool, windows, tok = enc[:10]
+        extra = enc[10:]
+        if extra:
+            has_extra[0] = True
+        mid_pool = extra[0] if len(extra) > 0 else None
+        dm = extra[1] if len(extra) > 1 else None
+        dp_arr = extra[2] if len(extra) > 2 else None
+        fields = dict(
+            names=np.frombuffer(json.dumps(names).encode('ascii'), dtype=np.uint8),
+            sizes=sizes, starts=starts, aa=aa, state=state, conf=conf,
+            profile=profile, pool=pool, tok=tok, mid_pool=mid_pool, dm=dm, dp_arr=dp_arr,
+            **(windows or {}),
+        )
+        return QueryColumns(path, {k: v for k, v in fields.items() if v is not None})
+
+    def load(columns):
+        data = {k: columns[k] for k in columns.files}
+        names = json.loads(data.pop('names').tobytes())
+        values = [data.pop(k, None) for k in ('sizes', 'starts', 'aa', 'state', 'conf', 'profile', 'pool')]
+        tok = data.pop('tok', None)
+        mid_pool = data.pop('mid_pool', None)
+        dm = data.pop('dm', None)
+        dp_arr = data.pop('dp_arr', None)
+        out = (names, *values, data or None, tok)
+        if has_extra[0]:
+            out = out + (mid_pool, dm, dp_arr)
+        return out
+
+    with tempfile.TemporaryDirectory(prefix='parallax_encode_') as directory:
+        pieces = []
+        for begin, end in _ranges(offsets, capacity):
+            path = Path(directory, f'{len(pieces)}.dat')
+            pieces.append(save(path, records[begin:end]))
+        release()
+        for index, columns in enumerate(pieces):
+            consume(load(columns), exhausted and index == len(pieces) - 1)
+            columns.path.unlink()
+
+
+def query_span(device, limit, strands):
+    if not driver.owns(device):
+        return limit
+    return min(limit, max(1, (6 * driver.get_device_properties(device).l2_cache_size) // (64 * strands)))
+
+
 def prepare_inputs(index, use_gpu, encode, *, device=None, model=None, profiles=False, dense=False):
     """Overlap independent cold host ordering with the first GPU encode.
 
@@ -425,7 +645,7 @@ def prepare_inputs(index, use_gpu, encode, *, device=None, model=None, profiles=
     its GPU residue copy across repeat calls unless free VRAM is tight.
     """
     has_all_tok = bool(index.blocks) and all(getattr(b, "has_tok_store", False) for b in index.blocks)
-    unit_cap = (DEFAULT_BLOCK_AA_LIMIT * 5) // 11 if has_all_tok else DEFAULT_BLOCK_AA_LIMIT
+    unit_cap = _capacity(has_all_tok, device)
     if (use_gpu and index.format_version == 2 and index.n_targets
             and index.total_aa <= unit_cap
             and not getattr(index, "_execution", None)):
@@ -433,7 +653,7 @@ def prepare_inputs(index, use_gpu, encode, *, device=None, model=None, profiles=
         if len(index.blocks) == 1:
             _release_dp_if_vram_tight(index.blocks[0])
         def ordered():
-            view = execution_index(index)
+            view = execution_index(index, device=device)
             # These host-only columns depend on the immutable database and
             # model, never on encoded queries. Reuse exactly the same getters
             # and cache keys the scoring calls will use after the join.
@@ -480,7 +700,7 @@ def execution_index(index, *, device=None):
     from .engine import resolve_uniform_tok_manifold_id
     uniform_tok_id = resolve_uniform_tok_manifold_id(blocks, getattr(index, "_manifest_tok_id", ""))
     has_all_tok = bool(uniform_tok_id)
-    unit_cap = (DEFAULT_BLOCK_AA_LIMIT * 5) // 11 if has_all_tok else DEFAULT_BLOCK_AA_LIMIT
+    unit_cap = _capacity(has_all_tok, device)
     aux = digs = None
     if device is not None and index.total_aa > unit_cap:
         from ._summary import publish, summarize

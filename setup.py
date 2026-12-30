@@ -77,6 +77,7 @@ class ParallaxBuildExt(build_ext):
         base = self.build_lib if not self.inplace else self.get_finalized_command("build_py").get_package_dir("parallax._native")
         out_so = Path(base) / ("parallax/_native/libparallax_cuda.so" if not self.inplace else "libparallax_cuda.so")
         out_so.parent.mkdir(parents=True, exist_ok=True)
+        include_flags = []
         cmd = [
             nvcc, "-O3", "--fmad=false", "-cudart", "static", "-Xcompiler", "-fPIC", "-shared", "-std=c++17",
             "-gencode", "arch=compute_75,code=sm_75",
@@ -92,6 +93,7 @@ class ParallaxBuildExt(build_ext):
             lib = Path(sp) / "nvidia" / "cuda_runtime" / "lib"
             if inc.is_dir():
                 cmd.insert(1, f"-I{inc}")
+                include_flags.append(f"-I{inc}")
             if lib.is_dir():
                 cmd.insert(1, f"-L{lib}")
         try:
@@ -99,6 +101,17 @@ class ParallaxBuildExt(build_ext):
         except Exception:
             if require_cuda:
                 raise
+            return
+        # Keep the framework-backed CUDA library available on toolchains
+        # that lack warp-group matrix or tensor-map support.
+        import runpy
+        builder = runpy.run_path(str(cu_src.parents[1] / "_cuda_build.py"))["build_image"]
+        try:
+            builder(nvcc, cu_src.with_name("encoder.cu"), out_so.with_name("encoder.fatbin"), include_flags)
+        except subprocess.CalledProcessError:
+            if require_cuda:
+                raise
+            self.warn("Native encoder unavailable; retaining the framework GPU backend")
 
     def build_extension(self, ext):
         require_native = (

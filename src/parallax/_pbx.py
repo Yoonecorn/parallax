@@ -25,6 +25,7 @@ import math
 import os
 import re
 import struct
+import sys
 import tempfile
 import urllib.request
 import zlib
@@ -51,6 +52,13 @@ _AA_DECODE = "ACDEFGHIKLMNPQRSTVWY*X"
 _GN_RE = re.compile(r"\bGN=([^\s]+)")
 _GENE_KV_RE = re.compile(r"\b(?:gene|gene_symbol|symbol)[:=]([^\s;]+)", re.IGNORECASE)
 _VERSION_SUFFIX_RE = re.compile(r"^([A-Za-z0-9_-]+)\.\d+$")
+_UNIPROT_OS_RE = re.compile(r"\bOS=([^=]+?)(?:\s+(?:OX|GN|PE|SV)=|$)")
+_UNIPROT_MNEMONIC_SPECIES = {
+    "HUMAN": "homo sapiens", "MOUSE": "mus musculus", "RAT": "rattus norvegicus",
+    "DANRE": "danio rerio", "DROME": "drosophila melanogaster", "CAEEL": "caenorhabditis elegans",
+    "YEAST": "saccharomyces cerevisiae", "ARATH": "arabidopsis thaliana", "ECOLI": "escherichia coli",
+    "CHICK": "gallus gallus", "BOVIN": "bos taurus", "PIG": "sus scrofa", "MACMU": "macaca mulatta",
+}
 
 
 class PbxError(ValueError):
@@ -961,6 +969,10 @@ def select_fasta_from_pbx(
     out_p.parent.mkdir(parents=True, exist_ok=True)
     n_scanned = 0
     matched_ids: list[str] = []
+    pbx_sp_raw = str(info.get("species") or "").strip()
+    pbx_sp_norm = re.sub(r"[_-]+", " ", pbx_sp_raw).lower().strip()
+    pbx_sp_toks = pbx_sp_norm.split()[:2]
+    sp_counts: dict[str, int] = {}
 
     with _open_text(reference_fasta) as fin, out_p.open("w", encoding="utf-8") as fout:
         keep_cur = False
@@ -971,10 +983,29 @@ def select_fasta_from_pbx(
                 keys = _header_candidate_keys(hdr)
                 keep_cur = any(k in lookup for k in keys)
                 if keep_cur:
-                    matched_ids.append(hdr.split(None, 1)[0])
+                    first_tok = hdr.split(None, 1)[0]
+                    matched_ids.append(first_tok)
                     fout.write(line)
+                    if pbx_sp_toks:
+                        m_os = _UNIPROT_OS_RE.search(hdr)
+                        det_sp = " ".join(m_os.group(1).strip().lower().split()[:2]) if m_os else None
+                        if not det_sp and "_" in first_tok:
+                            det_sp = _UNIPROT_MNEMONIC_SPECIES.get(first_tok.rsplit("_", 1)[-1].upper())
+                        if det_sp:
+                            sp_counts[det_sp] = sp_counts.get(det_sp, 0) + 1
             elif keep_cur:
                 fout.write(line)
+
+    if pbx_sp_toks and sp_counts:
+        n_sp = sum(sp_counts.values())
+        pbx_two = " ".join(pbx_sp_toks)
+        top_sp, top_n = max(sp_counts.items(), key=lambda kv: kv[1])
+        if top_sp != pbx_two and top_n > n_sp / 2.0:
+            print(
+                f"[PARALLAX] Warning: .pbx declares species '{pbx_sp_raw}', but {top_n}/{n_sp} matched "
+                f"FASTA headers appear to be '{top_sp}'; pass a species-matched reference FASTA if unintended.",
+                file=sys.stderr,
+            )
 
     return {
         "pbx_source": info["source"],

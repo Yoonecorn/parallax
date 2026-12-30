@@ -1,8 +1,8 @@
 """Bound the live host pages of immutable targets; no index or arithmetic changes."""
 from __future__ import annotations
+from ._device import backend, driver, fetch as to_host, send as to_device
 import mmap
 import numpy as np
-import torch
 
 
 def _mapping(source):
@@ -33,15 +33,16 @@ def _forget(m):
 def upload(x, dev, budget):
     from .dp import _CUDA_LIB
     copy = getattr(_CUDA_LIB, "parallax_cuda_readonly_to_device", None)
+    xp = backend(dev)
     if hasattr(x, "parts"):
-        result = torch.empty(len(x), device=dev, dtype=torch.from_numpy(np.empty(0, x.dtype)).dtype)
+        result = xp.empty(len(x), device=dev, dtype=(x.dtype if xp.cuda is driver else xp.from_numpy(np.empty(0, x.dtype)).dtype))
         base = 0
         for part in x.parts:
             n = max(1, budget // x.dtype.itemsize) if budget else max(1, len(part))
             m = _mapping(part)
             if copy is not None and result.is_cuda and m is not None:
-                with torch.cuda.device(result.device):
-                    stream = torch.cuda.current_stream(result.device).cuda_stream
+                with xp.cuda.device(result.device):
+                    stream = xp.cuda.current_stream(result.device).cuda_stream
                     for i in range(0, len(part), n):
                         chunk = part[i:i + n]
                         rc = copy(result[base + i:].data_ptr(), chunk.ctypes.data, chunk.nbytes, stream)
@@ -51,20 +52,21 @@ def upload(x, dev, budget):
             else:
                 for i in range(0, len(part), n):
                     j = min(i + n, len(part))
-                    result[base + i:base + j].copy_(torch.from_numpy(part[i:j].copy()))
+                    src = part[i:j].copy()
+                    result[base + i:base + j].copy_(src if xp.cuda is driver else xp.from_numpy(src))
                     _forget(m)
             _forget(m)
             base += len(part)
         return result
     m = _mapping(x)
     if m is None or budget <= 0 or x.nbytes <= budget:
-        result = torch.tensor(x, device=dev)
+        result = to_device(x, dev) if xp.cuda is driver else xp.tensor(x, device=dev)
     else:
         n = max(1, budget // x.itemsize)
-        result = torch.empty(len(x), device=dev, dtype=torch.from_numpy(np.empty(0, x.dtype)).dtype)
+        result = xp.empty(len(x), device=dev, dtype=(x.dtype if xp.cuda is driver else xp.from_numpy(np.empty(0, x.dtype)).dtype))
         if copy is not None and result.is_cuda:
-            with torch.cuda.device(result.device):
-                stream = torch.cuda.current_stream(result.device).cuda_stream
+            with xp.cuda.device(result.device):
+                stream = xp.cuda.current_stream(result.device).cuda_stream
                 for start in range(0, len(x), n):
                     part = x[start:start + n]
                     rc = copy(result[start:].data_ptr(), part.ctypes.data, part.nbytes, stream)
@@ -74,7 +76,7 @@ def upload(x, dev, budget):
         else:
             for start in range(0, len(x), n):
                 part = x[start:start + n].copy()
-                result[start:start + n].copy_(torch.from_numpy(part))
+                result[start:start + n].copy_(part if xp.cuda is driver else xp.from_numpy(part))
                 _forget(m)
     _forget(m)
     return result
@@ -123,10 +125,11 @@ def prefilter_with_statistics(launch, windows, width, extended, device, statisti
     """Overlap read-only host query statistics with independent posting traversal."""
     def retrieve():
         if device and width < extended <= 512 and len(windows[0]):
+            xp = backend(device)
             try:
                 all_ids = launch(*windows, extended, store=True)
-                return all_ids[:, :width].cpu().numpy(), all_ids
-            except torch.cuda.OutOfMemoryError:
+                return to_host(all_ids)[:, :width], all_ids
+            except xp.cuda.OutOfMemoryError:
                 pass
         return launch(*windows, width)[0], None
 
@@ -142,9 +145,13 @@ def prefilter_with_statistics(launch, windows, width, extended, device, statisti
 
 def independent_slices(n, cache_rows, work):
     """Schedule elementwise work, not reductions. Keep scratch within one tile."""
+    import os, sys
     from concurrent.futures import ThreadPoolExecutor
     count = (n + cache_rows - 1) // cache_rows
-    jobs = min(count, torch.get_num_threads()) if count > 1 else 1
+    torch = sys.modules.get('torch')
+    threads = (torch.get_num_threads() if torch is not None
+               else int(os.environ.get('OMP_NUM_THREADS', os.cpu_count() or 1)))
+    jobs = min(count, threads) if count > 1 else 1
     if jobs <= 1 or np.geterrcall() is not None:
         for start in range(0, n, cache_rows):
             work(slice(start, start + cache_rows))
@@ -160,6 +167,21 @@ def independent_slices(n, cache_rows, work):
 
 
 def unique_pairs(q, t, skip_keys, dev):
+    if driver.owns(dev):
+        # Input and output are already on the host. Lexicographic pair
+        # order is precisely the unsigned order of these complete keys.
+        keys = q.astype(np.uint64)
+        keys <<= np.uint64(32)
+        keys |= t.astype(np.uint64)
+        if len(keys):
+            keys.sort()
+            keys = keys[np.r_[True, keys[:-1] != keys[1:]]]
+        if skip_keys is not None and len(skip_keys):
+            sk = np.asarray(skip_keys, dtype=np.uint64)
+            pos = np.searchsorted(sk, keys)
+            keys = keys[sk[np.minimum(pos, len(sk) - 1)] != keys]
+        return (keys>>np.uint64(32)).astype(np.int32), keys.astype(np.int32)
+    import torch
     keys = torch.from_numpy(q).to(dev, dtype=torch.int64, non_blocking=True)
     keys = keys << 32
     keys.bitwise_or_(torch.from_numpy(t).to(dev, dtype=torch.int64, non_blocking=True))
@@ -182,7 +204,8 @@ def unique_rows(fields, dev):
     """
     if not len(fields[0]):
         return np.empty(0, dtype=np.int64)
-    if dev is not None:
+    if dev is not None and not driver.owns(dev):
+        import torch
         bits = [int(k.max()).bit_length() for k in fields]
         if sum(bits) < 64 and all(k.min() >= 0 for k in fields):
             try:
@@ -235,7 +258,8 @@ class _Surveyed(dict):
 def staged_blocks(index, device, models):
     """Copy at most one next interval, only in place of released model weights."""
     blocks = index.blocks
-    is_cuda = device is not None and torch.device(device).type == "cuda"
+    xp = backend(device)
+    is_cuda = device is not None and xp.device(device).type == "cuda"
     surveyed = all(getattr(b, '_census', None) is not None for b in blocks)
     if (not is_cuda or getattr(models, 'runner', None) is not None or not surveyed):
         for b in blocks:
@@ -243,12 +267,12 @@ def staged_blocks(index, device, models):
             yield b, (_Surveyed(b, data) if (data is not None and getattr(b, '_census', None) is not None) else data)
         return
     from concurrent.futures import ThreadPoolExecutor
-    dev = torch.cuda.current_device() if torch.device(device).index is None else torch.device(device).index
-    worker = torch.cuda.Stream(device=dev)
-    current = torch.cuda.current_stream(dev)
+    dev = xp.cuda.current_device() if xp.device(device).index is None else xp.device(device).index
+    worker = xp.cuda.Stream(device=dev)
+    current = xp.cuda.current_stream(dev)
 
     def upload_next(b):
-        with torch.cuda.device(dev), torch.cuda.stream(worker):
+        with xp.cuda.device(dev), xp.cuda.stream(worker):
             store = b._seed_store(worker.device)
             worker.synchronize()
             return store

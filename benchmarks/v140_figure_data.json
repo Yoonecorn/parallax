@@ -1,8 +1,8 @@
 {
-  "version": "v1.4.0",
+  "version": "v1.4.1",
   "open_empirical_constants": 0,
   "provenance": {
-    "parallax_v140_gpu": "Official H100 paired suite (NVIDIA H100 80GB, score_parallax.py v1.1)",
+    "parallax_v140_gpu": "Official H100 paired suite v1.4.1 (NVIDIA H100 80GB, score_parallax.py v1.1)",
     "parallax_v140_fast_cpu": "Google Cloud 16-vCPU AMD EPYC (8 threads, zero GPU)",
     "incumbents_open": "Independent open benchmark (Foldseek-ProstT5 GPU, DIAMOND 2.2.9 --ultra-sensitive [-F 15], MMseqs2 -s 7.5, NCBI BLAST+ 2.17.0)"
   },
@@ -54,7 +54,7 @@
     },
     {
       "task": "CATH40\n5% Frameshift",
-      "parallax_gpu": 0.6093,
+      "parallax_gpu": 0.60912,
       "parallax_fast": 0.1038,
       "foldseek_prostt5": null,
       "diamond_best": 0.0896,
@@ -93,8 +93,8 @@
     },
     {
       "task": "CATH40 5% Frameshift",
-      "sf_gpu": 0.3543,
-      "f1_gpu": 0.533,
+      "sf_gpu": 0.35123,
+      "f1_gpu": 0.52955,
       "sf_fast": 0.0927,
       "dec_1e3": 0
     },
@@ -177,7 +177,7 @@
       "role_swap_100k_false_calls_1e5": 0,
       "cpu_long_insertion_bridged": "150/150",
       "cpu_intron_bridged": "150/150",
-      "gpu_vram_558k_gib": 3.33
+      "gpu_vram_558k_gib": 2.52
     }
   }
 }

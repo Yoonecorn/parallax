@@ -19,7 +19,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-NATIVE_ABI_VERSION = 24
+NATIVE_ABI_VERSION = 25
 _PKG_DIR = Path(__file__).parent
 _CACHED_CPU_LIB: ctypes.CDLL | None = None
 _CACHED_CPU_PATH: Path | None = None
@@ -97,8 +97,27 @@ def _cuda_source_tag() -> str:
 
 
 def _native_cache_dir() -> Path:
-    base = Path(os.environ.get("XDG_CACHE_HOME") or (Path.home() / ".cache"))
-    return base / "parallax" / "native"
+    import tempfile
+    cands = []
+    xdg = os.environ.get("XDG_CACHE_HOME")
+    if xdg:
+        cands.append(Path(xdg) / "parallax" / "native")
+    try:
+        cands.append(Path.home() / ".cache" / "parallax" / "native")
+    except RuntimeError:
+        pass
+    uid = os.getuid() if hasattr(os, "getuid") else 0
+    cands.append(Path(tempfile.gettempdir()) / f"parallax-cache-{uid}" / "native")
+    for p in cands:
+        try:
+            if p.is_dir() and os.access(p, os.W_OK):
+                return p
+            p.mkdir(parents=True, exist_ok=True)
+            if os.access(p, os.W_OK):
+                return p
+        except OSError:
+            continue
+    return cands[-1]
 
 
 def _find_nvcc() -> str | None:
@@ -165,11 +184,14 @@ def load_native_cuda_lib() -> ctypes.CDLL | None:
     _CUDA_TRIED = True
     if os.environ.get("PARALLAX_DISABLE_CUDA_NATIVE") == "1":
         return None
+    if sys.platform != "linux":
+        return None
     try:
-        import torch
-        if not torch.cuda.is_available():
+        from . import _cuda_runtime as driver
+        if driver.raw_device_count() <= 0:
             return None
-        major, minor = torch.cuda.get_device_capability(0)
+        card = driver.get_device_properties(0)
+        major, minor = card.major, card.minor
     except Exception:
         return None
 

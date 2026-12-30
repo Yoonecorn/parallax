@@ -2,7 +2,7 @@
 
 [![PyPI](https://img.shields.io/pypi/v/parallax-align.svg)](https://pypi.org/project/parallax-align/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-&nbsp; Python 3.10+ · [Release v1.4.0](https://github.com/openevidence/parallax/releases/tag/v1.4.0) · [Changelog](CHANGELOG.md)
+&nbsp; Python 3.10+ · [Release v1.4.1](https://github.com/openevidence/parallax/releases/tag/v1.4.1) · [Changelog](CHANGELOG.md)
 
 **PARALLAX** finds remote evolutionary and structural homologs directly from protein or raw DNA sequences—including short reads and frameshifted long reads—with zero dataset-specific tuning. One default covers `blastp`, `blastx`, `tblastn`, and `tblastx` and writes standard 12-column BLAST tabular (`outfmt 6`) output, alongside a pure-CPU `--fast` mode that requires no GPU or neural runtime.
 
@@ -17,8 +17,8 @@ https://github.com/user-attachments/assets/7d64a236-d0f8-4a0d-b248-22f9737d34d3
 ![PARALLAX Benchmark Comparison](figures/fig_parallax_benchmarks.png)
 
 - **Deep remote homology across proteins and DNA:** On open structural benchmarks, PARALLAX leads Foldseek-ProstT5 by more than 11 points on protein superfamily accuracy and outperforms sequence aligners by 2.9× to 6.8× on translated DNA, short reads, and frameshifted reads—while cutting reversed-sequence protein decoy hits more than twentyfold (0 and 3 vs. 64 and 86).
-- **Strict low-identity generalization:** Across six family-disjoint benchmarks restricted to at most 30% sequence identity, PARALLAX averages 0.545 superfamily AUC1 (0.710 F1) with only two decoy queries across six thousand queries.
-- **Real genome annotation:** Searching 2,317 archaeal *Sulfolobus* coding sequences against 558,661 Swiss-Prot proteins finds 1,631 annotated genes at strict significance (+218 over DIAMOND ultra-sensitive frameshift mode).
+- **Strict low-identity generalization:** Across six family-disjoint benchmarks restricted to at most 30% sequence identity, PARALLAX averages 0.544 superfamily AUC1 (0.709 F1) with only two decoy queries across six thousand queries.
+- **Real genome annotation:** Searching 2,317 archaeal *Sulfolobus* coding sequences against 558,661 Swiss-Prot proteins finds 1,631 annotated genes at strict significance (+218 over DIAMOND ultra-sensitive frameshift mode) in 2.0 minutes on a single GPU.
 - **Pure-CPU option (`--fast`):** Runs entirely in portable C++ with zero GPU or PyTorch import, annotates *Sulfolobus* against Swiss-Prot in seconds under 1 GB of RAM, and bridges long insertions and introns cleanly.
 - **Zero tuning knobs and calibrated nulls:** Every statistical parameter is derived analytically from sequence and structural substitution matrices (zero open empirical constants), returning zero false calls across random-sequence controls up to 1.12 million targets.
 
@@ -90,7 +90,7 @@ In default mode, PARALLAX uses a frozen ProstT5 encoder to predict per-residue s
 
 ## Tradeoffs & Scope
 
-- **Default GPU mode vs. `--fast` CPU mode:** Default two-pass structural mode delivers deep twilight-zone sensitivity using roughly 3.3–4.3 GiB of GPU memory on full Swiss-Prot searches, at a higher runtime cost (about 4 minutes for 10,000 proteins and 8 minutes for 2,317 *Sulfolobus* coding sequences on a single H100). When speed or CPU-only execution matters more than deep structural recall, `--fast` finishes the same searches in well under two minutes under 1 GB of RAM.
+- **Default GPU mode vs. `--fast` CPU mode:** On Ada/Hopper (`sm_89`/`sm_90`) Linux GPUs, default two-pass structural mode runs natively via `libcuda` with zero PyTorch import, using 2.0–2.8 GiB of GPU memory and finishing 10,000 proteins against 558,661 Swiss-Prot targets in 1.7 minutes and 2,317 *Sulfolobus* coding sequences in 2.0 minutes on a single H100 (falling back automatically to the PyTorch CUDA/CPU backend on older CUDA GPUs and CPU). When CPU-only execution or sub-1 GB RAM matters most, `--fast` finishes the same searches in portable C++ under 1 GB of RAM.
 - **Pretrained encoder overlap:** ProstT5 was pretrained on UniRef50 and AlphaFoldDB, the same open structural corpus used by Foldseek-ProstT5.
 - **Platform notes:** `--fast` uses OpenMP multi-threading on Linux and runs single-threaded on macOS; DNA windows over 12 kb tile with 3 kb overlap.
 
@@ -105,7 +105,7 @@ In default mode, PARALLAX uses a frozen ProstT5 encoder to predict per-residue s
   author  = {Tarashansky, Alexander and {OpenEvidence}},
   title   = {PARALLAX: Zero-Tuning Structural-Evolutionary Sequence Alignment},
   year    = {2026},
-  version = {1.4.0},
+  version = {1.4.1},
   url     = {https://github.com/openevidence/parallax},
   note    = {Corresponding author: OpenEvidence}
 }

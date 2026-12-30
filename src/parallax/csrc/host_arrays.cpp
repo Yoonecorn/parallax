@@ -2,6 +2,7 @@
 #include <omp.h>
 #endif
 #include <cstring>
+#include <limits>
 #include <cstdio>
 // Precompiled exact mirrors of host array & Layer-2 MGF kernels (-fno-fast-math -ffp-contract=off).
 #include <algorithm>
@@ -18,7 +19,7 @@ using i8 = int8_t;
 using i32 = int32_t;
 using i64 = int64_t;
 
-extern "C" i32 parallax_arrays_abi_version() { return 11; }
+extern "C" i32 parallax_arrays_abi_version() { return 12; }
 
 extern "C" void two_strand(i64 n, const u8* dna, const u8* map, const u8* complement,
                            const u8* c2aa, int unknown, u8* fc, u8* fa, u8* rc, u8* ra) {
@@ -2313,6 +2314,82 @@ void order_run(FoldRow* a, FoldRow* end) {
 }
 }
 
+// One independent sorted union per locus. Inputs are the compact rows
+// returned by the dense search; multiple prototypes can name the same
+// row. Keep the original prototype-dependent scale even in that case.
+extern "C" int parallax_prototype_union(
+    i64 loci, i64 slots, i32 k, i64 rows, i64 targets, float origin,
+    const i32* ids, const float* scores, const i64* source, const float* scale,
+    const uint64_t* hi, const uint64_t* lo, i32* out_ids, float* out_scores
+) {
+    if (loci <= 0 || slots <= 0 || k <= 0 || targets <= 0 || rows < 0 ||
+        slots > INT32_MAX/k || loci > INT64_MAX/slots || loci > INT64_MAX/k ||
+        rows > INT64_MAX/k || !std::isfinite(origin)) return 0;
+    struct Entry {
+        i32 target, order;
+        float score;
+    };
+    int failed=0;
+#ifdef _OPENMP
+    #pragma omp parallel reduction(|:failed)
+#endif
+    {
+        std::vector<Entry> pool;
+        std::vector<FoldRow> result;
+        try {
+            pool.resize(slots*k);
+            result.resize(slots*k);
+        } catch (...) { failed=1; }
+#ifdef _OPENMP
+        #pragma omp for
+#endif
+        for (i64 q=0;q<loci;++q) {
+            if (failed) continue;
+            auto end=pool.begin();
+            for (i64 slot=0;slot<slots;++slot) {
+                const i64 s=slot*loci+q, r=source[s];
+                if (r<0) continue;
+                if (r>=rows) { failed=1; break; }
+                for (i32 j=0;j<k;++j) {
+                    const i64 pos=r*k+j;
+                    const i32 t=ids[pos];
+                    if (t<0) continue;
+                    // Separate FP32 operations, as in the original array
+                    // expression. The build disables multiply-add contraction.
+                    const float x=scores[pos]-origin;
+                    const float score=origin+(x<0.f ? 0.f : x)*scale[s];
+                    if (t>=targets || !std::isfinite(score)) { failed=1; break; }
+                    const i32 order=i32(end-pool.begin());
+                    *end++={t, order, score};
+                }
+            }
+            if (failed) continue;
+            // Stable first occurrence of each target's highest raw score,
+            // then the rounded score and digest. Equal digests retain the
+            // ascending target order of the first sort.
+            std::sort(pool.begin(),end,[](const Entry& a, const Entry& b) {
+                if (a.target!=b.target) return a.target<b.target;
+                if (a.score!=b.score) return a.score>b.score;
+                return a.order<b.order;
+            });
+            auto last=result.begin();
+            for (auto it=pool.begin();it!=end;++it) {
+                const i32 t=it->target;
+                if (it!=pool.begin() && it[-1].target==t) continue;
+                *last++={std::nearbyint(double(it->score)*1e6),hi[t],lo[t],0,t,t,it->score};
+            }
+            const i32 take=i32(std::min<i64>(last-result.begin(),k));
+            if (take<last-result.begin()) std::nth_element(result.begin(),result.begin()+take,last,before);
+            std::sort(result.begin(),result.begin()+take,before);
+            for (i32 j=0;j<k;++j) {
+                out_ids[q*k+j]=j<take ? result[j].target : -1;
+                out_scores[q*k+j]=j<take ? result[j].value : -1e9f;
+            }
+        }
+    }
+    return !failed;
+}
+
 // Preserve top-k(A || B) = top-k(top-k(A) || B), including arrival
 // order for colliding digests. Each worker owns one row at a time. The
 // input is never changed, including if scratch allocation fails.
@@ -2716,5 +2793,442 @@ extern "C" void henikoff_dual_profiles_batch_cpp(
 
             for (i32 ci = 0; ci < C; ++ci) col_map[act_cols[ci]] = -1;
         }
+    }
+}
+
+// Match the eight lanes and 128-term leaf of NumPy pairwise sum.
+static double fold_sum(const double* a, i64 count) {
+    if (count < 8) {
+        double v = -0.;
+        for (i64 i=0; i<count; ++i) v += a[i];
+        return v;
+    }
+    if (count > 128) {
+        i64 middle = count / 2;
+        middle -= middle % 8;
+        return fold_sum(a, middle) + fold_sum(a + middle, count - middle);
+    }
+    double s[8];
+    for (int k=0; k<8; ++k) s[k]=a[k];
+    i64 i=8;
+    for (; i+8<=count; i+=8)
+        for (int k=0; k<8; ++k) s[k]+=a[i+k];
+    double v = ((s[0]+s[1])+(s[2]+s[3]))+((s[4]+s[5])+(s[6]+s[7]));
+    for (; i<count; ++i) v+=a[i];
+    return v;
+}
+
+// One worker owns an entire ordered seed list. Decode only one product
+// vector per thread; no seed-by-dimension array or parallel accumulation
+// across different pieces of the same sum is needed.
+extern "C" void parallax_raw_moments(i64 n, i64 m, i64 codes, i64 width,
+        const i64* starts, const u8* index, const float* cb, const double* weight,
+        const double* phi, const double* length, double* result, double* totals) {
+    i64 d=m*width;
+#ifdef _OPENMP
+    #pragma omp parallel
+#endif
+    {
+        std::vector<double> x(d), squares(d);
+#ifdef _OPENMP
+        #pragma omp for schedule(dynamic)
+#endif
+        for (i64 i=0;i<n;++i) {
+            double* dst=result+i*d;
+            double w_sum=0., phi_sum=0., length_sum=0., w2=0.;
+            std::fill(dst,dst+d,0.);
+            for (i64 s=starts[i];s<starts[i+1];++s) {
+                const double eff=weight[s]*phi[s];
+                if (!std::isfinite(eff) || !(eff>1e-12) || !std::isfinite(length[s])) continue;
+                for (i64 k=0;k<m;++k) {
+                    const float* piece=cb+(k*codes+index[s*m+k])*width;
+                    for (i64 l=0;l<width;++l) {
+                        const double y=piece[l];
+                        x[k*width+l]=y;
+                        squares[k*width+l]=y*y;
+                    }
+                }
+                const double norm=std::sqrt(fold_sum(squares.data(),d));
+                if (!std::isfinite(norm)) continue;
+                const double den=max(1e-8,norm);
+                for (i64 l=0;l<d;++l) dst[l]+=eff*(x[l]/den);
+                w_sum+=eff; phi_sum+=eff*phi[s]; length_sum+=eff*length[s]; w2+=eff*eff;
+            }
+            totals[4*i]=w_sum; totals[4*i+1]=phi_sum; totals[4*i+2]=length_sum; totals[4*i+3]=w2;
+        }
+    }
+}
+
+// Segment prefix sums without an array per residue. A segment starts from
+// zero once, then all additions and differences are in cumsum order.
+extern "C" void folded_prefix(i64 n,i64 stride,const i64 *offset,
+           const u8* t,const float* lut,double* diff) {
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static)
+#endif
+    for(i64 a=0;a<n;a+=stride){
+        const i64 end=min(a+stride,n);
+        double run=0;
+        for(i64 i=a;i<end;++i){
+            const double last=run;
+            for(i64 j=offset[i];j<offset[i+1];++j) run+=(double)lut[t[j]>>5];
+            diff[i]=run-last;
+        }
+    }
+}
+
+// All three products use exactly the same target row set and 32K
+// matrix boundaries. Stable counting order avoids three full sorts.
+extern "C" void parallax_fold_scatter(i64 n,i64 width,i64 groups,const i64* index,i64 *order,i64* ends){
+    std::fill_n(ends,groups,i64(0));
+    for(i64 i=0;i<n;++i)++ends[index[i]/width];
+    i64 offset=0;
+    for(i64 g=0;g<groups;++g){const auto m=ends[g];ends[g]=offset;offset+=m;}
+    for(i64 i=0;i<n;++i)order[ends[index[i]/width]++]=i;
+}
+
+
+// Merge frame lookups by target, with a total order on ties. The first
+// occurrence survives equal duplicate scores, exactly as for stable sorts.
+extern "C" void parallax_fold_frames(i64 rows,i64 count,const i32* ids,const float* scores,
+        i32* label,float* value){
+#ifdef _OPENMP
+    #pragma omp parallel
+#endif
+    {
+        std::vector<i64> index(3*count);
+#ifdef _OPENMP
+        #pragma omp for schedule(static)
+#endif
+        for(i64 w=0;w<rows;w++){
+            const i32* id=ids+3*count*w;
+            const float* sc=scores+3*count*w;
+            i64 n=0;
+            for(i64 i=0;i<3*count;i++)if(id[i]>=0)index[n++]=i;
+            std::sort(index.begin(),index.begin()+n,[&](i64 i,i64 j){
+                if(id[i]!=id[j])return id[i]<id[j];
+                if(sc[i]!=sc[j])return sc[i]>sc[j];
+                return i<j;
+            });
+            i64 m=0;
+            for(i64 i=0;i<n;i++){
+                const auto row=index[i];
+                if(!m || id[row]!=id[index[m-1]])index[m++]=row;
+            }
+            const i64 k=std::min(m,count);
+            std::partial_sort(index.begin(),index.begin()+k,index.begin()+m,[&](i64 i,i64 j){
+                return sc[i]!=sc[j] ? sc[i]>sc[j] : id[i]<id[j];
+            });
+            for(i64 j=0;j<count;j++){
+                label[w*count+j]=j<k ? id[index[j]] : -1;
+                if(value)value[w*count+j]=j<k ? sc[index[j]] : -1.e9f;
+            }
+        }
+    }
+}
+
+// All three previous values participate in the same argmax. Strict
+// comparisons retain the first state on ties; staying beats an equally
+// valued switch. Caller-provided scratch spans exactly three bytes per row.
+extern "C" double parallax_frame_path(i64 n, const double* emissions, double penalty,
+                                         u8* previous, i64* path) {
+    double h[3] = {};
+    auto winner=[&] {
+        int p=h[1]>h[0]?1:0;
+        return h[2]>h[p]?2:p;
+    };
+    for(i64 k=0;k<n;++k){
+        int p=winner();
+        double cross=h[p]-penalty;
+        for(int j=0;j<3;++j){
+            bool stay=h[j]>=cross;
+            previous[3*k+j]=stay?j:p;
+            h[j]=(stay?h[j]:cross)+emissions[n*j+k];
+        }
+    }
+    int p=winner();
+    double best=h[p];
+    for(i64 k=n;k-->0;){path[k]=p;p=previous[3*k+p];}
+    return best;
+}
+
+
+#include <unordered_map>
+// Every query occupies a contiguous slice. Keep target encounter ranks
+// independent of scheduling. Only equal-target windows need an ordering
+// by side, query coordinates and (finally) input row, in that order.
+extern "C" i64 parallax_cluster_windows(i64 groups,const i64* starts,i64 cap,double nt_per_aa,
+        const i32* side,const i32* target,const i32* off,const i32* span,
+        const double* ev,const float* bits,const i32* trace,
+        i64* winners,i64* rank,i32* begin,i32* length,u8* multi) {
+    try {
+        std::vector<i64> counts(groups),ranks(groups);
+        int failed=0;
+#ifdef _OPENMP
+        #pragma omp parallel for schedule(dynamic) reduction(|:failed)
+#endif
+        for(i64 q=0;q<groups;++q)try {
+            const i64 first=starts[q],end=starts[q+1];
+            std::unordered_map<int,i64> order;
+            std::vector<std::pair<i64,i64>> rows;
+            rows.reserve(end-first);
+            for(i64 i=first;i<end;++i)if(trace[9*i+4]>0){
+                auto iter=order.emplace(target[i],i64(order.size())).first;
+                if(iter->second<cap)rows.emplace_back(iter->second,i);
+            }
+            auto lo=[&](i64 i){return i64(off[i])+trace[9*i];};
+            auto hi=[&](i64 i){return i64(off[i])+trace[9*i+1]+3;};
+            auto t0=[&](i64 i){return i64(trace[9*i+2]);};
+            auto t1=[&](i64 i){return i64(trace[9*i+3]);};
+            std::sort(rows.begin(),rows.end(),[&](const auto& a,const auto& b){
+                if(a.first!=b.first)return a.first<b.first;
+                i64 i=a.second,j=b.second;
+                if(side[i]!=side[j])return side[i]<side[j];
+                if(lo(i)!=lo(j))return lo(i)<lo(j);
+                if(hi(i)!=hi(j))return hi(i)<hi(j);
+                return i<j;
+            });
+            ranks[q]=min(cap,i64(order.size()));
+            i64 at=first;
+            for(i64 m=0;m<i64(rows.size());){
+                auto [group,root]=rows[m++];
+                i64 win=root, last=root, low=t0(root);
+                int x=off[root],y=x+span[root];
+                while(m<i64(rows.size()) && rows[m].first==group){
+                    const i64 next=rows[m].second;
+                    if(side[next]!=side[last] || hi(next)<=hi(last) || t1(next)<t1(last))break;
+                    const i64 dq=lo(next)-hi(last),ds=t0(next)-t1(last);
+                    if(!((dq<=360 && ds>=-60 && std::abs(dq/3.-ds)<=120.) || (dq<0 && ds<=60)))break;
+                    i64 new_low=min(low,t0(next));
+                    const i64 width=max(i64(1),t1(next)-new_low+1);
+                    if(hi(next)-lo(root)>i64(nt_per_aa*width)+span[root])break;
+                    if(ev[next]<ev[win] || (ev[next]==ev[win] && bits[next]>bits[win]))win=next;
+                    x=min(x,off[next]);y=max(y,off[next]+span[next]);
+                    last=next; low=new_low; ++m;
+                }
+                rank[at]=group; winners[at]=win; begin[at]=x;length[at]=y-x;
+                multi[at]=last!=root; ++at;
+            }
+            counts[q]=at-first;
+        }catch(...){failed=1;}
+        if(failed)return -1;
+        i64 global=0,n=0;
+        for(i64 q=0;q<groups;++q){
+            for(i64 k=0;k<counts[q];++k){
+                i64 i=starts[q]+k;
+                rank[n]=global+rank[i]; winners[n]=winners[i];
+                begin[n]=begin[i]; length[n]=length[i]; multi[n]=multi[i]; ++n;
+            }
+            global+=ranks[q];
+        }
+        return n;
+    }catch(...){return -1;}
+}
+
+
+// Sort a separate interval for each independent group. The final key is
+// the previous order, including when both primary scores are equal.
+extern "C" int parallax_segment_order(i64 groups,const i64* starts,const i64* source,
+            const double* ev,const float* bits,const i64* lengths,
+            const i32* strand,const i32* trace,const i32* offset,i64 cap,
+            const i32* target,const i64* canonical,const i32* span,
+            i64* order,u8* keep){
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(dynamic)
+#endif
+    for(i64 r=0;r<groups;r++){
+        const i64 a=starts[r], b=starts[r+1];
+        for(i64 j=a;j<b;j++)order[j]=j;
+        if(b<=a+1)continue;
+        if(target){
+            std::sort(order+a,order+b,[&](i64 i,i64 j){
+                if(target[i]!=target[j])return target[i]<target[j];
+                if(canonical[i]!=canonical[j])return canonical[i]<canonical[j];
+                if(span[i]!=span[j])return span[i]<span[j];
+                return i<j;
+            });
+            continue;
+        }
+        std::sort(order+a,order+b,[&](i64 i,i64 j){
+            i64 l=source[i],h=source[j];
+            if(ev[l]!=ev[h])return ev[l]<ev[h];
+            if(bits[l]!=bits[h])return bits[l]>bits[h];
+            return i<j;
+        });
+        if(!cap)continue;
+        auto interval=[&](i64 i){
+            i64 s=strand[source[i]], l=i64(offset[i])+trace[9*i]+1,h=i64(offset[i])+trace[9*i+1]+3;
+            if(s&1){l=lengths[s>>1]+1-l;h=lengths[s>>1]+1-h;}
+            return std::make_pair(min(l,h),max(l,h));
+        };
+        i64 n=a;
+        for(i64 pos=a;pos<b && n-a<cap;pos++){
+            const auto [l,h]=interval(order[pos]);
+            bool add=true;
+            for(i64 k=a;k<n;k++){
+                const auto [u,v]=interval(order[k]);
+                if(2*(min(h,v)-max(l,u)+1)>=min(h-l+1,v-u+1)){add=false;break;}
+            }
+            if(add)order[n++]=order[pos];
+        }
+        std::fill(keep+n,keep+b,u8(0));
+    }
+    return 1;
+}
+
+// Previously each new traceback wave regrouped and globally sorted the
+// complete candidate vector. Each query can instead compute its own exact
+// order statistic using the best valid observed score for each target.
+// All unvisited windows of a competitive target travel together; a score
+// equal to the current bound is deliberately still eligible.
+extern "C" int parallax_trace_rank(i64 groups,const i64* starts,const i64* target,
+        const double* values,const u8* visited,const u8* valid,i64 k,double factor,u8* pending){
+    int failed=0;
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(dynamic) reduction(|:failed)
+#endif
+    for(i64 lane=0;lane<groups;++lane)try{
+        const i64 start=starts[lane],end=starts[lane+1];
+        std::vector<double> heads;
+        heads.reserve(end-start);
+        if(target){
+            std::unordered_map<i64,double> seen;
+            seen.reserve(end-start);
+            for(i64 r=start;r<end;++r)if(visited[r]&&valid[r]){
+                const auto insert=seen.emplace(target[r],values[r]);
+                if(!insert.second)insert.first->second=min(insert.first->second,values[r]);
+            }
+            for(const auto& e:seen)heads.push_back(e.second);
+        }else{
+            for(i64 r=start;r<end;++r)if(visited[r]&&valid[r])heads.push_back(values[r]);
+        }
+        double bound=std::numeric_limits<double>::infinity();
+        if(k>0 && k<=i64(heads.size())){
+            auto it=heads.begin()+k-1;
+            std::nth_element(heads.begin(),it,heads.end());
+            bound=*it*factor;
+        }
+        if(!target){
+            for(i64 r=start;r<end;++r)pending[r]=!visited[r] && values[r]<=bound;
+        }else{
+            std::unordered_map<i64,bool> live;
+            for(i64 r=start;r<end;++r)if(!visited[r] && values[r]<=bound)live.emplace(target[r],true);
+            for(i64 r=start;r<end;++r)pending[r]=!visited[r] && live.count(target[r]);
+        }
+    }catch(...){failed=1;}
+    return !failed;
+}
+
+// Logarithmic work queues change only the order of independent matrix
+// evaluations. The largest length products start first, with equal-bit-
+// length ties in input order. This avoids a full pair-array comparison sort.
+extern "C" int parallax_work_order(i64 n, const i64* width, const i32* height, i64* order){
+    auto bucket=[](uint64_t value){
+        int b=0;
+        for(int s=32;s;s>>=1)if(value>>s){b+=s;value>>=s;}
+        return b;
+    };
+    i64 counts[64]={};
+    for(i64 i=0;i<n;++i){
+        if(width[i]<0 || width[i]>INT32_MAX || height[i]<0)return 0;
+        ++counts[bucket(uint64_t(width[i])*height[i])];
+    }
+    i64 active=0;
+    for(int b=63;b>=0;--b){
+        i64 m=counts[b];counts[b]=active;active+=m;
+    }
+    for(i64 i=0;i<n;++i)order[counts[bucket(uint64_t(width[i])*height[i])]++]=i;
+    return 1;
+}
+
+// Evaluate the release's binary64 continued fraction in the same order as
+// its batch scalar reference (including the final iteration); no convergence
+// approximation or external-library CDF is substituted here.
+static double folded_cf(double a,double b,double x) {
+    auto floor_d=[](double d){return std::abs(d)<1e-30 ? 1e-30 : d;};
+    const double ab=a+b, ap=a+1., am=a-1.;
+    double c=1., d=1./floor_d(1.-ab*x/ap), h=d;
+    auto step=[&](double q){
+        d=floor_d(1.+q*d); c=floor_d(1.+q/c);
+        d=1./d; h*=d*c;
+    };
+    for(int m=1;m<80;++m){
+        double s=m*2.;
+        step(m*(b-m)*x/((am+s)*(a+s)));
+        step(-(a+m)*(ab+m)*x/((a+s)*(ap+s)));
+    }
+    return h;
+}
+static void finish_fold(i64 n,const double* z,double nu,double scale,double log_beta,double* out,const double* fractions){
+    const double a=.5*nu,b=.5, threshold=(a+1.)/(a+b+2.);
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static)
+#endif
+    for(i64 i=0;i<n;++i){
+        if(z[i]<=0.) {out[i]=0.;continue;}
+        const double u=z[i]/scale, v=u*u, x=nu/(nu+v);
+        const double log_x=-std::log1p(v/nu), rest=max(1e-300,v/(nu+v));
+        if(x<threshold){
+            double cf=fractions?fractions[i]:folded_cf(a,b,x);
+            double p=a*log_x+b*std::log(rest)-log_beta+std::log(max(1e-300,cf/a));
+            out[i]=max(0.,-p);
+        }else{
+            double cf=fractions?fractions[i]:folded_cf(b,a,rest);
+            double p=std::exp(b*std::log(rest)+a*log_x-log_beta)*(cf/b);
+            out[i]=max(0.,-std::log1p(-min(1.-1e-16,max(0.,p))));
+        }
+    }
+}
+extern "C" void parallax_fold_survival(i64 n,const double* z,double nu,double scale,double log_beta,double* out){
+    finish_fold(n,z,nu,scale,log_beta,out,nullptr);
+}
+extern "C" void parallax_fold_log_tail(i64 n,const double* z,double nu,double scale,double log_beta,double* out,const double* fractions){
+    finish_fold(n,z,nu,scale,log_beta,out,fractions);
+}
+
+// The three phases share a switch cost. Keep the first maximum (including
+// the first NaN, as in NumPy argmax) and prefer staying on a tie. All
+// comparisons use the previous column, before adding the next observation.
+static int first_maximum(const double* v) {
+    int best = 0;
+    for (int i = 1; i != 3; ++i) {
+        if (v[i] > v[best] || (std::isnan(v[i]) && !std::isnan(v[best]))) best = i;
+    }
+    return best;
+}
+
+extern "C" double parallax_three_paths(i64 n, double cost, const double* emission,
+                                       u8* decisions, i64* states) {
+    double v[3] = {};
+    for (i64 i = 0; i < n; ++i) {
+        const int best = first_maximum(v);
+        const double change = v[best] - cost;
+        for (int p = 0; p < 3; ++p) {
+            const bool stay = v[p] >= change;
+            decisions[3*i+p] = u8(stay ? p : best);
+            v[p] = (stay ? v[p] : change) + emission[p*n+i];
+        }
+    }
+    int p = first_maximum(v);
+    const double value = v[p];
+    for (i64 i = n; i-- > 0;) {
+        states[i] = p;
+        p = decisions[3*i+p];
+    }
+    return value;
+}
+
+// Each destination has an ordered stream of increments, possibly split
+// across input windows. Vectorize across coordinates, never across records.
+// Build with -ffp-contract=off to round the product before addition.
+extern "C" void parallax_add_vectors(i64 n, i64 width, const i64* rows,
+                                      const u8* valid, const double* weights,
+                                      const double* values, double* total) {
+    for (i64 i = 0; i < n; ++i) {
+        if (!valid[i]) continue;
+        double* dst = total + rows[i] * width;
+        const double* src = values + i * width;
+        const double w = weights[i];
+        for (i64 j = 0; j < width; ++j) dst[j] += w * src[j];
     }
 }

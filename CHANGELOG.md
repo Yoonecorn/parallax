@@ -2,6 +2,19 @@
 
 Archived historical per-version benchmark tables from earlier READMEs are preserved in [docs/BENCHMARK_HISTORY.md](docs/BENCHMARK_HISTORY.md).
 
+## [1.4.1] - 2026-12-30
+
+### Performance & Architecture (Zero-PyTorch CUDA Engine + Exact Packet/Wave DP)
+- **Standalone zero-PyTorch CUDA runtime & Dual-Depth (`L12+L24`) + `PSSMHead` native encoder:** On Ada/Hopper (`sm_89`/`sm_90`) Linux GPUs, replaces the PyTorch runtime dependency with direct `libcuda` stream-pooled buffers, precompiled `encoder.fatbin`, native 64-group product quantization (`product_codes`), native 1024-dim Fisher-Rao fold whitening (`_native_fold.py`), and `MADV_DONTNEED` target column eviction—running `makedb`, `blastp`, `blastx`, `tblastn`, and `tblastx` with `torch_imported = False` and read-only `site-packages` (`UID 65534` `0555`) user-cache safety, while falling back automatically to the PyTorch CUDA/CPU backend on older CUDA GPUs (`sm_75`/`sm_80`/`sm_86`) and CPU.
+- **Exact H100 packet/wave DP & sparse extension scheduler:** Adds exact 8-lane dual-channel packet scoring (`parallax_cuda_packet_score`), hardware-wave query profile banks, local HSP wave scheduling, and deterministic sparse prefilter replay—with zero new empirical constants (`0` open cliffs) and ABI versions `25` / `12`.
+- **Portability & single-cell `.pbx` polish:** Guards all OpenMP pragmas with `#ifdef _OPENMP` (`0` warnings under `g++`/`clang++` `-Wall -Wextra -Werror` with or without `-fopenmp`), emits a non-blocking `stderr` notice in `select_fasta_from_pbx()` when a `.pbx` file's declared species disagrees with matched UniProt FASTA entries, and ensures zero-`torch` CPU devices expose `.type == "cpu"`.
+
+### Verified Paired H100 Benchmarks (v1.4.0 vs v1.4.1, Same-Run Fresh Isolated Subprocesses)
+- **10,000 × 558,661 Swiss-Prot `blastp -n 2`:** Wall time `272.05 s -> 99.13 s` CLI (`96.67 s` / `103.4 q/s` warm worker, **2.74×–2.84× faster**), peak GPU VRAM `3.34 -> 2.52 GiB` (`3,424 -> 2,582 MiB`), total `Host VmHWM + NVML VRAM` `16.65 -> 6.67 GiB` (**2.50× reduction, -9.98 GiB**), `torch_imported = False`, recall `9,992 == 9,992` at `E <= 1e-3`.
+- ***Sulfolobus* 2,317 CDS × 558,661 `blastx -n 2`:** Wall time `504.88 s -> 121.88 s` (**4.14× faster**), peak GPU VRAM `4.24 -> 2.74 GiB` (`4,340 -> 2,806 MiB`), total `Host + VRAM` `15.00 -> 7.89 GiB` (**-7.11 GiB**), `torch_imported = False`, exact `521,555 == 521,555` rows (`1,770 == 1,770` genes at `E <= 1e-3`, `1,631 == 1,631` at `E <= 1e-5`).
+- **CATH40 `blastp -n 2`, `makedb`, `tblastn`, `tblastx`:** Total `Host + VRAM` `9.24 -> 2.86 GiB` on CATH40 (**3.23× reduction**, `2.52×` faster), `8.25 -> 2.37 GiB` on `makedb` (**3.49× reduction**, `4.95×` faster), `8.99 -> 2.94 GiB` on `tblastn` (`3.06×` lower), `9.15 -> 3.05 GiB` on `tblastx` (`3.00×` lower); all `<= 2.38 GiB` VRAM with `torch_imported = False`.
+- **Accuracy & All 5 Null Classes:** Exact 5-decimal parity across 15/18 Strict Disjoint & Standard suites (Strict Disjoint Mean6 SF AUC1 `0.54418`, `2` decoys; Standard Mean6 SF AUC1 `0.58819`, `5` decoys; single BF16 stitch-gate query on `cath40_fs5` `0.35435 -> 0.35123`; legacy v1.2.0 `.pxdb` `0.67143 == 0.67143`), all 5 GPU null classes + 5-panel `roleswap5` + `t371` 5-shuffle (`symdiff = 0`) + `preempt_default_evo_550_150` (`0.0`) + `1.12M` IID scale clean (`0` false calls at `1e-3`/`1e-5`), **`588/588`** L40S GPU pytest pass (`0` failures, `0` nvcc warnings), zero diff on pure-CPU `--fast`.
+
 ## [1.4.0] - 2026-12-29
 
 ### Added

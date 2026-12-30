@@ -1,13 +1,14 @@
 """RVQ-4x16 PSSM residual quantization (2 B/res) and PQ-60 dense embedding compression (60 B/target)."""
 
 from __future__ import annotations
+from ._device import inference
 import numpy as np
-import torch
 
 
 def fit_rvq_4x16(residuals: np.ndarray, n_iters: int = 25, seed: int = 42, device: str = "cuda") -> np.ndarray:
     """Fit 4-stage x 16-centroid Residual Vector Quantizer on (N, 20) float32 residuals."""
-    dev = torch.device(device if (str(device).startswith("cuda") and torch.cuda.is_available()) else "cpu")
+    import torch
+    dev = torch.device(str(device) if (str(device).startswith("cuda") and torch.cuda.is_available()) else "cpu")
     N = residuals.shape[0]
     rng = np.random.default_rng(seed)
     if N > 400_000:
@@ -33,10 +34,11 @@ def fit_rvq_4x16(residuals: np.ndarray, n_iters: int = 25, seed: int = 42, devic
     return cb
 
 
-@torch.no_grad()
+@inference
 def encode_rvq_4x16(residuals: np.ndarray, codebooks: np.ndarray, device: str = "cuda", batch: int = 131_072) -> np.ndarray:
     """Pack 4 x 4-bit RVQ codes into a single uint16 per residue (2 B/res)."""
-    dev = torch.device(device if (str(device).startswith("cuda") and torch.cuda.is_available()) else "cpu")
+    import torch
+    dev = torch.device(str(device) if (str(device).startswith("cuda") and torch.cuda.is_available()) else "cpu")
     cb_t = torch.from_numpy(np.ascontiguousarray(codebooks, dtype=np.float32)).to(dev)
     N = residuals.shape[0]
     out = np.empty(N, dtype=np.uint16)
@@ -66,6 +68,7 @@ _FIT_GROUP = 12
 def _float_tensor(values):
     # A one-row slice of a reversed matrix can be C-contiguous yet have
     # a negative leading stride. Flatten in logical order before the view.
+    import torch
     a = np.asarray(values, dtype=np.float32)
     return torch.from_numpy(a.ravel()).view(a.shape)
 
@@ -115,7 +118,7 @@ def pq_m_for_dim(D: int) -> int:
     return 1
 
 
-@torch.no_grad()
+@inference
 def fit_pq60(
     emb_c: np.ndarray,
     n_iters: int = 15,
@@ -129,6 +132,7 @@ def fit_pq60(
     float64-stable projection fallback), subsampled and initialized by uniform stride, and updated
     via deterministic CPU float64 sums (eliminating CUDA atomic `index_add_` non-determinism).
     """
+    import torch
     del seed  # Fully deterministic: invariant to seed choice
     N, D = emb_c.shape
     M = pq_m_for_dim(D)
@@ -150,7 +154,7 @@ def fit_pq60(
     n_fit = min(N, _FIT_ROWS)
     idx_sub = np.linspace(0, N - 1, n_fit, dtype=np.int64) if N > n_fit else np.arange(N, dtype=np.int64)
     use_gpu = str(device).startswith("cuda") and torch.cuda.is_available()
-    dev = torch.device(device if use_gpu else "cpu")
+    dev = torch.device(str(device) if use_gpu else "cpu")
     x_cpu = np.ascontiguousarray(emb_ord[idx_sub], dtype=np.float32).reshape(n_fit, M, ds)
     x_m_cpu = np.ascontiguousarray(x_cpu.transpose(1, 0, 2), dtype=np.float32)  # (M, n_fit, ds)
     init_idx = np.linspace(0, n_fit - 1, PQ_K, dtype=np.int64)
@@ -185,16 +189,17 @@ def fit_pq60(
             c_dev[m0:m1].copy_(torch.from_numpy(c_cpu[m0:m1]).to(dev))
     return c_cpu.astype(np.float32)
 
-@torch.no_grad()
+@inference
 def encode_pq60(emb_c: np.ndarray, centroids: np.ndarray, device: str = "cuda", batch: int = PQ_TILE) -> np.ndarray:
     """Encode centered L2-normalized (N, D) float32 embeddings into (N, M) uint8 PQ codes."""
+    import torch
     N, D = emb_c.shape
     M = int(centroids.shape[0])
     ds = D // M
     if N == 0:
         return np.empty((0, M), dtype=np.uint8)
     use_gpu = str(device).startswith("cuda") and torch.cuda.is_available()
-    dev = torch.device(device if use_gpu else "cpu")
+    dev = torch.device(str(device) if use_gpu else "cpu")
     c_t = _float_tensor(centroids).to(dev)
     c2 = (c_t * c_t).sum(dim=-1)
     assign = _cuda_assignment() if use_gpu else None
@@ -240,6 +245,7 @@ except Exception:
 
 def _pq_rank_tile(lut, codes, group, bias, norm, rank):
     """Return the FP32 scores and exact lexicographic int64 keys together."""
+    import torch
     nt, m = codes.shape
     nq = lut.shape[0]
     dev = lut.device
@@ -266,6 +272,7 @@ def _pq_rank_tile(lut, codes, group, bias, norm, rank):
 
 def _pq_choose(key, scores, keep):
     """Select rows of *unique* score/rank pairs; no approximate ties."""
+    import torch
     n, width = key.shape
     if (_PQ_CHOOSE is not None and key.is_cuda and scores.device == key.device
             and scores.shape == key.shape and key.is_contiguous() and scores.is_contiguous()
@@ -285,6 +292,7 @@ def _pq_choose(key, scores, keep):
 
 def _pq_accumulate(lut: torch.Tensor, codes_u8_bt_m: torch.Tensor, group: int) -> torch.Tensor:
     """Sum PQ LUT scores: coalesced CUDA kernel on GPU, stock flat gather on CPU."""
+    import torch
     bt, n_sub = codes_u8_bt_m.shape
     nq = lut.shape[0]
     if lut.is_cuda and lut.dtype == torch.float32 and _PQ_CUDA_FN is not None and group in (15, 16) and PQ_K == 256:
@@ -320,7 +328,7 @@ def _pq_accumulate(lut: torch.Tensor, codes_u8_bt_m: torch.Tensor, group: int) -
     return scores
 
 
-@torch.no_grad()
+@inference
 def pq60_topk_cosine(
     q_emb: np.ndarray,
     t_codes_u8: np.ndarray,
@@ -329,6 +337,7 @@ def pq60_topk_cosine(
     device: str = "cuda",
 ) -> tuple[np.ndarray, np.ndarray]:
     """Memory-bounded asymmetric PQ top-K cosine retrieval (supports any M dividing D)."""
+    import torch
     Q, D = q_emb.shape
     N = t_codes_u8.shape[0]
     K = min(int(top_k), N)
@@ -337,7 +346,7 @@ def pq60_topk_cosine(
     M = int(centroids.shape[0])
     ds = D // M
     use_gpu = str(device).startswith("cuda") and torch.cuda.is_available()
-    dev = torch.device(device if use_gpu else "cpu")
+    dev = torch.device(str(device) if use_gpu else "cpu")
     c_t = torch.from_numpy(np.ascontiguousarray(centroids, dtype=np.float32)).to(dev)
 
     t_chunk = min(N, 262_144 if use_gpu else 65_536)
@@ -375,7 +384,7 @@ def pq60_topk_cosine(
     return out_idx, out_sc
 
 
-@torch.no_grad()
+@inference
 def pq60_topk_windows_cosine(
     win_emb_c: np.ndarray,
     win_valid: np.ndarray,
@@ -386,6 +395,7 @@ def pq60_topk_windows_cosine(
     return_scores: bool = False,
 ):
     """Memory-bounded asymmetric PQ top-K per DNA window, taking max over 3 reading frames."""
+    import torch
     W, _, D = win_emb_c.shape
     N = t_codes_u8.shape[0]
     K = min(int(top_k), N)
@@ -395,7 +405,7 @@ def pq60_topk_windows_cosine(
     M = int(centroids.shape[0])
     ds = D // M
     use_gpu = str(device).startswith("cuda") and torch.cuda.is_available()
-    dev = torch.device(device if use_gpu else "cpu")
+    dev = torch.device(str(device) if use_gpu else "cpu")
     c_t = torch.from_numpy(np.ascontiguousarray(centroids, dtype=np.float32)).to(dev)
 
     t_chunk = min(N, 262_144 if use_gpu else 65_536)
@@ -435,9 +445,10 @@ def pq60_topk_windows_cosine(
     return (out_idx, out_sc) if return_scores else out_idx
 
 
-@torch.no_grad()
+@inference
 def encode_rvq_4x16_tensor(residuals_gpu: torch.Tensor, cb_gpu: torch.Tensor, batch: int = RVQ_TILE) -> torch.Tensor:
     """Zero-copy on-GPU RVQ 4x16 encoder returning int32 codes directly on GPU."""
+    import torch
     N = int(residuals_gpu.shape[0])
     dev = residuals_gpu.device
     out_i32 = torch.empty(N, dtype=torch.int32, device=dev)

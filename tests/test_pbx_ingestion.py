@@ -561,3 +561,29 @@ def test_pbx_zero_scipy_fallback_parity_and_hostile_checks(tmp_path, monkeypatch
         xe = re_r.read_counts_csr()
     assert isinstance(xe, _pbx._NumpyCsrMatrix) and xe.shape == (3, 5) and xe.nnz == 0
     np.testing.assert_array_equal(xe.toarray(), np.zeros((3, 5), dtype=np.float32))
+
+
+def test_select_fasta_from_pbx_warns_on_species_mismatch(tmp_path, capsys):
+    import numpy as np
+    from parallax._pbx import select_fasta_from_pbx
+
+    pbx_p = _write_synthetic_pbx(
+        tmp_path / "mouse.pbx",
+        gene_ids=["ENSMUSG00000000001", "ENSMUSG00000000002"],
+        gene_names=["Gnai3", "Cdc45"],
+        counts=np.array([[2.0, 0.0], [1.0, 3.0]], dtype=np.float32),
+        clusters=np.array([0, 1], dtype=np.int32),
+        cluster_names=["c0", "c1"],
+        meta={"species": "mus_musculus", "modality": "scRNA"},
+    )
+    human_fa = tmp_path / "human_uniprot.faa"
+    human_fa.write_text(
+        ">sp|P08754|GNAI3_HUMAN Guanine nucleotide-binding protein OS=Homo sapiens OX=9606 GN=GNAI3\n"
+        "MGCTLSAEDKAAVERSKMIDRNLREDGEKAAKEVKLLLLGAGESGKSTIVKQMKIIHEDGYSEEECRQYRAVVYSNTIQSIMAIVKAMGNLQ\n"
+        ">sp|O75419|CDC45_HUMAN Cell division control protein 45 OS=Homo sapiens OX=9606 GN=CDC45\n"
+        "MFVSDFRKEFYEVVQSQRVLLFVASDVDALCACKILQALFQCDHVQYTLVPVSGWQELETAFLEHKEQFHYFILINCGANVDLLDILQPDED\n"
+    )
+    rep = select_fasta_from_pbx(pbx_p, human_fa, tmp_path / "sel.faa")
+    err = capsys.readouterr().err
+    assert rep["n_matched"] == 2
+    assert "mus_musculus" in err and "homo sapiens" in err.lower()
