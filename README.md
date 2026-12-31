@@ -2,6 +2,9 @@
 
 [![PyPI](https://img.shields.io/pypi/v/parallax-align.svg)](https://pypi.org/project/parallax-align/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
+Part of [Panbiota](https://github.com/openevidence/panbiota) — OpenEvidence's open-source computational biology stack.
+
 &nbsp; Python 3.10+ · [Release v1.4.5](https://github.com/openevidence/parallax/releases/tag/v1.4.5) · [Changelog](CHANGELOG.md)
 
 **PARALLAX** finds remote evolutionary and structural homologs directly from protein or raw DNA sequences—including short reads and frameshifted long reads—with zero dataset-specific tuning. One default covers `blastp`, `blastx`, `tblastn`, and `tblastx` with standard BLAST tabular (`--outfmt 6`) and `--outfmt a3m` output, alongside a pure-CPU `--fast` mode that needs no GPU or neural runtime.
