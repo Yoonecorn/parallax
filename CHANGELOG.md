@@ -2,6 +2,10 @@
 
 Archived historical per-version benchmark tables from earlier READMEs are preserved in [docs/BENCHMARK_HISTORY.md](docs/BENCHMARK_HISTORY.md).
 
+## [1.4.5] - 2026-12-30
+
+- **Intel macOS wheel test:** The AVX2 compile test no longer passes `-fopenmp` to Apple Clang, which rejects it. This failure kept 1.4.4 off PyPI. Search code and results are unchanged from 1.4.4.
+
 ## [1.4.4] - 2026-12-30
 
 ### NumPy-Only Install & Command-Line Input Safety

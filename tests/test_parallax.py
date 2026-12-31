@@ -1192,7 +1192,7 @@ def test_v102_cpu_cuda_fp32_exact_parity():
 
 def test_v102_avx2_int16_flag_and_rescore_parity(tmp_path):
     """Compiling parallax_fast.cpp with -mavx2 must report parallax_cpu_dp_is_int16() == 1."""
-    import ctypes, platform, shutil, subprocess
+    import ctypes, platform, shutil, subprocess, sys
     from pathlib import Path
     if platform.machine() not in ("x86_64", "AMD64"):
         pytest.skip("AVX2 compile test is x86_64-only")
@@ -1203,7 +1203,8 @@ def test_v102_avx2_int16_flag_and_rescore_parity(tmp_path):
     import parallax
     cpp_src = Path(parallax.__file__).resolve().parent / "csrc" / "parallax_fast.cpp"
     so_out = tmp_path / "libparallax_avx2_test.so"
-    subprocess.run([cxx, "-O3", "-fPIC", "-shared", "-std=c++17", "-fopenmp", "-mavx2", str(cpp_src), "-o", str(so_out)], check=True)
+    omp_flags = [] if sys.platform == "darwin" else ["-fopenmp"]  # Apple Clang rejects a bare -fopenmp
+    subprocess.run([cxx, "-O3", "-fPIC", "-shared", "-std=c++17", *omp_flags, "-mavx2", str(cpp_src), "-o", str(so_out)], check=True)
     lib = ctypes.CDLL(str(so_out))
     lib.parallax_cpu_dp_is_int16.restype = ctypes.c_int32
     assert int(lib.parallax_cpu_dp_is_int16()) == 1
