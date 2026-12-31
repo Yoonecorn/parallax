@@ -3,7 +3,8 @@ from unittest.mock import patch
 
 import numpy as np
 import pytest
-import torch
+
+torch = pytest.importorskip("torch")
 
 from parallax import dp
 from parallax._tok_manifold import load_default_token_manifold

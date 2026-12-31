@@ -25,7 +25,7 @@ from typing import Callable, Iterator
 
 import numpy as np
 
-from ._outfmt import InputFormatError
+from ._outfmt import InputFormatError, strip_sequence_whitespace
 from .tables import _AA_ASCII_LUT, protein_to_aa_idx
 
 _RADIX_BITS = 6
@@ -92,7 +92,7 @@ def _parse_fasta_record_bytes_with_title(raw: bytes, seq_idx: int) -> tuple[str,
                     title = name
                 saw_hdr = True
             else:
-                parts.append(s_b.decode("ascii"))
+                parts.append(strip_sequence_whitespace(s_b).decode("ascii"))
         else:
             s = ln.decode("utf-8", errors="ignore").strip()
             if not s:
@@ -107,7 +107,7 @@ def _parse_fasta_record_bytes_with_title(raw: bytes, seq_idx: int) -> tuple[str,
                     title = name
                 saw_hdr = True
             else:
-                parts.append(s)
+                parts.append(strip_sequence_whitespace(s))
     return name, "".join(parts), title
 
 
@@ -185,6 +185,7 @@ def _iter_seekable_fasta_blocks(
                 else:
                     if rec_start < 0:
                         raise InputFormatError(f"Input {path} is not valid FASTA/FASTQ.")
+                    s_b = strip_sequence_whitespace(s_b)
                     hasher.update(_aa_bytes_from_ascii(s_b))
                     cur_aa += len(s_b)
             else:
@@ -206,7 +207,7 @@ def _iter_seekable_fasta_blocks(
                 else:
                     if rec_start < 0:
                         raise InputFormatError(f"Input {path} is not valid FASTA/FASTQ.")
-                    aa_b = _aa_bytes_from_str(s)
+                    aa_b = _aa_bytes_from_str(strip_sequence_whitespace(s))
                     hasher.update(aa_b)
                     cur_aa += len(aa_b)
         if bare_cr_found:

@@ -3,7 +3,8 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
-import torch
+
+torch = pytest.importorskip("torch")
 
 from parallax import _host_arrays as ha, _iterative as it, dp, prefilter as pf
 from parallax._native_loader import NATIVE_ABI_VERSION

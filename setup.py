@@ -79,7 +79,7 @@ class ParallaxBuildExt(build_ext):
         out_so.parent.mkdir(parents=True, exist_ok=True)
         include_flags = []
         cmd = [
-            nvcc, "-O3", "--fmad=false", "-cudart", "static", "-Xcompiler", "-fPIC", "-shared", "-std=c++17",
+            nvcc, "-O3", "--fmad=false", "-cudart", "static", "-Xcompiler", "-fPIC", "-shared", "-Xlinker", "-s", "-std=c++17",
             "-gencode", "arch=compute_75,code=sm_75",
             "-gencode", "arch=compute_80,code=sm_80",
             "-gencode", "arch=compute_86,code=sm_86",
@@ -125,7 +125,7 @@ class ParallaxBuildExt(build_ext):
                 raise
             print(
                 f"[parallax] Warning: native C++ extension build skipped ({exc}); "
-                "portable Numba CPU fallback remains active."
+                "install parallax-align[numba] for the portable structural fallback, or run `parallax build-native`."
             )
             self._skipped_exts = getattr(self, "_skipped_exts", set()) | {ext.name}
 
@@ -150,7 +150,8 @@ def _make_extensions() -> list[Extension]:
         link_args: list[str] = []
     else:
         compile_args = ["-O3", "-ffp-contract=off", "-fPIC", "-fopenmp", "-std=c++17"]
-        link_args = ["-fopenmp"]
+        # -s omits the symbol and debug tables; the exported dynamic symbols stay.
+        link_args = ["-fopenmp", "-Wl,-s"]
     return [
         Extension(
             name="parallax._native.libparallax_fast",

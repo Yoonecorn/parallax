@@ -5,7 +5,9 @@ import math
 import warnings
 from types import SimpleNamespace
 import numpy as np
-import torch
+import pytest
+
+torch = pytest.importorskip("torch")
 
 
 def test_student_t_scalar_and_batch_emit_zero_numba_cache_warnings():

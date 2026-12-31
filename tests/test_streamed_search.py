@@ -1,7 +1,8 @@
 """Recorded and deferred operations must agree with their unbatched definitions."""
 import numpy as np
 import pytest
-import torch
+
+torch = pytest.importorskip("torch")
 
 from parallax import _compact as compact, _host_arrays as host, dp, evalue
 from parallax.tables import AA_BG_PROBS, BLOSUM62_NATS, MAT3DI_NATS

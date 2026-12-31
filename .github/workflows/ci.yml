@@ -18,10 +18,15 @@ jobs:
           python -m pip install --upgrade pip build twine pytest
           PARALLAX_REQUIRE_NATIVE=1 python -W error -m build
           twine check --strict dist/*
-          python -m pip install --extra-index-url https://download.pytorch.org/whl/cpu dist/*.whl
-      - name: Verify bundled precompiled C++ library loads out of the box and passes tests
+          python -m venv minimal
+          minimal/bin/python -m pip install dist/*.whl pytest
+      - name: Test the minimal install (numpy only)
         run: |
-          python -c "from parallax import dp, prefilter, evalue; from parallax._native_loader import loaded_cpu_lib_path; assert dp._DUAL_LIB is not None and prefilter._FAST_PREF_LIB is not None and evalue._EV_CPP_LIB is not None; print('Bundled native lib:', loaded_cpu_lib_path())"
+          minimal/bin/python scripts/smoke_wheel.py
+          minimal/bin/python -m pytest -q tests/
+      - name: Test with the optional PyTorch and Numba backends
+        run: |
+          python -m pip install --extra-index-url https://download.pytorch.org/whl/cpu "$(ls dist/*.whl)[torch,numba]"
           pytest -v tests/
       - name: Verify optional build-native host rebuild and re-test
         run: |

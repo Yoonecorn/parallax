@@ -45,20 +45,17 @@ jobs:
     runs-on: ${{ matrix.os }}
     env:
       CIBW_BUILD: "cp310-* cp311-* cp312-* cp313-*"
-      CIBW_SKIP: "*-musllinux_* cp313-macosx_x86_64"
-      CIBW_TEST_SKIP: "*-macosx_x86_64"
+      CIBW_SKIP: "*-musllinux_*"
       CIBW_MANYLINUX_X86_64_IMAGE: manylinux_2_28
       CIBW_MANYLINUX_AARCH64_IMAGE: manylinux_2_28
       CIBW_ARCHS_LINUX: ${{ matrix.arch }}
       CIBW_ARCHS_MACOS: ${{ matrix.arch }}
       CIBW_ENVIRONMENT: "PARALLAX_REQUIRE_NATIVE=1"
       CIBW_BEFORE_ALL_LINUX: "${{ matrix.before_all }}"
-      CIBW_ENVIRONMENT_LINUX: "PARALLAX_REQUIRE_NATIVE=1 ${{ matrix.extra_env }} PIP_EXTRA_INDEX_URL=https://download.pytorch.org/whl/cpu"
+      CIBW_ENVIRONMENT_LINUX: "PARALLAX_REQUIRE_NATIVE=1 ${{ matrix.extra_env }}"
+      # Each wheel is tested in a fresh environment holding only numpy and pytest.
       CIBW_TEST_REQUIRES: "pytest"
-      CIBW_TEST_COMMAND: >-
-        python -c "import sys; from parallax import fast_cpu; assert fast_cpu._load_seqcpu_lib().parallax_seqcpu_abi_version() == fast_cpu.SEQCPU_ABI_VERSION; assert 'torch' not in sys.modules and 'transformers' not in sys.modules and 'numba' not in sys.modules; print('Loaded bundled libparallax_seqcpu (zero heavy imports)')"
-        && python -c "from parallax import dp, prefilter, evalue; from parallax._native_loader import loaded_cpu_lib_path; assert dp._DUAL_LIB is not None and prefilter._FAST_PREF_LIB is not None and evalue._EV_CPP_LIB is not None; print('Loaded bundled native C++:', loaded_cpu_lib_path())"
-        && pytest -v {project}/tests/
+      CIBW_TEST_COMMAND: "python {project}/scripts/smoke_wheel.py && pytest -q {project}/tests/"
     steps:
       - uses: actions/checkout@v4
       - uses: pypa/cibuildwheel@v2.23

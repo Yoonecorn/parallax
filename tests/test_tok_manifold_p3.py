@@ -7,7 +7,8 @@ import shutil
 from pathlib import Path
 import numpy as np
 import pytest
-import torch
+
+torch = pytest.importorskip("torch")
 
 import parallax
 from parallax import dp as dp_mod, engine as eng, modes as md

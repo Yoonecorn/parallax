@@ -5,7 +5,8 @@ from unittest.mock import patch
 
 import numpy as np
 import pytest
-import torch
+
+torch = pytest.importorskip("torch")
 
 from parallax import _execution as ex, _fold_manifold, _host_arrays as host
 from parallax import _iterative, _stream, _summary, engine, prefilter as pf

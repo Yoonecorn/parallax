@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "parallax-align"
-version = "1.4.3"
+version = "1.4.4"
 description = "PARALLAX: Single-setting three-phase structural-evolutionary sequence aligner (blastx, blastp, tblastn, tblastx)"
 readme = "README.md"
 license = "MIT"
@@ -34,9 +34,6 @@ classifiers = [
 ]
 dependencies = [
     "numpy>=1.24",
-    "numba>=0.59",
-    "torch>=2.2",
-    "transformers>=4.40",
 ]
 
 [project.urls]
@@ -45,6 +42,13 @@ Repository = "https://github.com/openevidence/parallax"
 Issues = "https://github.com/openevidence/parallax/issues"
 
 [project.optional-dependencies]
+torch = [
+    "torch>=2.2",
+    "transformers>=4.40",
+]
+numba = [
+    "numba>=0.59",
+]
 dev = [
     "pytest>=8.0",
     "scipy>=1.11",

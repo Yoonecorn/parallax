@@ -8,7 +8,9 @@ from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
-import torch
+import pytest
+
+torch = pytest.importorskip("torch")
 from transformers import EsmConfig
 
 import parallax.esm3di as esm3di_mod

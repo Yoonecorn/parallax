@@ -2,13 +2,14 @@
 compatibility tests for PARALLAX v1.3.0 Dual-Depth (Midpoint L12 + Final L24) Manifold."""
 from __future__ import annotations
 
-import pytest
 
 import math
 from pathlib import Path
 from types import SimpleNamespace
 import numpy as np
-import torch
+import pytest
+
+torch = pytest.importorskip("torch")
 
 from parallax import engine as eng, modes as md
 from parallax._fold_manifold import UniversalFoldManifold

@@ -30,7 +30,18 @@ def njit(**options):
 def _dispatcher(kernel):
     with _lock:
         if kernel._compiled is None:
-            import numba
+            try:
+                import numba
+            except ModuleNotFoundError as exc:
+                if exc.name != "numba":
+                    raise
+                from ._errors import OptionalDependencyError
+                raise OptionalDependencyError(
+                    f"{kernel.__name__} has no bundled native implementation on this installation and "
+                    'needs the optional Numba package. Install with: pip install "parallax-align[numba]"  '
+                    "(or reinstall a prebuilt wheel, or run `parallax build-native`).",
+                    name="numba",
+                ) from exc
             namespace = kernel.py_func.__globals__
             group = {name: value for name, value in namespace.items()
                      if type(value) is type(kernel) and hasattr(value, '_jit_options')

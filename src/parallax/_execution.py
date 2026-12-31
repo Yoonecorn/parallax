@@ -12,11 +12,11 @@ from ._device import backend, driver
 import copy
 import hashlib
 import errno
+import math
 import os
 import tempfile
 
 import numpy as np
-from ._fallback import njit
 
 from . import _stream
 from ._host_arrays import NameColumn, target_names
@@ -237,30 +237,36 @@ def _order(blocks, sizes, names, hashes=None):
     return order
 
 
-@njit(cache=True, nogil=True)
 def _gather(src, dst, rows, old, new, dst_rows, base=0):
-    for k in range(len(rows)):
-        i = rows[k]
-        source = old[i] - base
-        length = old[i+1] - old[i]
-        offset = new[dst_rows[k]]
-        for j in range(length):
-            dst[offset+j] = src[source+j]
+    """Copy whole variable-length rows: old row rows[k] fills new row dst_rows[k]."""
+    m = len(rows)
+    if not m:
+        return
+    first = old[rows] - base
+    size = old[rows + 1] - old[rows]
+    into = new[dst_rows]
+    from ._host_arrays import _SELECT_ROWS
+    if (_SELECT_ROWS is not None and src.flags.c_contiguous and dst.flags.c_contiguous
+            and src.dtype == dst.dtype and not src.dtype.hasobject and src.shape[1:] == dst.shape[1:]
+            and src.itemsize * math.prod(src.shape[1:]) > 0):
+        # One (start, end) entry per copied row on either side. The routine
+        # checks both ranges against the lengths of the two arrays.
+        spans = np.empty((2, 2 * m + 1), dtype=np.int64)
+        for line, start, limit in ((spans[0], first, len(src)), (spans[1], into, len(dst))):
+            line[0:-1:2] = start
+            line[1::2] = start + size
+            line[-1] = limit
+        picks = np.arange(0, 2 * m, 2, dtype=np.int64)
+        if _SELECT_ROWS(m, 2 * m, 0, len(src), src.itemsize * math.prod(src.shape[1:]),
+                        *[a.ctypes.data for a in (picks, spans[0], spans[1], src, dst)]):
+            raise ValueError('Invalid selection or record offsets')
+        return
+    for a, n, to in zip(first.tolist(), size.tolist(), into.tolist()):
+        dst[to:to+n] = src[a:a+n]
 
 
 def _select_rows(src, dst, rows, old, new, base):
-    from ._host_arrays import _SELECT_ROWS
-    if (_SELECT_ROWS is not None and src.ndim == 1 and dst.ndim == 1
-            and src.flags.c_contiguous and dst.flags.c_contiguous
-            and src.dtype == dst.dtype and not src.dtype.hasobject
-            and old.dtype == new.dtype == rows.dtype == np.int64
-            and all(a.ndim == 1 and a.flags.c_contiguous and a.flags.aligned for a in (old, new, rows))
-            and len(dst) == new[-1]):
-        if _SELECT_ROWS(len(rows), len(old) - 1, base, len(src), src.itemsize,
-                        *[a.ctypes.data for a in (rows, old, new, src, dst)]):
-            raise ValueError('Invalid selection or record offsets')
-    else:
-        _gather(src, dst, rows, old, new, rows, base)
+    _gather(src, dst, rows, old, new, rows, base)
 
 
 def _select_spans(source, packed, rows, old, new, base, budget):

@@ -9,6 +9,7 @@ from __future__ import annotations
 from functools import wraps
 import numpy as np
 from . import _cuda_runtime as driver
+from ._errors import missing_structural_backend
 
 
 def select(device):
@@ -49,10 +50,10 @@ def backend(device):
         import torch
 
         return torch
-    except ImportError:
+    except ImportError as exc:
         if device is None or str(device).partition(":")[0] in ("cpu", "auto"):
             return _CpuBackend
-        raise
+        raise (missing_structural_backend(exc) or exc)
 
 
 def send(source, device, *, dtype=None, non_blocking=False):

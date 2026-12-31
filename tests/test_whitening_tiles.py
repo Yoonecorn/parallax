@@ -1,7 +1,8 @@
 """Selected pairs on both sides of a canonical whitening tile boundary."""
 import numpy as np
 import pytest
-import torch
+
+torch = pytest.importorskip("torch")
 
 from parallax import dp
 from parallax._fold_manifold import UniversalFoldManifold

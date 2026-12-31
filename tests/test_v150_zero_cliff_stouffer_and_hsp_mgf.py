@@ -3,7 +3,8 @@ from __future__ import annotations
 import math
 import numpy as np
 import pytest
-import torch
+
+torch = pytest.importorskip("torch")
 
 from parallax import _host_arrays, _native_loader
 from parallax.dp import derive_3di_ka_equilibrium

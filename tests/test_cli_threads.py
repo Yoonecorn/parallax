@@ -48,7 +48,8 @@ def test_cli_apply_threads_sets_omp_before_engine_import():
         "parallax.cli._apply_threads(1); "
         "assert os.environ['OMP_NUM_THREADS'] == '1'; "
         "assert os.environ['NUMBA_NUM_THREADS'] == '1'; "
-        "import torch; assert torch.get_num_threads() == 1; "
+        "import importlib.util as u; "
+        "assert u.find_spec('torch') is None or __import__('torch').get_num_threads() == 1; "
         "import parallax; assert callable(parallax.search); "
         "print('OK')"
     )

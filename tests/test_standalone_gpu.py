@@ -43,7 +43,7 @@ from parallax import cli
 cli.main(sys.argv[1:])
 assert 'parallax._native_encoder' in sys.modules
 observed.update(k.partition('.')[0] for k in sys.modules)
-assert not observed.intersection({'torch','triton','transformers','cupy','nvidia'})
+assert not observed.intersection({'torch','triton','transformers','cupy','nvidia','numba','llvmlite'})
 info=Path('/proc/self/maps')
 if info.is_file():
     libs={Path(row.split()[-1]).name for row in info.read_text().splitlines()}
@@ -118,6 +118,23 @@ def test_no_framework_at_loader_or_after_either_second_pass(checkpoint, tmp_path
             names = {f"p{i}" for i in range(len(proteins))}
             assert all(a[0] in names and a[1] in names for a in rows)
             assert any(a[0] == a[1] for a in rows)
+
+    genes = tmp_path / "genes.fna"
+    codon = dict(zip("ACDEFGHIKLMNPQRSTVWY",
+                     "GCT TGT GAT GAA TTT GGT CAT ATT AAA CTG ATG AAT CCT CAA CGT TCT ACT GTT TGG TAT".split()))
+    chosen = [body for body in proteins if 100 <= len(body) <= 1201 and "X" not in body]
+    if not chosen:
+        chosen = [body.replace("X", "A") for body in proteins if 100 <= len(body) <= 220][:12]
+    few = tmp_path / "few.faa"
+    few.write_text("".join(f">f{i}\n{body}\n" for i, body in enumerate(chosen)))
+    # Contigs of one and two bases have no codon at all.
+    genes.write_text(">a\nA\n>b\nAC\n" + "".join(
+        f">f{i}\n{''.join(codon[c] for c in body)}\n" for i, body in enumerate(chosen)))
+    for name, query in (("tblastn", few), ("tblastx", genes)):
+        file = tmp_path / (name + ".tsv")
+        invoke(checkpoint, name, "-q", query, "-s", genes, "-o", file, "-e", "1e-3")
+        rows = [line.split("\t") for line in file.read_text().splitlines()]
+        assert {a[0] for a in rows if a[0] == a[1]} == {f"f{i}" for i in range(len(chosen))}
 
     # A logical execution block need not coincide with a file boundary.
     # Exercise that distinction in a two-round search at a limit strictly

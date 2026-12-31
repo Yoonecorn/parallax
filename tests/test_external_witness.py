@@ -1,4 +1,6 @@
-import torch
+import pytest
+
+torch = pytest.importorskip("torch")
 from types import SimpleNamespace
 from pathlib import Path
 import numpy as np

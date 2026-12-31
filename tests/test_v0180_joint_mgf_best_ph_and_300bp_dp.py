@@ -3,7 +3,8 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
-import torch
+
+torch = pytest.importorskip("torch")
 
 
 def test_joint_mgf_best_ph_cpu_and_gpu_parity():

@@ -4,7 +4,8 @@ from unittest.mock import patch
 
 import numpy as np
 import pytest
-import torch
+
+torch = pytest.importorskip("torch")
 
 from parallax import _compact, _host_arrays as host, _stream
 from parallax._topk import BlockTopK

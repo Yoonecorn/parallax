@@ -407,6 +407,20 @@ def _read_exact_prefix(raw, n: int = 2) -> bytes:
     return b"".join(chunks)
 
 
+_ASCII_WS = b" \t\n\r\x0b\x0c"
+_ASCII_WS_DELETE = dict.fromkeys(_ASCII_WS)
+
+
+def strip_sequence_whitespace(line):
+    """Drop every ASCII whitespace character of a sequence line, inside it as well as at its ends.
+
+    Text and byte readers share one definition, so both index a record identically.
+    """
+    if line.isalpha():
+        return line
+    return line.translate(None, _ASCII_WS) if isinstance(line, bytes) else line.translate(_ASCII_WS_DELETE)
+
+
 def open_text_in(path: str | Path) -> tuple[io.TextIOBase, bool]:
     """Open FASTA/FASTQ input with true `\x1f\x8b` gzip magic-byte detection."""
     if str(path) == "-":
@@ -478,7 +492,7 @@ def iter_sequences_with_titles_strict(path: str | Path) -> Iterator[tuple[str, s
                         name = hdr.split()[0] if hdr else f"seq_{idx}"
                         buf = []
                     else:
-                        buf.append(s)
+                        buf.append(strip_sequence_whitespace(s))
             except (UnicodeDecodeError, OSError, EOFError, gzip.BadGzipFile) as exc:
                 raise InputFormatError(f"Corrupt FASTA input in {path}: {exc}") from exc
             yield name, "".join(buf), title
@@ -500,7 +514,7 @@ def iter_sequences_with_titles_strict(path: str | Path) -> Iterator[tuple[str, s
                             saw_plus = True
                             break
                         if s:
-                            seq_parts.append(s)
+                            seq_parts.append(strip_sequence_whitespace(s))
                     if not saw_plus:
                         raise InputFormatError(f"Truncated or malformed FASTQ record at sequence {idx} in {path}")
                     seq = "".join(seq_parts)
@@ -510,7 +524,12 @@ def iter_sequences_with_titles_strict(path: str | Path) -> Iterator[tuple[str, s
                         q_ln = fh.readline()
                         if not q_ln:
                             raise InputFormatError(f"Truncated FASTQ quality block at sequence {idx} in {path}")
-                        q_got += len(q_ln.strip())
+                        q_got += len(strip_sequence_whitespace(q_ln))
+                    if q_got != q_need:
+                        raise InputFormatError(
+                            f"FASTQ quality length {q_got} differs from sequence length {q_need} "
+                            f"at sequence {idx} ({name}) in {path}"
+                        )
                     yield name, seq, title
                     idx += 1
                     nxt = ""

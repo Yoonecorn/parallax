@@ -3,7 +3,8 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
-import torch
+
+torch = pytest.importorskip("torch")
 from parallax import engine, prefilter as pf, quantize
 from test_device_workspace import _copies, _search
 

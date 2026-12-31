@@ -466,12 +466,14 @@ def test_issue3_offline_esm_from_config_zero_network():
 
 def test_native_loader_search_order_and_abi_guard():
     """Verify _native_loader prioritizes user build-native over bundled _native/ and enforces the current ABI."""
-    from parallax._native_loader import candidate_cpu_lib_paths, NATIVE_ABI_VERSION, load_native_cpu_lib, loaded_cpu_lib_path
+    from parallax._native_loader import _native_cache_dir, candidate_cpu_lib_paths, NATIVE_ABI_VERSION, load_native_cpu_lib, loaded_cpu_lib_path
     paths = candidate_cpu_lib_paths()
-    assert len(paths) >= 2
-    assert paths[0].parent.name == "parallax"
-    assert any(p.parent.name == "_native" for p in paths)
-    assert paths[1].parent.name == "_native"
+    # macOS lists a .dylib and a .so per directory; the order of directories is the contract.
+    folders = list(dict.fromkeys(p.parent for p in paths))
+    package = folders[0]
+    assert package.name == "parallax"
+    assert folders[1] == package / "_native"
+    assert folders[2:] == [_native_cache_dir(create=False)]
     assert NATIVE_ABI_VERSION == 26
     lib = load_native_cpu_lib()
     if lib is not None:

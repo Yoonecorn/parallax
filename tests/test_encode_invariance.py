@@ -3,8 +3,9 @@
 from types import SimpleNamespace
 import numpy as np
 import pytest
-import torch
-from torch import nn
+
+torch = pytest.importorskip("torch")
+nn = torch.nn
 
 if not torch.cuda.is_available():
     pytest.skip("CUDA required", allow_module_level=True)

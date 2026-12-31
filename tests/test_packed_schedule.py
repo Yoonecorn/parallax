@@ -6,7 +6,8 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
-import torch
+
+torch = pytest.importorskip("torch")
 
 
 def test_overlap_digest_is_single_use_and_detects_replacement(tmp_path):

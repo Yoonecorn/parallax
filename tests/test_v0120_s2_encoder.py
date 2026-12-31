@@ -6,7 +6,8 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
-import torch
+
+torch = pytest.importorskip("torch")
 
 from parallax.tables import AA_BG_PROBS, BLOSUM62_NATS, MAT3DI_NATS, rvq_conf_scale_lut
 from parallax import dp as dp_mod, evalue as ev_mod, esm3di as esm_mod, _relative as rel_mod

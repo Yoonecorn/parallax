@@ -683,9 +683,9 @@ def test_p1_readonly_0555_build_native_user_cache(tmp_path, monkeypatch):
         out_dir = nl._native_cache_dir(create=False)
         assert out_dir.is_dir() and out_dir.name.startswith(f"v{parallax.__version__}_")
         assert out_dir.parent == xdg / "parallax" / "native"
-        assert (out_dir / "libparallax_fast.so").is_file()
-        assert (out_dir / "libparallax_seqcpu.so").is_file()
-        assert (out_dir / "libparallax_arrays.so").is_file()
+        ext = ".dylib" if sys.platform == "darwin" else ".so"
+        for stem in ("libparallax_fast", "libparallax_seqcpu", "libparallax_arrays"):
+            assert (out_dir / f"{stem}{ext}").is_file()
     finally:
         os.chmod(ro_pkg, 0o755)
         if old_xdg is None:

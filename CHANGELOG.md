@@ -2,6 +2,16 @@
 
 Archived historical per-version benchmark tables from earlier READMEs are preserved in [docs/BENCHMARK_HISTORY.md](docs/BENCHMARK_HISTORY.md).
 
+## [1.4.4] - 2026-12-30
+
+### NumPy-Only Install & Command-Line Input Safety
+- **NumPy is the only required dependency:** `pip install parallax-align` no longer pulls PyTorch, Transformers, or Numba. All `--fast` modes on any CPU and default structural mode on Ada/Hopper GPUs run with NumPy alone. Default mode on older CUDA GPUs or CPU uses `pip install "parallax-align[torch]"`; without that extra it stops immediately with the install command instead of a traceback or a weight download. A separate `[numba]` extra covers source builds without a C++ compiler.
+- **No Numba on any GPU path:** GPU `tblastn` and `tblastx` search areas and row copies between index partitions now use the bundled native library or the C math library directly, with results bit-identical to v1.4.3.
+- **Malformed input is an error in every mode:** FASTQ records whose quality length differs from their sequence length are now rejected alongside headerless and truncated files (exit code `2`) by `makedb`, `blastp`, `blastx`, `tblastn`, and `tblastx`.
+- **Whitespace inside FASTA/FASTQ sequence lines is ignored:** Spaces and tabs in the middle of a sequence line were previously aligned as unknown residues.
+- **Readable download failures:** Offline weight and database downloads name the source, the local cache path, and the alternatives (`--model-dir`, `PARALLAX_MODEL_DIR`, `--fast`). `download-db` now identifies itself with the installed version.
+- **Leaner, fully tested wheels:** Linux native libraries are stripped, every wheel (including Intel macOS, now with Python 3.13) is tested in an environment that holds only NumPy, and wheel builds no longer use the PyTorch package index.
+
 ## [1.4.3] - 2026-12-30
 
 ### Workflow Contracts, Native Alignment/A3M Emission, Multi-HSP & High-Core Scaling

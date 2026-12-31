@@ -142,7 +142,7 @@ _DNA_2STRAND_NB = None
 def _get_dna_2strand_nb():
     global _DNA_2STRAND_NB
     if _DNA_2STRAND_NB is None:
-        from numba import njit
+        from ._fallback import njit
         _DNA_2STRAND_NB = njit(cache=True)(_dna_bytes_to_2strand_codons_py)
     return _DNA_2STRAND_NB
 
@@ -178,6 +178,8 @@ def _dna_bytes_to_2strand_codons_py(dna_u8: np.ndarray, base_map: np.ndarray, co
 def dna_to_2strand_codons(dna_seq: str, genetic_code: int = 1):
     """Encode DNA/RNA sequence into 2-strand codon-stride-1 arrays for any NCBI genetic code."""
     arr = np.frombuffer(dna_seq.encode("ascii", errors="ignore"), dtype=np.uint8)
+    if len(arr) < 3:
+        return tuple(np.empty(0, dtype=np.uint8) for _ in range(4))
     return _get_dna_2strand_nb()(arr, _BASE_MAP, _COMP_BASE, get_codon_table(genetic_code))
 
 

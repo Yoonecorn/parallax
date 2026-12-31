@@ -334,6 +334,7 @@ def main(argv: list[str] | None = None):
     is_light = bool(getattr(args, "fast", False) or args.cmd == "download-db")
     # Start checksum I/O before importing torch, unless the user explicitly
     # asked for one CPU thread. Never touch model files on the --fast path.
+    from ._errors import DownloadError, OptionalDependencyError
     from ._outfmt import InputFormatError
     try:
         if (not is_light and args.cmd != "build-native" and args.threads != 1
@@ -345,6 +346,9 @@ def main(argv: list[str] | None = None):
     except InputFormatError as exc:
         print(f"parallax: error: {exc}", file=sys.stderr)
         raise SystemExit(2)
+    except (OptionalDependencyError, DownloadError) as exc:
+        print(f"parallax: error: {exc}", file=sys.stderr)
+        raise SystemExit(1)
 
 
 def _run(args, is_light):

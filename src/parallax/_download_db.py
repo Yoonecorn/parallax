@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import hashlib
+import http.client
 import os
 import posixpath
 import secrets
@@ -22,6 +23,10 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+from . import __version__
+from ._errors import DownloadError
+
+_USER_AGENT = f"parallax-align/{__version__}"
 _GH_DB_RELEASE_BASE = "https://github.com/openevidence/parallax/releases/download/v0.13.0"
 _GH_DB_V130_RELEASE_BASE = "https://github.com/openevidence/parallax/releases/download/v1.3.0"
 
@@ -158,7 +163,7 @@ def download_file_resumable(
     part = dest_file.with_name(dest_file.name + ".part")
     existing = part.stat().st_size if part.is_file() else 0
 
-    headers = {"User-Agent": "parallax-align/0.13.0"}
+    headers = {"User-Agent": _USER_AGENT}
     if existing > 0:
         headers["Range"] = f"bytes={existing}-"
 
@@ -169,7 +174,7 @@ def download_file_resumable(
         if exc.code == 416 and existing > 0:
             part.unlink(missing_ok=True)
             existing = 0
-            req = urllib.request.Request(url, headers={"User-Agent": "parallax-align/0.13.0"})
+            req = urllib.request.Request(url, headers={"User-Agent": _USER_AGENT})
             resp = urllib.request.urlopen(req, timeout=timeout)
         else:
             raise
@@ -195,7 +200,7 @@ def download_file_resumable(
         if not quiet and total:
             print("", file=sys.stderr)
         if total is not None and written < total:
-            raise OSError(
+            raise DownloadError(
                 f"Incomplete download for {dest_file.name}: received {written} of {total} bytes; "
                 f"partial file preserved at {part} for resume."
             )
@@ -248,23 +253,32 @@ def download_db(
     arc_path = root / arc_name
     part_files: list[Path] = []
     try:
-        if parts:
-            # Multi-part archive assembly (used by Hugging Face Hub sharded databases such as UniRef50)
-            for idx_p, pspec in enumerate(parts):
-                pf = root / f".{arc_name}.shard{idx_p:03d}"
-                part_files.append(pf)
-                download_file_resumable(pspec["url"], pf, expected_sha256=pspec.get("sha256"), quiet=quiet)
-            tmp_cat = root / f".{arc_name}.cat.{os.getpid()}"
-            with open(tmp_cat, "wb") as fout:
-                for pf in part_files:
-                    with open(pf, "rb") as fin:
-                        shutil.copyfileobj(fin, fout, length=1 << 20)
-            if expected_sha and sha256_file(tmp_cat).lower() != expected_sha.lower():
-                tmp_cat.unlink(missing_ok=True)
-                raise ValueError(f"Combined archive SHA-256 mismatch for {arc_name}")
-            os.replace(tmp_cat, arc_path)
-        else:
-            download_file_resumable(url, arc_path, expected_sha256=expected_sha, quiet=quiet)
+        try:
+            if parts:
+                # Multi-part archive assembly (used by Hugging Face Hub sharded databases such as UniRef50)
+                for idx_p, pspec in enumerate(parts):
+                    pf = root / f".{arc_name}.shard{idx_p:03d}"
+                    part_files.append(pf)
+                    download_file_resumable(pspec["url"], pf, expected_sha256=pspec.get("sha256"), quiet=quiet)
+                tmp_cat = root / f".{arc_name}.cat.{os.getpid()}"
+                with open(tmp_cat, "wb") as fout:
+                    for pf in part_files:
+                        with open(pf, "rb") as fin:
+                            shutil.copyfileobj(fin, fout, length=1 << 20)
+                if expected_sha and sha256_file(tmp_cat).lower() != expected_sha.lower():
+                    tmp_cat.unlink(missing_ok=True)
+                    raise ValueError(f"Combined archive SHA-256 mismatch for {arc_name}")
+                os.replace(tmp_cat, arc_path)
+            else:
+                download_file_resumable(url, arc_path, expected_sha256=expected_sha, quiet=quiet)
+        except (urllib.error.URLError, http.client.HTTPException, ConnectionError, TimeoutError) as exc:
+            raise DownloadError(
+                f"Could not download {resolved_name!r} ({exc}).\n"
+                f"  Source: {url or ', '.join(p['url'] for p in parts)}\n"
+                f"  Destination: {root}\n"
+                "Check the network connection and run the command again, or build an index "
+                "from a FASTA file with `parallax makedb` (add --fast for a sequence-only CPU index)."
+            ) from exc
 
         stage_dir = Path(tempfile.mkdtemp(prefix=f".{subdir}.tmp.", dir=str(root)))
         try:

@@ -20,6 +20,8 @@ from ._device import select, backend, driver, fetch as to_host, send as to_devic
 import gc
 import gzip
 import hashlib
+import http.client
+import importlib.util
 import inspect
 import io
 import json
@@ -40,6 +42,7 @@ from ._host_arrays import NameColumn
 import numpy as np
 
 from ._defaults import DEFAULT_BLOCK_AA_LIMIT, DEFAULT_CHUNK_NT
+from ._errors import DownloadError, OptionalDependencyError, STRUCTURAL_BACKEND_HINT, missing_structural_backend
 from ._checkpoint import DEFAULT_MODEL_NAME, default_cache_dir, checked_load
 from ._execution import QueryColumns, query_span, _WINDOW, selected_arrays, _drop, missing_bias, background, _release_dp_if_vram_tight
 from . import _canonical_index
@@ -101,7 +104,7 @@ from ._outfmt import (
 from .evalue import (
     EValueCalibrator, BLOSUM62_REL_ENTROPY_NATS, JOINT_REL_ENTROPY_NATS, _compute_analytical_joint_entropy,
     edge_corrected_area, compute_evo_prescreen_lam_need, prescreen_evo_mgf_survivors, set_mgf_rvq_conf_lut, solve_yu_altschul_batch_fast, solve_joint_product_mgf_ya_fast, solve_yu_altschul_batch_cuda, solve_joint_product_mgf_ya_cuda, _mgf_root_20x20_exact,
-    clamped_exp_evalue, compute_tblastx_areas_batch_numba,
+    clamped_exp_evalue, compute_tblastx_areas,
 )
 from ._host_arrays import (
     dna_to_2strand_codons, compute_3di_comp_bias_cpu, compute_target_3di_bias_u8,
@@ -288,7 +291,17 @@ def resolve_model_dir(model_dir: str | Path | None = None, quiet: bool = False) 
     try:
         if not quiet:
             print(f"[parallax] Downloading pretrained MIT weights to {cache_model} ...", file=sys.stderr, flush=True)
-        urllib.request.urlretrieve(DEFAULT_MODEL_URL, tar_path)
+        try:
+            urllib.request.urlretrieve(DEFAULT_MODEL_URL, tar_path)
+        except (OSError, http.client.HTTPException) as exc:
+            raise DownloadError(
+                f"Could not download the pretrained ProstT5 weights ({exc}).\n"
+                f"  Source: {DEFAULT_MODEL_URL}\n"
+                f"  Cache:  {cache_model}\n"
+                "On a machine without internet access, unpack that archive elsewhere and pass "
+                "--model-dir <folder with esm3di.pt> or set PARALLAX_MODEL_DIR to it. "
+                "Or pass --fast for pure-CPU sequence search, which needs no weights."
+            ) from exc
         if DEFAULT_MODEL_SHA256:
             got = _sha256_file(tar_path)
             if got != DEFAULT_MODEL_SHA256:
@@ -404,12 +417,25 @@ def __getattr__(name):
     raise AttributeError(name)
 
 
+def _require_structural_backend(device):
+    """Report a missing PyTorch before downloading weights, not after."""
+    if driver.enabled(device) and _CUDA_LIB is not None:
+        return
+    for package in ("torch", "transformers"):
+        present = sys.modules[package] if package in sys.modules else importlib.util.find_spec(package)
+        if present is None:
+            raise OptionalDependencyError(STRUCTURAL_BACKEND_HINT, name=package)
+
+
 def _encoder_type(path, device):
     if driver.enabled(device) and _CUDA_LIB is not None:
         from ._native_encoder import NativeEncoder, supports
         if supports(path):
             return NativeEncoder
-    from .esm3di import FastESM3DiRunner
+    try:
+        from .esm3di import FastESM3DiRunner
+    except ImportError as exc:
+        raise (missing_structural_backend(exc) or exc)
     return FastESM3DiRunner
 
 
@@ -418,6 +444,7 @@ class ParallaxModels:
 
     def __init__(self, model_dir: str | Path | None = None, device: str = "auto", quiet: bool = False, _require_scoring_version: bool = True):
         _explicit_model_dir = model_dir is not None
+        _require_structural_backend(device)
         self.model_dir = resolve_model_dir(model_dir, quiet=quiet)
         self.device = _resolve_device(device)
         self._encoder_type = _encoder_type(self.model_dir, self.device)
@@ -2490,7 +2517,7 @@ def _calc_bx_areas_for_pairs(
     if _nao[0] == "swapped_tblastn":
         return _nao[1].areas(pt_a, ha_a["t_offsets"], k0_v, h_v)
     t_nt_blk = _nao[4][int(blk_a.block_id)]
-    return compute_tblastx_areas_batch_numba(pq_a, pt_a, _nao[3], t_nt_blk, float(_nao[1]), int(_nao[2]), k0_v, h_v, bool(_nao[5]))
+    return compute_tblastx_areas(pq_a, pt_a, _nao[3], t_nt_blk, float(_nao[1]), int(_nao[2]), k0_v, h_v, bool(_nao[5]))
 
 
 def _is_swapped_nuc_override(nao) -> bool:

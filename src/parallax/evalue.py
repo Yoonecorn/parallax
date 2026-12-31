@@ -125,8 +125,16 @@ def _assembly_areas(query_lengths, strand_lengths, copies, total, k0, entropy):
     return result
 
 
+def _libm(fn, x: np.ndarray) -> np.ndarray:
+    """Apply one scalar libm function elementwise."""
+    return np.fromiter(map(fn, x.ravel().tolist()), dtype=np.float64, count=x.size).reshape(x.shape)
+
+
 def _smooth_eff_len_numpy(L: np.ndarray, mu_hsp: np.ndarray) -> np.ndarray:
-    """Bit-exact pure-NumPy mirror of `_smooth_eff_len` (zero numba, zero scipy)."""
+    """Array form of `_smooth_eff_len`, bit-identical to it.
+
+    Only libm's exp and erf are used: NumPy's dispatched exp may differ in the last bit.
+    """
     L_b, mu_b = np.broadcast_arrays(np.asarray(L, dtype=np.float64), np.asarray(mu_hsp, dtype=np.float64))
     sig = np.sqrt(np.maximum(1.0, mu_b))
     z = (L_b - mu_b) / sig
@@ -138,19 +146,19 @@ def _smooth_eff_len_numpy(L: np.ndarray, mu_hsp: np.ndarray) -> np.ndarray:
         Lm = L_b[mid]
         mm = mu_b[mid]
         sm = sig[mid]
-        phi = 0.3989422804014327 * np.exp(-0.5 * zm * zm)
-        erf_v = np.fromiter((math.erf(v) for v in (zm * 0.7071067811865475).tolist()), dtype=np.float64, count=zm.size)
+        phi = 0.3989422804014327 * _libm(math.exp, -0.5 * zm * zm)
+        erf_v = _libm(math.erf, zm * 0.7071067811865475)
         Phi = 0.5 * (1.0 + erf_v)
         out[mid] = (Lm - mm) * Phi + sm * phi + tail[mid]
     return np.where(mu_b <= 1e-6, np.maximum(1.0, L_b), out)
 
 
 def _assembly_areas_numpy(query_lengths, strand_lengths, copies, total, k0, entropy):
-    """Exact pure-NumPy fallback for `_assembly_areas` when Numba is unavailable."""
+    """`_assembly_areas` without a compiled kernel: same libm calls and same summation order."""
     q = np.maximum(1.0, np.asarray(query_lengths, dtype=np.float64))
     sl = np.asarray(strand_lengths, dtype=np.float64)
     cp = np.asarray(copies, dtype=np.float64)
-    mu = np.log(np.maximum(1.0, float(k0) * q * float(total))) / max(1e-6, float(entropy))
+    mu = _libm(math.log, np.maximum(1.0, float(k0) * q * float(total))) / max(1e-6, float(entropy))
     q_eff = _smooth_eff_len_numpy(q, mu)
     result = np.empty(len(q), dtype=np.float64)
     if len(sl) == 0:
@@ -160,7 +168,8 @@ def _assembly_areas_numpy(query_lengths, strand_lengths, copies, total, k0, entr
     for i0 in range(0, len(q), step):
         i1 = min(len(q), i0 + step)
         s_eff = _smooth_eff_len_numpy(sl[None, :], mu[i0:i1, None])
-        result[i0:i1] = 2.0 * q_eff[i0:i1] * (s_eff @ cp)
+        # cumsum adds strictly left to right; a BLAS product need not.
+        result[i0:i1] = 2.0 * q_eff[i0:i1] * np.cumsum(cp * s_eff, axis=1)[:, -1]
     return result
 
 
@@ -192,14 +201,9 @@ class TranslatedSubjectSpace:
             self._tables.clear()
         key = (k0, entropy)
         if key not in self._tables:
-            try:
-                self._tables[key] = _assembly_areas(
-                    self._lengths, self.strand_lengths, self.copies, self.total, k0, entropy,
-                )[self._inverse]
-            except ModuleNotFoundError:
-                self._tables[key] = _assembly_areas_numpy(
-                    self._lengths, self.strand_lengths, self.copies, self.total, k0, entropy,
-                )[self._inverse]
+            self._tables[key] = _assembly_areas_numpy(
+                self._lengths, self.strand_lengths, self.copies, self.total, k0, entropy,
+            )[self._inverse]
         return self._tables[key][target_ids]
 
 
@@ -343,6 +347,29 @@ def compute_tblastx_areas_batch_numba(
         raw_prod = max(1.0, K0 * (2.0 * lq_aa) * N_db)
         l_hsp = max(0.0, math.log(raw_prod) * inv_h)
         out[k] = (2.0 * _smooth_eff_len(lq_aa, l_hsp)) * n_fr * _smooth_eff_len(ls_aa, l_hsp)
+    return out
+
+
+def compute_tblastx_areas(
+    pair_q: np.ndarray, pair_t: np.ndarray, orig_q_nt_lens: np.ndarray, orig_t_nt_lens: np.ndarray,
+    n_subj_aa: float, n_subj_frames: int, K0: float, h_entropy: float, swapped_dir2: bool,
+) -> np.ndarray:
+    """`compute_tblastx_areas_batch_numba` bit for bit, without a compiled kernel."""
+    lengths = [np.maximum(1.0, np.asarray(x).astype(np.float64) / 3.0) for x in (orig_q_nt_lens, orig_t_nt_lens)]
+    rows = [np.asarray(pair_q) >> 1, np.asarray(pair_t)]
+    if swapped_dir2:
+        lengths.reverse()
+        rows.reverse()
+    lq_aa, ls_aa = lengths
+    N_db = max(1.0, float(n_subj_aa))
+    # Everything but the subject's own length is a property of the query record.
+    raw_prod = np.maximum(1.0, float(K0) * (2.0 * lq_aa) * N_db)
+    l_hsp = np.maximum(0.0, _libm(math.log, raw_prod) * (1.0 / max(1e-6, float(h_entropy))))
+    left = (2.0 * _smooth_eff_len_numpy(lq_aa, l_hsp)) * float(max(1, int(n_subj_frames)))
+    out = np.empty(len(rows[0]), dtype=np.float64)
+    for i in range(0, len(out), 16384):
+        q, t = (r[i:i + 16384] for r in rows)
+        out[i:i + 16384] = left[q] * _smooth_eff_len_numpy(ls_aa[t], l_hsp[q])
     return out
 
 

@@ -1,7 +1,8 @@
 """Exact contracts at the boundaries of the accelerated search."""
 import numpy as np
 import pytest
-import torch
+
+torch = pytest.importorskip("torch")
 
 from parallax import _host_arrays as host, _stream, dp, evalue, quantize
 

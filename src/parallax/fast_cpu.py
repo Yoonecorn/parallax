@@ -50,7 +50,6 @@ from ._outfmt import (
     iter_sequences_with_titles_strict,
     needs_alignment_cols,
     needs_title_cols,
-    open_text_in as _outfmt_open_text_in,
     open_text_out as _outfmt_open_text_out,
     parse_outfmt as _outfmt_parse_outfmt,
     populate_union_qcovs,
@@ -409,89 +408,16 @@ def _ptr(arr: np.ndarray | None) -> int:
     return int(arr.ctypes.data) if arr is not None and arr.size > 0 else 0
 
 
-def _open_text_in(path: str | Path):
-    return _outfmt_open_text_in(path)
-
-
 def _open_text_out(path: str | Path):
     return _outfmt_open_text_out(path)
-
-
-def _parse_header_name(header_body: str, rec_idx: int) -> str:
-    parts = header_body.strip().split()
-    return parts[0] if parts else f"seq_{rec_idx}"
 
 
 def iter_sequences_with_titles_fast(path: str | Path) -> Iterator[tuple[str, str, str]]:
     yield from iter_sequences_with_titles_strict(path)
 
 
-def iter_sequences_fast(path: str | Path, strict_format: bool = True) -> Iterator[tuple[str, str]]:
-    if strict_format:
-        yield from iter_sequences_strict(path)
-        return
-    yield from _iter_sequences_fast_legacy(path, strict_format=False)
-
-
-def _iter_sequences_fast_legacy(path: str | Path, strict_format: bool = False) -> Iterator[tuple[str, str]]:
-    f, close = _open_text_in(path)
-    rec_idx = 0
-    saw_nonempty = False
-    try:
-        name = None
-        buf: list[str] = []
-        while True:
-            line = f.readline()
-            if not line:
-                break
-            stripped = line.strip()
-            if not stripped:
-                continue
-            saw_nonempty = True
-            if name is None:
-                c0 = stripped[0]
-                if c0 == ">":
-                    name = _parse_header_name(stripped[1:], rec_idx)
-                    rec_idx += 1
-                    buf = []
-                elif c0 == "@":
-                    fq_name = _parse_header_name(stripped[1:], rec_idx)
-                    rec_idx += 1
-                    seq_parts: list[str] = []
-                    while True:
-                        s_ln = f.readline()
-                        if not s_ln:
-                            break
-                        s_st = s_ln.strip()
-                        if s_st.startswith("+"):
-                            break
-                        seq_parts.append(s_st)
-                    seq = "".join(seq_parts)
-                    q_need = len(seq)
-                    q_got = 0
-                    while q_got < q_need:
-                        q_ln = f.readline()
-                        if not q_ln:
-                            break
-                        q_got += len(q_ln.strip())
-                    yield fq_name, seq
-                elif strict_format:
-                    raise ValueError(f"Input {path} is not valid FASTA/FASTQ (unexpected line starting with {c0!r}).")
-            else:
-                if stripped[0] == ">":
-                    yield name, "".join(buf)
-                    name = _parse_header_name(stripped[1:], rec_idx)
-                    rec_idx += 1
-                    buf = []
-                else:
-                    buf.append(stripped)
-        if name is not None:
-            yield name, "".join(buf)
-        elif strict_format and saw_nonempty and rec_idx == 0:
-            raise ValueError(f"Input {path} contains no FASTA/FASTQ records.")
-    finally:
-        if close:
-            f.close()
+def iter_sequences_fast(path: str | Path) -> Iterator[tuple[str, str]]:
+    yield from iter_sequences_strict(path)
 
 
 def _iter_query_chunks(

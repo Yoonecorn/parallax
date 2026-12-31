@@ -5,7 +5,8 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
-import torch
+
+torch = pytest.importorskip("torch")
 
 from parallax import _relative, prefilter as pf, quantize
 from parallax.tables import BLOSUM62_NATS, MAT3DI_NATS
