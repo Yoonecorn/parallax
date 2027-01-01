@@ -2,6 +2,13 @@
 
 Archived historical per-version benchmark tables from earlier READMEs are preserved in [docs/BENCHMARK_HISTORY.md](docs/BENCHMARK_HISTORY.md).
 
+## [1.5.1] - 2026-12-31
+
+### Fast Translated Search on Long Sequences
+- **`tblastn --fast` and `tblastx --fast` no longer slow down with chromosome length after the first hit:** 1.5.0 realigned every 12 kb window of the chromosome for every further exon or gene copy, on one core. The search now covers only the windows that contain seed matches and the windows next to a hit, ranks them by an exact vectorized score, and realigns a window only when a new hit has covered part of it. Different query-subject pairs run in parallel, with the same output on any number of threads.
+- **Faster exact alignment kernel:** the traceback kernel behind each further exon is vectorized. Its results are identical to 1.5.0, cell for cell, on every CPU.
+- **What changes in results:** contigs up to 12 kb give the same alignments as 1.5.0. On longer sequences, an exon with no seed match anywhere in its window and no neighbouring hit is no longer found (3 of 729 planted exons in a `tblastn` divergence test and 4 of 715 with a long `tblastx` query; 1.4.5 found 179 in both), and fewer chance hits appear at loose cutoffs such as `-e 10`.
+
 ## [1.5.0] - 2026-12-30
 
 ### Full-Span Cross-Tile Chaining, Intron-Aware Spliced `blastx` & Lossless Superfamily Prefiltering (`ABI 27` / `ARRAYS ABI 13`)

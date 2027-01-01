@@ -1720,3 +1720,265 @@ def test_r5_max_hsps1_spliced_and_cross_tile_chaining_symmetry(tmp_path):
     cov4a = (abs(int(r4a[0][7]) - int(r4a[0][6])) + 1) / float(len(cdna))
     cov4b = (abs(int(r4b[0][9]) - int(r4b[0][8])) + 1) / float(len(cdna))
     assert cov4a >= 0.98 and cov4b >= 0.98, f"fast_tblastx(max_hsps=1) 10-kb role-swap asymmetric: cov_a={cov4a:.3f} cov_b={cov4b:.3f}"
+
+
+class _CountingLib:
+    """The native library, counting full masked alignments (the only per-window O(Lq * Lt) traceback)."""
+
+    def __init__(self, lib):
+        self._lib, self._calls = lib, []
+
+    @property
+    def masked_calls(self):
+        return len(self._calls)
+
+    def __getattr__(self, name):
+        return getattr(self._lib, name)
+
+    def fast_cpu_sw_b62_masked_hsp_one(self, *args):
+        self._calls.append(1)  # atomic: alignments run on several threads
+        return self._lib.fast_cpu_sw_b62_masked_hsp_one(*args)
+
+
+def _megabase_two_paralog_chromosome(rng):
+    """1 Mb with a 3-exon gene (6 kb introns, so exons sit in different windows) and an intronless paralog
+    on the other strand 450 kb away. Returns (protein, coding DNA, chromosome, exon intervals, paralog interval)."""
+    aa20 = np.array(list(tables.AA_ALPHABET[:20]))
+    p_bg = tables.AA_BG_PROBS.astype(np.float64)
+    prot = "".join(rng.choice(aa20, size=300, p=p_bg / p_bg.sum()))
+    copy = _mutate_aa(prot, 0.08, rng)
+    left, gene, exons = 300_000, "", []
+    for k in range(3):
+        exons.append((left + len(gene) + 1, left + len(gene) + 300))
+        gene += _back_translate_aa(copy[100 * k : 100 * (k + 1)], rng)
+        if k < 2:
+            gene += _random_intron_gt_ag(6000, rng)
+    paralog = _back_translate_aa(_mutate_aa(prot, 0.15, rng), rng)[::-1].translate(str.maketrans("ACGT", "TGCA"))
+    chrom = _random_noncoding_dna(left, rng) + gene + _random_noncoding_dna(450_000, rng)
+    par = (len(chrom) + 1, len(chrom) + len(paralog))
+    chrom += paralog
+    chrom += _random_noncoding_dna(1_000_000 - len(chrom), rng)
+    return prot, _back_translate_aa(prot, rng), chrom, exons, par
+
+
+def test_v151_fast_tblastn_and_tblastx_megabase_o1_secondary_windows(tmp_path, monkeypatch):
+    """The search for further HSPs must follow the hits, not the length of the chromosome: a 1 Mb
+    chromosome (111 windows, 222 strand windows) yields every exon and both paralogs from a handful of
+    masked alignments. v1.5.0 aligned every window again for every HSP."""
+    prot, cdna, chrom, exons, par = _megabase_two_paralog_chromosome(np.random.default_rng(20261231))
+    paths = {}
+    for name, seq in (("p.faa", prot), ("cdna.fna", cdna), ("chr.fna", chrom)):
+        paths[name] = tmp_path / name
+        paths[name].write_text(f">{name.split('.')[0]}\n{seq}\n")
+    lib = _CountingLib(fast_cpu._load_seqcpu_lib())
+    monkeypatch.setattr(fast_cpu, "_SEQCPU_LIB", lib)
+
+    runs = (
+        ("tblastn", fast_cpu.fast_tblastn, "p.faa", "chr.fna", (6, 7), (8, 9), 300),
+        ("tblastx, chromosome as query", fast_cpu.fast_tblastx, "chr.fna", "cdna.fna", (8, 9), (6, 7), 900),
+        ("tblastx, chromosome as subject", fast_cpu.fast_tblastx, "cdna.fna", "chr.fna", (6, 7), (8, 9), 900),
+    )
+    for label, search, query, subject, gene_cols, chr_cols, gene_len in runs:
+        lib._calls.clear()
+        out = tmp_path / "out.tsv"
+        search(paths[query], paths[subject], out_tsv=out, evalue=1e-3, quiet=True)
+        rows = [ln.split("\t") for ln in out.read_text().splitlines() if ln]
+        spans = [sorted(int(r[c]) for c in chr_cols) for r in rows]
+        gene_rows = [r for r, (lo, hi) in zip(rows, spans) if lo < exons[-1][1] and hi > exons[0][0]]
+        par_rows = [r for r, (lo, hi) in zip(rows, spans) if lo < par[1] and hi > par[0]]
+        assert len(gene_rows) == len(par_rows) == 1 and len(rows) == 2, f"{label}: {rows}"
+        for r in (gene_rows[0], par_rows[0]):
+            covered = abs(int(r[gene_cols[1]]) - int(r[gene_cols[0]])) + 1
+            assert covered >= 0.97 * gene_len, f"{label}: only {covered}/{gene_len} of the gene: {r}"
+        lo, hi = sorted(int(gene_rows[0][c]) for c in chr_cols)
+        assert lo <= exons[0][0] + 15 and hi >= exons[-1][1] - 15, f"{label}: exon lost: {lo}..{hi} vs {exons}"
+        assert 1 <= lib.masked_calls <= 25, f"{label}: {lib.masked_calls} masked alignments on a 1 Mb chromosome"
+
+
+def test_v151_secondary_search_reaches_unnominated_tile_next_to_a_hit(tmp_path, monkeypatch):
+    """An exon whose own window was never nominated is still found when that window touches a hit."""
+    prot, _, chrom, exons, _ = _megabase_two_paralog_chromosome(np.random.default_rng(20261231))
+    contig = chrom[290_000:330_000]
+    p_fa, c_fa, out = tmp_path / "p.faa", tmp_path / "c.fna", tmp_path / "o.tsv"
+    p_fa.write_text(f">p\n{prot}\n")
+    c_fa.write_text(f">c\n{contig}\n")
+    nominate = fast_cpu._nominate
+
+    def only_first_exon(query, *args, **kwargs):
+        rows = nominate(query, *args, **kwargs)
+        keep = query.strand_wend[rows[0]] < exons[1][0] - 290_000 + 6000
+        keep &= query.strand_wstart[rows[0]] < exons[0][1] - 290_000
+        assert keep.any() and not keep.all()
+        return tuple(col[keep] for col in rows)
+
+    monkeypatch.setattr(fast_cpu, "_nominate", only_first_exon)
+    fast_cpu.fast_tblastn(p_fa, c_fa, out_tsv=out, evalue=1e-3, quiet=True)
+    rows = [ln.split("\t") for ln in out.read_text().splitlines() if ln]
+    assert len(rows) == 1 and int(rows[0][7]) - int(rows[0][6]) + 1 >= 291, rows
+
+
+def test_v151_unmasked_score_bounds_every_masked_score():
+    """The parallel score-only pass must equal the unmasked traceback score, and masks may only lower it:
+    this is what makes skipping a window with a smaller bound lossless."""
+    lib, rng = fast_cpu._load_seqcpu_lib(), np.random.default_rng(151)
+    dp_tables = tuple(np.ascontiguousarray(x, dtype=np.float64) for x in (
+        fast_cpu.BLOSUM62_NATS, fast_cpu.AA_BG_PROBS, fast_cpu._LAM_GRID_EVO))
+    for trial in range(24):
+        stride = 3 if trial % 2 else 1
+        t_aa = rng.integers(0, 20, size=int(rng.integers(20, 260)), dtype=np.uint8)
+        q_aa = rng.integers(0, 22, size=int(rng.integers(60, 1500)), dtype=np.uint8)
+        at, n = int(rng.integers(0, len(q_aa) // 3)), min(len(t_aa), len(q_aa) // (3 * stride))
+        q_aa[at : at + n * stride : stride] = t_aa[:n]  # a planted match next to random letters
+        ends = (np.array([0, len(q_aa)], np.int64), np.array([0, len(t_aa)], np.int64))
+        zero, size, bound = np.zeros(1, np.int32), np.array([len(q_aa)], np.int32), np.empty(1, np.float32)
+        ptr = fast_cpu._ptr
+        lib.fast_cpu_sw_b62_batch(
+            1, ptr(zero), ptr(zero), ptr(zero), ptr(size), ptr(ends[0]), ptr(q_aa), stride, ptr(ends[1]), ptr(t_aa), 0,
+            fast_cpu.FAST_GO, fast_cpu.FAST_GE, fast_cpu.FAST_FS, fast_cpu.FAST_STOP_PEN, 0, ptr(bound))
+        bound_i = int(np.rint(bound[0] / fast_cpu.HALFBIT_TO_NAT))
+        boxes, last = [], None
+        for _ in range(4):
+            hit = fast_cpu._masked_hsp(lib, q_aa, t_aa, stride, boxes, False, dp_tables)
+            if hit is None:
+                break
+            assert hit[0] == bound_i if last is None else hit[0] <= last, (trial, boxes, hit[0], last, bound_i)
+            last = hit[0]
+            boxes.append((int(hit[1][0]), int(hit[1][1]), int(hit[1][2]), int(hit[1][3])))
+
+
+def test_v151_many_genes_vs_many_regions_follow_the_exons_on_any_thread_count(tmp_path, monkeypatch):
+    """117 proteins against their 117 gene regions of 20 to 95 kb (up to 11 windows each) in one file. Every
+    exon of every gene comes back from about one masked alignment per exon, identically on 1 and 4 threads."""
+    rng = np.random.default_rng(117)
+    aa20 = np.array(list(tables.AA_ALPHABET[:20]))
+    p_bg = tables.AA_BG_PROBS.astype(np.float64)
+    prots, regions, spans = [], [], []
+    for g in range(117):
+        prot = "".join(rng.choice(aa20, size=180, p=p_bg / p_bg.sum()))
+        size = 95_000 if g == 0 else int(rng.integers(20_000, 40_000))
+        gap = (size - 540) // 4
+        copy, seq = _mutate_aa(prot, 0.08, rng), _random_noncoding_dna(gap, rng)
+        for k in range(3):
+            seq += _back_translate_aa(copy[60 * k : 60 * (k + 1)], rng)
+            seq += _random_intron_gt_ag(gap, rng) if k < 2 else _random_noncoding_dna(gap, rng)
+        spans.append((gap + 1, 3 * gap + 540))
+        prots.append(f">g{g}\n{prot}\n")
+        regions.append(f">g{g}\n{seq}\n")
+    p_fa, r_fa = tmp_path / "p.faa", tmp_path / "r.fna"
+    p_fa.write_text("".join(prots))
+    r_fa.write_text("".join(regions))
+    lib = _CountingLib(fast_cpu._load_seqcpu_lib())
+    monkeypatch.setattr(fast_cpu, "_SEQCPU_LIB", lib)
+    threads = int(lib.fast_cpu_get_max_threads())
+    texts = []
+    try:
+        for n in (1, 4):
+            lib._calls.clear()
+            out = tmp_path / f"o{n}.tsv"
+            fast_cpu.fast_tblastn(p_fa, r_fa, out_tsv=out, evalue=1e-3, quiet=True, threads=n)
+            texts.append(out.read_bytes())
+            assert lib.masked_calls <= 2 * 3 * 117, f"{lib.masked_calls} masked alignments for 351 exons on {n} threads"
+    finally:
+        fast_cpu.set_fast_cpu_threads(threads)
+    assert texts[0] == texts[1]
+    covered: dict[str, set[int]] = {}
+    for ln in texts[0].decode().splitlines():
+        r = ln.split("\t")
+        g = int(r[0][1:])
+        lo, hi = sorted((int(r[8]), int(r[9])))
+        if r[0] == r[1] and lo >= spans[g][0] - 60 and hi <= spans[g][1] + 60:
+            covered.setdefault(r[0], set()).update(range(int(r[6]), int(r[7]) + 1))
+    lost = {f"g{g}": len(covered.get(f"g{g}", ())) for g in range(117) if len(covered.get(f"g{g}", ())) < 0.95 * 180}
+    assert not lost, f"genes with missing exons (residues covered of 180): {lost}"
+
+
+def _reference_masked_hsp(q, t, stride, boxes, go, ge, fs, stop_pen):
+    """Textbook cell-by-cell frameshift Gotoh with masked boxes: the ten summary fields, or None."""
+    b62 = np.rint(tables.BLOSUM62_NATS / fast_cpu.HALFBIT_TO_NAT).astype(int)
+    nq, nt, low = len(q), len(t), -(10 ** 8)
+    H, F, code = np.zeros((nq, nt), int), np.full((nq, nt), low), np.zeros((nq, nt), int)
+    best, end = 0, None
+    for i in range(nq):
+        e, e_ext = low, 0
+        for j in range(nt):
+            if any(a <= i <= b and c <= j <= d for a, b, c, d in boxes):
+                e, e_ext = low, 0
+                continue
+            sub = int(b62[q[i], t[j]]) if q[i] < 20 and t[j] < 20 else (stop_pen if 20 in (q[i], t[j]) else -1)
+            left = lambda back: int(H[i - back, j - 1]) if i >= back and j else 0
+            diag, kind = left(stride) + sub, 1
+            if stride == 3:
+                for back, k in ((2, 2), (4, 3)):
+                    if i >= back and left(back) + sub - fs > diag:
+                        diag, kind = left(back) + sub - fs, k
+            f_ext = 0
+            if i >= stride:
+                fresh, longer = int(H[i - stride, j]) - go, int(F[i - stride, j]) - ge
+                F[i, j], f_ext = max(fresh, longer), int(longer > fresh)
+            h, c = 0, 0
+            for value, k in ((diag, kind), (e, 4), (int(F[i, j]), 5)):
+                if value > h:
+                    h, c = value, k
+            H[i, j], code[i, j] = h, c | e_ext << 3 | f_ext << 4
+            if h > best:
+                best, end = h, (i, j)
+            e, e_ext = max(h - go, e - ge), int(e - ge > h - go)
+    if end is None:
+        return None
+    i, j = end
+    first, n, same, gaps, shifts, mode = end, 0, 0, 0, 0, 0
+    while i >= 0 and j >= 0:
+        c = int(code[i, j])
+        if mode == 0:
+            if c & 7 == 0:
+                break
+            if c & 7 > 3:
+                gaps, mode = gaps + 1, (c & 7) - 3
+                continue
+            first, n, same = (i, j), n + 1, same + int(q[i] == t[j] < 20)
+            shifts += c & 7 != 1
+            i, j = i - {1: stride, 2: 2, 3: 4}[c & 7], j - 1
+        elif mode == 1:
+            first, n, j, mode = (i, j), n + 1, j - 1, c >> 3 & 1
+        else:
+            first, n, i, mode = (i, j), n + 1, i - stride, 2 * (c >> 4 & 1)
+    return [first[0], end[0], first[1], end[1], n, same, None, gaps, shifts, best]
+
+
+@pytest.mark.parametrize("scalar", [0, 1])
+def test_v151_vectorized_masked_kernel_matches_cell_by_cell_reference(scalar):
+    lib, rng = fast_cpu._load_seqcpu_lib(), np.random.default_rng(1510 + scalar)
+    dp_tables = tuple(np.ascontiguousarray(x, dtype=np.float64) for x in (
+        fast_cpu.BLOSUM62_NATS, fast_cpu.AA_BG_PROBS, fast_cpu._LAM_GRID_EVO))
+    penalties = (fast_cpu.FAST_GO, fast_cpu.FAST_GE, fast_cpu.FAST_FS, fast_cpu.FAST_STOP_PEN)
+    seen = {"frameshift": 0, "gap": 0, "masked": 0}
+    lib.fast_cpu_set_force_scalar(scalar)
+    try:
+        for trial in range(60):
+            stride = 3 if trial % 3 else 1
+            t = rng.integers(0, 22, size=int(rng.integers(1, 40)), dtype=np.uint8)
+            q = rng.integers(0, 22, size=int(rng.integers(stride, 50 * stride)), dtype=np.uint8)
+            pos = int(rng.integers(0, max(1, len(q) // 3)))
+            for a in t:  # a diverged copy of the target with frameshifts and gaps
+                if pos >= len(q):
+                    break
+                q[pos] = a
+                pos += int(rng.choice([stride, 2 * stride, 2, 4] if stride == 3 else [1, 2], p=[.9, .02, .04, .04] if stride == 3 else [.95, .05]))
+            boxes = []
+            for _ in range(4):
+                want = _reference_masked_hsp(q, t, stride, boxes, *penalties)
+                got = fast_cpu._masked_hsp(lib, q, t, stride, boxes, False, dp_tables)
+                if want is None:
+                    assert got is None
+                    break
+                fields = [int(x) for x in got[1]]
+                assert fields[:6] + fields[7:] == want[:6] + want[7:], (trial, stride, boxes)
+                seen["frameshift"] += fields[8] > 0
+                seen["gap"] += fields[7] > 0
+                seen["masked"] += bool(boxes)
+                # Mask only the middle of the hit, so later paths must bend around the box.
+                third = (fields[1] - fields[0]) // 3
+                boxes.append((fields[0] + third, fields[1] - third, fields[2], fields[3]))
+    finally:
+        lib.fast_cpu_set_force_scalar(0)
+    assert min(seen.values()) >= 10, seen

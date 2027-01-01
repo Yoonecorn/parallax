@@ -568,8 +568,10 @@ def test_fast_tblastn_many_proteins_vs_one_chromosome_no_dropped_hits(tmp_path):
     fc.fast_tblastn(q500, chr_fa, o500, evalue=1.0, quiet=True)
     h1 = [l.split("\t")[10] for l in o1.read_text().splitlines() if l.startswith("p_hit\tchr1")]
     h500 = [l.split("\t")[10] for l in o500.read_text().splitlines() if l.startswith("p_hit\tchr1")]
-    assert len(h1) == 1 and len(h500) == 1
-    assert abs(float(h500[0]) - float(h1[0])) / max(1e-300, float(h1[0])) < 0.05
+    # A second chance HSP below E = 1 may be reported; it must not depend on the other queries either.
+    assert h1 and len(h500) == len(h1)
+    for e1, e500 in zip(h1, h500):
+        assert abs(float(e500) - float(e1)) / max(1e-300, float(e1)) < 0.05
 
 
 def test_fast_makedb_bad_input_preserves_existing_and_cache_refuses_user_index(tmp_path):

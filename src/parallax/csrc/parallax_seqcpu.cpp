@@ -4707,6 +4707,69 @@ extern "C" int32_t fast_cpu_trace_banded_strings_one(
     return alen;
 }
 
+// One row of the masked frameshift aligner over the unmasked columns [a, b), split into loops without a
+// carried dependency (compilers vectorize them) and the horizontal-gap recurrence. Rows are padded by one
+// zero column on the left. Same maxima and tie order as the cell-by-cell recurrence:
+// codon step > 2-nt > 4-nt step; stop at 0 > diagonal > E > F.
+struct MaskedRow {
+    const i32 *h3, *h2, *h4, *f3;  // H and F of the rows this one extends
+    const i32* sub;                // substitution scores of this row's residue
+    i32 *h, *f, *e, *top;          // outputs and per-row scratch
+    u8* trace;
+    i32 go, ge, fs, neg;
+};
+static inline __attribute__((always_inline)) i32 masked_row_impl(const MaskedRow& r, int a, int b) {
+    const i32 *__restrict h3 = r.h3, *__restrict h2 = r.h2, *__restrict h4 = r.h4, *__restrict f3 = r.f3, *__restrict sub = r.sub;
+    i32 *__restrict h = r.h, *__restrict f = r.f, *__restrict e = r.e, *__restrict top = r.top;
+    const i32 go = r.go, ge = r.ge, fs = r.fs;
+    for (int j = a; j < b; ++j) {
+        const i32 d3 = h3[j - 1], d2 = h2[j - 1] - fs, d4 = h4[j - 1] - fs;
+        const i32 m = d2 > d3 ? d2 : d3;
+        const i32 d = (d4 > m ? d4 : m) + sub[j];
+        const i32 fo = h3[j] - go, fe = f3[j] - ge;
+        top[j] = d > 0 ? d : 0;
+        f[j] = fe > fo ? fe : fo;
+    }
+    // e[j] = max over k < j of max(top, f)[k] - go - ge * (j - 1 - k): a running maximum once each
+    // column is shifted by ge * j. Opening from a cell that itself ends in E never wins (go >= ge).
+    const i32 shift = go - ge;
+    for (int j = a; j < b; ++j) e[j] = (top[j] > f[j] ? top[j] : f[j]) - shift + ge * (j - a);
+    i32 run = r.neg;
+    for (int j = a; j < b; ++j) {
+        const i32 x = e[j];
+        e[j] = run;
+        run = x > run ? x : run;
+    }
+    for (int j = a; j < b; ++j) e[j] -= ge * (j - a);
+    i32 best = 0;
+    for (int j = a; j < b; ++j) {
+        const i32 x = top[j] > e[j] ? top[j] : e[j];
+        const i32 v = f[j] > x ? f[j] : x;
+        h[j] = v;
+        best = v > best ? v : best;
+    }
+    if (r.trace) {
+        u8* __restrict out = r.trace;
+        for (int j = a; j < b; ++j) {
+            const i32 d3 = h3[j - 1], d2 = h2[j - 1] - fs, d4 = h4[j - 1] - fs;
+            const i32 x = top[j] > e[j] ? top[j] : e[j];
+            i32 c = d4 > (d2 > d3 ? d2 : d3) ? 3 : (d2 > d3 ? 2 : 1);
+            c = top[j] > 0 ? c : 0;
+            c = e[j] > top[j] ? 4 : c;
+            c = f[j] > x ? 5 : c;
+            const i32 ee = (e[j - 1] - ge > h[j - 1] - go) ? 8 : 0;
+            const i32 fe = (f3[j] - ge > h3[j] - go) ? 16 : 0;
+            out[j] = (u8)(c | ee | fe);
+        }
+        out[a] &= (u8)~8u;
+    }
+    return best;
+}
+#if defined(PARALLAX_X86_RUNTIME_AVX2)
+__attribute__((target("avx2"))) static i32 masked_row_avx2(const MaskedRow& r, int a, int b) { return masked_row_impl(r, a, b); }
+#endif
+static i32 masked_row_base(const MaskedRow& r, int a, int b) { return masked_row_impl(r, a, b); }
+
 // =============================================================================
 // Griewank-checkpointed Waterman-Eggert box-masked Gotoh (+ frameshift) HSP
 // extractor with exact alignment strings, step opcodes, and exact U-stat MGF.
@@ -4735,8 +4798,10 @@ extern "C" int32_t fast_cpu_sw_b62_masked_hsp_one(
     };
     const int step = (int)q_stride;
     const i32 NEG = -100000000;
+    // Column 0 of every row is a permanent zero, so a row reads its left neighbour without a branch.
     const size_t stride = (size_t)Lt;
-    const size_t ring_words = 10 * stride;
+    const size_t row_words = stride + 1;
+    const size_t ring_words = 10 * row_words;
     const bool use_mask = (n_masks > 0 && mask_q0 && mask_q1 && mask_t0 && mask_t1);
 
     constexpr int TB_STRIP = 128;
@@ -4745,7 +4810,7 @@ extern "C" int32_t fast_cpu_sw_b62_masked_hsp_one(
     const int strip_rows = single ? (int)Lq : TB_STRIP;
 
     std::vector<i32> ring(ring_words, 0);
-    std::fill(ring.begin() + 5 * stride, ring.end(), NEG);
+    std::fill(ring.begin() + 5 * row_words, ring.end(), NEG);
 
     std::vector<u8> bt_strip((size_t)strip_rows * stride, 0);
     std::vector<i32> outer_ckpt, inner_ckpt;
@@ -4754,103 +4819,72 @@ extern "C" int32_t fast_cpu_sw_b62_masked_hsp_one(
         outer_ckpt.resize(n_outer * ring_words);
     }
 
+    // Scores of residues 0..19, stop (20) and unknown (21) against every target column.
+    std::vector<i32> profile(22 * row_words, 0);
+    for (int a = 0; a < 22; ++a)
+        for (int j = 0; j < (int)Lt; ++j)
+            profile[(size_t)a * row_words + 1 + (size_t)j] = (a < 20 && t[j] < 20) ? (i32)B62_I8[a][t[j]] : ((a == 20 || t[j] == 20) ? stop_pen : -1);
+    // Rows before the first one: nothing to extend, and a gap cannot beat a fresh start.
+    const std::vector<i32> no_h(row_words, 0), no_f(row_words, NEG);
+    std::vector<i32> e_row(row_words, NEG), top_row(row_words, 0);
+    std::vector<std::pair<int, int>> covered;
+#if defined(PARALLAX_X86_RUNTIME_AVX2)
+    const auto fill_row = cpu_supports_avx2_runtime() ? masked_row_avx2 : masked_row_base;
+#else
+    const auto fill_row = masked_row_base;
+#endif
+
     auto run_range = [&](int i_begin, int i_end, int cur_lt, u8* bt_out,
                          int ck_stride, i32* ck_buf,
                          i32* best_io, int* bi_io, int* bj_io) {
-        i32* H_ring = ring.data();
-        i32* F_ring = ring.data() + 5 * stride;
+        i32* const H = ring.data();
+        i32* const F = ring.data() + 5 * row_words;
         i32 best = best_io ? *best_io : 0;
         int bi = bi_io ? *bi_io : 0;
         int bj = bj_io ? *bj_io : 0;
-        i32 row_mt0[32], row_mt1[32];
 
         for (int i = i_begin; i < i_end; ++i) {
             if (ck_stride > 0 && ck_buf != nullptr && ((i - i_begin) % ck_stride) == 0) {
                 const size_t slot = (size_t)((i - i_begin) / ck_stride);
                 std::memcpy(ck_buf + slot * ring_words, ring.data(), ring_words * sizeof(i32));
             }
-            int n_rm = 0;
+            covered.clear();
             if (use_mask) {
-                for (int mm = 0; mm < n_masks; ++mm) {
-                    if (i >= mask_q0[mm] && i <= mask_q1[mm]) {
-                        if (n_rm < 32) { row_mt0[n_rm] = mask_t0[mm]; row_mt1[n_rm] = mask_t1[mm]; }
-                        ++n_rm;
-                    }
-                }
-            }
-            auto is_masked = [&](int j) -> bool {
-                if (n_rm == 0) return false;
-                if (n_rm <= 32) {
-                    for (int rm = 0; rm < n_rm; ++rm)
-                        if (j >= row_mt0[rm] && j <= row_mt1[rm]) return true;
-                    return false;
-                }
                 for (int mm = 0; mm < n_masks; ++mm)
-                    if (i >= mask_q0[mm] && i <= mask_q1[mm] && j >= mask_t0[mm] && j <= mask_t1[mm]) return true;
-                return false;
+                    if (i >= mask_q0[mm] && i <= mask_q1[mm] && mask_t0[mm] <= mask_t1[mm])
+                        covered.emplace_back(std::max(0, (int)mask_t0[mm]), std::min(cur_lt - 1, (int)mask_t1[mm]));
+                std::sort(covered.begin(), covered.end());
+            }
+            const auto row = [&](i32* base, int back) { return base + (size_t)((i - back) % 5) * row_words + 1; };
+            const bool nt = (step == 3);
+            MaskedRow r{
+                i >= step ? row(H, step) : no_h.data() + 1,
+                nt && i >= 2 ? row(H, 2) : no_h.data() + 1,
+                nt && i >= 4 ? row(H, 4) : no_h.data() + 1,
+                i >= step ? row(F, step) : no_f.data() + 1,
+                profile.data() + (size_t)std::min<int>(q[i], 21) * row_words + 1,
+                row(H, 0), row(F, 0), e_row.data() + 1, top_row.data() + 1,
+                bt_out ? bt_out + (size_t)(i - i_begin) * stride : nullptr,
+                go, ge, fs, NEG,
             };
-
-            const int cur_s = i % 5;
-            i32* Hc = H_ring + (size_t)cur_s * stride;
-            i32* Fc = F_ring + (size_t)cur_s * stride;
-            const bool has_step = (i >= step);
-            const bool has_m2 = (step == 3 && i >= 2);
-            const bool has_m4 = (step == 3 && i >= 4);
-            const i32* Hm_step = has_step ? (H_ring + (size_t)((i - step) % 5) * stride) : nullptr;
-            const i32* Fm_step = has_step ? (F_ring + (size_t)((i - step) % 5) * stride) : nullptr;
-            const i32* Hm2 = has_m2 ? (H_ring + (size_t)((i - 2) % 5) * stride) : nullptr;
-            const i32* Hm4 = has_m4 ? (H_ring + (size_t)((i - 4) % 5) * stride) : nullptr;
-            u8* trow = bt_out ? (bt_out + (size_t)(i - i_begin) * stride) : nullptr;
-
-            const u8 qa = q[i];
-            const int8_t* brow = (qa < 20) ? B62_I8[qa] : nullptr;
-            const bool q_stop = (qa == 20);
-
-            i32 E = NEG; u8 e_ext = 0;
-            i32 prev_h_step = 0, prev_h2 = 0, prev_h4 = 0;
-
-            for (int j = 0; j < cur_lt; ++j) {
-                const i32 next_h_step = Hm_step ? Hm_step[j] : 0;
-                const i32 next_h2 = Hm2 ? Hm2[j] : 0;
-                const i32 next_h4 = Hm4 ? Hm4[j] : 0;
-
-                if (n_rm > 0 && is_masked(j)) {
-                    Hc[j] = 0;
-                    Fc[j] = NEG;
-                    if (trow) trow[j] = 0;
-                    E = NEG; e_ext = 0;
-                    prev_h_step = next_h_step;
-                    prev_h2 = next_h2;
-                    prev_h4 = next_h4;
-                    continue;
+            // Fill the open columns between the masked intervals; masked cells restart at zero.
+            i32 top = 0;
+            int from = 0;
+            for (size_t k = 0; k <= covered.size(); ++k) {
+                const int to = k < covered.size() ? std::min(covered[k].first, cur_lt) : cur_lt;
+                if (to > from) top = std::max(top, fill_row(r, from, to));
+                if (k == covered.size()) break;
+                for (int j = std::max(from, to); j <= covered[k].second; ++j) {
+                    r.h[j] = 0;
+                    r.f[j] = NEG;
+                    if (r.trace) r.trace[j] = 0;
                 }
-
-                const u8 ta = t[j];
-                const int sub = (brow && ta < 20) ? (int)brow[ta] : ((q_stop || ta == 20) ? stop_pen : -1);
-                i32 diag = prev_h_step + sub; u8 d_code = 1;
-                if (Hm2) { i32 d2 = prev_h2 + sub - fs; if (d2 > diag) { diag = d2; d_code = 2; } }
-                if (Hm4) { i32 d4 = prev_h4 + sub - fs; if (d4 > diag) { diag = d4; d_code = 3; } }
-
-                i32 f_val = NEG; u8 f_ext = 0;
-                if (Hm_step) {
-                    i32 fo = next_h_step - go, fe = Fm_step[j] - ge;
-                    if (fe > fo) { f_val = fe; f_ext = 1; } else { f_val = fo; f_ext = 0; }
-                }
-                Fc[j] = f_val;
-
-                i32 h = 0; u8 h_code = 0;
-                if (diag > h) { h = diag; h_code = d_code; }
-                if (E > h) { h = E; h_code = 4; }
-                if (f_val > h) { h = f_val; h_code = 5; }
-                Hc[j] = h;
-                if (trow) trow[j] = (u8)(h_code | (e_ext << 3) | (f_ext << 4));
-                if (best_io && h > best) { best = h; bi = i; bj = j; }
-
-                i32 eo = h - go, ee = E - ge;
-                if (ee > eo) { E = ee; e_ext = 1; } else { E = eo; e_ext = 0; }
-                prev_h_step = next_h_step;
-                prev_h2 = next_h2;
-                prev_h4 = next_h4;
+                from = std::max(from, covered[k].second + 1);
+            }
+            if (best_io && top > best) {
+                best = top;
+                bi = i;
+                bj = (int)(std::find(r.h, r.h + cur_lt, top) - r.h);
             }
         }
         if (best_io) { *best_io = best; *bi_io = bi; *bj_io = bj; }

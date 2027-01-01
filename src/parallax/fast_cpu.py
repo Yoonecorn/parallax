@@ -16,6 +16,7 @@ from __future__ import annotations
 import ctypes
 import gzip
 import hashlib
+import heapq
 import json
 import math
 import mmap
@@ -26,6 +27,7 @@ import struct
 import sys
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 from pathlib import Path
 from typing import Iterator, NamedTuple
@@ -2021,6 +2023,70 @@ def _trace_banded_aln_one(lib, q_slice: np.ndarray, t_slice: np.ndarray, q_strid
     return q_buf[:alen].tobytes().decode("ascii"), t_buf[:alen].tobytes().decode("ascii"), op_buf[:alen].copy()
 
 
+def _secondary_boxes(masks, is_rc, ws, we, Lq, Lt, q_stride, chain_exons_only):
+    """Boxes that already-reported HSPs occupy in one strand window, or None if nothing is left to find.
+
+    ``masks`` holds ``(is_rc, genomic_lo, genomic_hi, target_lo, target_hi)``. A box is
+    ``(q_lo, q_hi, t_lo, t_hi)``, inclusive, in window coordinates. Boxes only accumulate, so an
+    unchanged box count means that an earlier alignment of this window is still exact.
+    """
+    if chain_exons_only:
+        # Single-locus (max_hsps == 1) exon extension: done once the target protein is covered.
+        cur_hi, uncovered = -1, 0
+        for lo, hi in sorted((max(0, m[3]), min(Lt - 1, m[4])) for m in masks):
+            uncovered = max(uncovered, lo - cur_hi - 1)
+            cur_hi = max(cur_hi, hi)
+        if max(uncovered, Lt - 1 - cur_hi) < 6:
+            return None
+    boxes = []
+    for m_rc, g_lo, g_hi, t_lo, t_hi in masks:
+        if m_rc != is_rc:
+            continue
+        lo, hi = (we - 3 - g_hi, we - 1 - g_lo) if (q_stride == 3 and is_rc) else (g_lo - ws, g_hi - ws)
+        t_lo, t_hi = max(0, t_lo), min(Lt - 1, t_hi)
+        if hi < 0 or lo >= Lq:
+            if chain_exons_only:
+                # The interval is explained by another window: only collinear exons that are
+                # still missing (not redundant paralogs) may be extracted here.
+                boxes.append((0, Lq - 1, t_lo, t_hi))
+            continue
+        # One box that leaves < 6 codons of the window and < 6 residues of the target leaves
+        # nothing to find. Tandem repeats, paralogs and swapped domains always leave more.
+        if not chain_exons_only and max(lo, Lq - 1 - hi) < 6 * q_stride and max(t_lo, Lt - 1 - t_hi) < 6:
+            return None
+        boxes.append((max(0, lo), min(Lq - 1, hi), t_lo, t_hi))
+    return boxes
+
+
+def _masked_hsp(lib, q_sl, t_sl, q_stride, boxes, want_aln, tables):
+    """Best local alignment of one strand window outside ``boxes``: (score, tb10, mgf, tau, strings)."""
+    Lq, Lt = len(q_sl), len(t_sl)
+    b62_64, bg_64, lam_grid = tables
+    cols = np.asarray(boxes, dtype=np.int32).reshape(-1, 4).T.copy()
+    tb10 = np.zeros(10, dtype=np.int32)
+    mgf, tau = np.ones(1, dtype=np.float32), np.ones(1, dtype=np.float64)
+    cap = max(32, (Lq // q_stride) + Lt + 16) if want_aln else 0
+    while True:
+        q_buf, t_buf, op_buf = (np.empty(cap, dtype=np.uint8) if cap else None for _ in range(3))
+        alen = int(lib.fast_cpu_sw_b62_masked_hsp_one(
+            _ptr(q_sl), Lq, int(q_stride), _ptr(t_sl), Lt,
+            FAST_GO, FAST_GE, FAST_FS, FAST_STOP_PEN,
+            len(boxes), *map(_ptr, cols),
+            _ptr(tb10), _ptr(q_buf), _ptr(t_buf), _ptr(op_buf), cap,
+            _ptr(b62_64), _ptr(bg_64), _ptr(lam_grid), len(lam_grid), float(_B62_LAM_REF),
+            _ptr(mgf), _ptr(tau),
+        ))
+        if alen <= cap or not cap:
+            break
+        cap = alen + 16
+    if alen <= 0 or tb10[9] <= 0:
+        return None
+    strings = ("", "", None)
+    if cap:
+        strings = q_buf[:alen].tobytes().decode("ascii"), t_buf[:alen].tobytes().decode("ascii"), op_buf[:alen].copy()
+    return int(tb10[9]), tb10, float(mgf[0]), float(tau[0]), strings
+
+
 def _score_page(recs, idx, lib, query, proposed, evalue, max_target_seqs, cols, cal_d,
                 allow_multi_target_per_window, subject_lengths, encode, allow_peer_transfer,
                 max_hsps: int = 1, t_titles=None, emit_aln_ops: bool = False, chain_exons_only: bool = False):
@@ -2211,7 +2277,17 @@ def _score_page(recs, idx, lib, query, proposed, evalue, max_target_seqs, cols, 
     # 1. Build primary HSP #1 dicts (using exact TraceOne strings when alignment columns are requested)
     primary_by_q_t: dict[tuple[int, int], list[dict]] = {}
     primary_order_by_q: list[list[tuple[int, int]]] = [[] for _ in recs]
-    global_masks: dict[tuple[int, int], list[tuple[bool, int, int, int, int]]] = {}
+    # A tile is one genomic window with all its orientations. Tiles are numbered along the
+    # molecule and only consecutive ones overlap, so a hit masks its own tile and both neighbours.
+    n_orient = 1 if is_prot else 2
+    hit_masks: dict[tuple, list[tuple[bool, int, int, int, int]]] = {}
+    new_tiles: dict[tuple[int, int], set[int]] = {}
+
+    def _record_hit(key_qt, tile: int, box) -> None:
+        # Chained exons share the target protein across all windows, so there every mask counts.
+        hit_masks.setdefault((key_qt, None if chain_exons_only else tile), []).append(box)
+        around = (n for n in (tile - 1, tile, tile + 1) if 0 <= n * n_orient < len(strand_to_q))
+        new_tiles.setdefault(key_qt, set()).update(n for n in around if strand_to_q[n * n_orient] == key_qt[0])
 
     tb_iter = struct.iter_unpack("=10i", memoryview(tb_out))
     for row_i, (qi, ti, ev_v, bs_v, si, tb_row) in enumerate(zip(
@@ -2245,16 +2321,38 @@ def _score_page(recs, idx, lib, query, proposed, evalue, max_target_seqs, cols, 
             else:
                 # 0-based forward-genomic interval on reverse strand: [we - (qe0 + 3), we - qs0 - 1]
                 g_lo, g_hi = max(0, we - (qe0 + 3)), max(0, we - qs0 - 1)
-            global_masks.setdefault(key_qt, []).append((is_rc_s, g_lo, g_hi, ts0, te0_t))
+            _record_hit(key_qt, si // n_orient, (is_rc_s, g_lo, g_hi, ts0, te0_t))
 
     # 2. Unified native Waterman-Eggert secondary HSPs (max_hsps > 1), calibrated via EXACT `_rank_evidence`!
     if max_hsps_i > 1 and primary_by_q_t:
-        strands_by_q: list[list[int]] = [[] for _ in recs]
-        for s_i, q_i in enumerate(strand_to_q.tolist()):
-            strands_by_q[q_i].append(s_i)
+        # Search only the tiles nominated by the exact seed scan and the tiles that touch an
+        # accepted hit. The cost follows the hits, not the length of the chromosome.
+        nom_q, nom_t = (pq, pt) if copies is None else (np.repeat(pq, copies[2]), copies[0])
+        nom_key = (strand_to_q[nom_q].astype(np.int64) << 32) | nom_t
+        reported = np.fromiter(((q << 32) | t for q, t in primary_by_q_t), np.int64, len(primary_by_q_t))
+        nom = np.flatnonzero(np.isin(nom_key, reported))
+        for q, t, tile in zip(strand_to_q[nom_q[nom]].tolist(), nom_t[nom].tolist(), (nom_q[nom] // n_orient).tolist()):
+            new_tiles[q, t].add(tile)
+        del nom_q, nom_t, nom_key, nom
+        seen_tiles: dict[tuple[int, int], set[int]] = {key_qt: set() for key_qt in primary_by_q_t}
+        # Per pair: the best possible score of each window, those scores as a heap, the windows that
+        # a new hit may have masked since their last alignment, and the last alignments themselves.
+        bounds: dict[tuple[int, int], dict[int, int]] = {key_qt: {} for key_qt in primary_by_q_t}
+        queues: dict[tuple[int, int], list[tuple[int, int]]] = {key_qt: [] for key_qt in primary_by_q_t}
+        stale: dict[tuple[int, int], set[int]] = {key_qt: set() for key_qt in primary_by_q_t}
+        found: dict[tuple[tuple[int, int], int], tuple] = {}
+
+        def _boxes_at(key_qt, w_si: int):
+            tile = w_si // n_orient
+            masks = [m for n in ((None,) if chain_exons_only else (tile - 1, tile, tile + 1)) for m in hit_masks.get((key_qt, n), ())]
+            Lt = int(t_offsets[key_qt[1] + 1] - t_offsets[key_qt[1]])
+            return _secondary_boxes(masks, bool(rc_list[w_si]), sw_list[w_si], we_list[w_si],
+                                    int(q_offsets[w_si + 1] - q_offsets[w_si]), Lt, q_stride, chain_exons_only)
+
         b62_64 = np.ascontiguousarray(BLOSUM62_NATS, dtype=np.float64)
         bg_64 = np.ascontiguousarray(AA_BG_PROBS, dtype=np.float64)
         lam_grid = np.ascontiguousarray(_LAM_GRID_EVO, dtype=np.float64)
+        dp_tables = (b62_64, bg_64, lam_grid)
         len_bank = _catalog(idx, lib)[-3:]
         tss_sec = None
         if subject_lengths is not None:
@@ -2262,6 +2360,57 @@ def _score_page(recs, idx, lib, query, proposed, evalue, max_target_seqs, cols, 
             tss_sec = TranslatedSubjectSpace(np.asarray(subject_lengths, dtype=np.int64))
 
         active_keys = list(primary_by_q_t.keys())
+        # Without a target profile the exponent is at most lam0 * score (composition ratio <= 1, dependence
+        # factor >= 1, reversed control >= 0). A window below this score cannot pass the E-value cutoff.
+        least = dict.fromkeys(active_keys, 1)
+        if allow_multi_target_per_window and evalue > 0:
+            key_t = np.asarray([t for _, t in active_keys], dtype=np.int32)
+            if tss_sec is None:
+                areas = _pair_bonferroni_area_vec(
+                    q_lens_aa[[q for q, _ in active_keys]], (t_offsets[key_t + 1] - t_offsets[key_t]).astype(np.float64),
+                    float(idx.total_aa), idx.total_targets, K0, h_ent, is_prot,
+                )
+            else:
+                areas = tss_sec.areas(key_t, t_offsets, K0, h_ent)
+            nats = np.minimum(700.0, _log(np.maximum(K0 * areas / evalue, 1.0))) / lam0
+            least = dict(zip(active_keys, np.maximum(1, np.floor(nats / HALFBIT_TO_NAT)).astype(np.int64).tolist()))
+
+        def _leading(key_qt):
+            """The leading window of a pair if it must be aligned (again), else None.
+
+            Masks only lower a score, so an old score stays an upper bound. When the leader is
+            current, no other window of the pair can beat it.
+            """
+            queue, bound_q, stale_q = queues[key_qt], bounds[key_qt], stale[key_qt]
+            while queue and -queue[0][0] >= least[key_qt]:
+                neg, w_si = queue[0]
+                if bound_q.get(w_si) == -neg:
+                    if w_si not in stale_q:
+                        return None
+                    boxes = _boxes_at(key_qt, w_si)
+                    if boxes is not None:
+                        if (key_qt, w_si) not in found or found[key_qt, w_si][0] != len(boxes):
+                            return w_si
+                        stale_q.discard(w_si)
+                        continue
+                    del bound_q[w_si]
+                    stale_q.discard(w_si)
+                heapq.heappop(queue)
+            queue.clear()
+            return None
+
+        def _align(task):
+            key_qt, w_si = task
+            boxes, ti = _boxes_at(key_qt, w_si), key_qt[1]
+            return len(boxes), _masked_hsp(
+                lib, q_aa_flat[int(q_offsets[w_si]) : int(q_offsets[w_si + 1])],
+                t_aa[int(t_offsets[ti]) : int(t_offsets[ti + 1])], q_stride, boxes, want_aln, dp_tables,
+            )
+
+        # The native alignment releases the interpreter lock, so the leading windows of different pairs
+        # are aligned in parallel. Which windows those are does not depend on the number of threads.
+        n_threads = max(1, int(lib.fast_cpu_get_max_threads()))
+        pool = ThreadPoolExecutor(n_threads) if n_threads > 1 else None
         for _hsp_round in range(1, max_hsps_i):
             if not active_keys:
                 break
@@ -2273,147 +2422,57 @@ def _score_page(recs, idx, lib, query, proposed, evalue, max_target_seqs, cols, 
             c_mgf = []
             c_tau = []
             c_aln = []
+            # An unmasked score bounds every later masked score of the same window. Compute it for
+            # all newly admitted windows in one parallel vectorized pass.
+            add = []
             for key_qt in active_keys:
-                qi, ti = key_qt
-                t_sl = t_aa[int(t_offsets[ti]) : int(t_offsets[ti + 1])]
-                Lt = len(t_sl)
-                if Lt <= 0:
+                seen = seen_tiles[key_qt]
+                fresh = new_tiles.pop(key_qt, set()) - seen
+                seen |= fresh
+                for w_si in (n * n_orient + o for n in sorted(fresh) for o in range(n_orient)):
+                    if q_offsets[w_si + 1] - q_offsets[w_si] >= q_stride and _boxes_at(key_qt, w_si) is not None:
+                        add.append((key_qt, w_si))
+            if add:
+                add_q = np.asarray([w for _, w in add], dtype=np.int32)
+                add_t = np.asarray([k[1] for k, _ in add], dtype=np.int32)
+                add_off = np.zeros(len(add), dtype=np.int32)
+                add_len = (q_offsets[add_q + 1] - q_offsets[add_q]).astype(np.int32)
+                bound = np.empty(len(add), dtype=np.float32)
+                lib.fast_cpu_sw_b62_batch(
+                    len(add), _ptr(add_q), _ptr(add_t), _ptr(add_off), _ptr(add_len),
+                    _ptr(q_offsets), _ptr(q_aa_flat), q_stride, _ptr(t_offsets), _ptr(t_aa), 0,
+                    FAST_GO, FAST_GE, FAST_FS, FAST_STOP_PEN, 0, _ptr(bound),
+                )
+                for (key_qt, w_si), sc_w in zip(add, np.rint(bound / HALFBIT_TO_NAT).astype(np.int64).tolist()):
+                    if sc_w >= least[key_qt]:
+                        bounds[key_qt][w_si] = sc_w
+                        stale[key_qt].add(w_si)
+                        heapq.heappush(queues[key_qt], (-sc_w, w_si))
+            pending = active_keys
+            while pending:
+                tasks = [(key_qt, w_si) for key_qt in pending if (w_si := _leading(key_qt)) is not None]
+                pending = [key_qt for key_qt, _ in tasks]
+                for (key_qt, w_si), (n_boxes, cand) in zip(tasks, map(_align, tasks) if pool is None else pool.map(_align, tasks)):
+                    stale[key_qt].discard(w_si)
+                    if cand is None:
+                        del bounds[key_qt][w_si]
+                        continue
+                    found[key_qt, w_si] = (n_boxes, cand)
+                    bounds[key_qt][w_si] = cand[0]
+                    heapq.heappush(queues[key_qt], (-cand[0], w_si))
+            for key_qt in active_keys:
+                if not queues[key_qt]:
                     continue
-                g_ms = global_masks.get(key_qt, [])
-                best_cand = None
-                for w_si in strands_by_q[qi]:
-                    q_sl = q_aa_flat[int(q_offsets[w_si]) : int(q_offsets[w_si + 1])]
-                    Lq = len(q_sl)
-                    if Lq < q_stride:
-                        continue
-                    is_rc_w = bool(rc_list[w_si])
-                    ws_w = sw_list[w_si]; we_w = we_list[w_si]
-                    mq0_l, mq1_l, mt0_l, mt1_l = [], [], [], []
-                    if chain_exons_only:
-                        # Single-locus (max_hsps == 1) exon-extension guard: skip once target protein is covered.
-                        cov_iv = sorted((max(0, _mt0), min(Lt - 1, _mt1)) for (_, _, _, _mt0, _mt1) in g_ms)
-                        uncov_max = cov_iv[0][0] if cov_iv else Lt
-                        if cov_iv:
-                            cur_hi = cov_iv[0][1]
-                            for _a, _b in cov_iv[1:]:
-                                if _a - cur_hi - 1 > uncov_max:
-                                    uncov_max = _a - cur_hi - 1
-                                if _b > cur_hi:
-                                    cur_hi = _b
-                            if (Lt - 1 - cur_hi) > uncov_max:
-                                uncov_max = Lt - 1 - cur_hi
-                        if uncov_max < 6:
-                            continue
-                    else:
-                        # Lossless 2D single-box skip: skip window ONLY when a single existing 2D mask
-                        # rectangle on is_rc_w leaves < 6*q_stride uncovered on [0, Lq) AND < 6 AA
-                        # uncovered on [0, Lt). Preserves 100% of tandem repeats, same-tile paralogs,
-                        # and swapped-domain HSPs while skipping covered single-gene windows with 0 DP!
-                        min_q_rem = 6 * q_stride
-                        full_2d_cov = False
-                        for (m_rc, g_lo, g_hi, _mt0, _mt1) in g_ms:
-                            if m_rc != is_rc_w:
-                                continue
-                            if is_prot or not is_rc_w:
-                                ll, lh = g_lo - ws_w, g_hi - ws_w
-                            else:
-                                ll, lh = (we_w - 1 - g_hi) - 2, we_w - 1 - g_lo
-                            if lh >= 0 and ll < Lq:
-                                q_rem = max(max(0, ll), max(0, Lq - 1 - lh))
-                                t_rem = max(max(0, _mt0), max(0, Lt - 1 - _mt1))
-                                if q_rem < min_q_rem and t_rem < 6:
-                                    full_2d_cov = True
-                                    break
-                        if full_2d_cov:
-                            continue
-                    for (m_rc, g_lo, g_hi, mt0, mt1) in g_ms:
-                        if m_rc != is_rc_w:
-                            continue
-                        if is_prot or not is_rc_w:
-                            loc_lo = g_lo - ws_w
-                            loc_hi = g_hi - ws_w
-                        else:
-                            loc_lo = (we_w - 1 - g_hi) - 2
-                            loc_hi = we_w - 1 - g_lo
-                        if loc_hi < 0 or loc_lo >= Lq:
-                            if chain_exons_only:
-                                # Mask already-covered target protein intervals across other windows so only
-                                # genuinely uncovered collinear exons (not redundant paralogs) are extracted!
-                                mq0_l.append(0)
-                                mq1_l.append(Lq - 1)
-                                mt0_l.append(max(0, mt0))
-                                mt1_l.append(min(Lt - 1, mt1))
-                            continue
-                        mq0_l.append(max(0, loc_lo))
-                        mq1_l.append(min(Lq - 1, loc_hi))
-                        mt0_l.append(max(0, mt0))
-                        mt1_l.append(min(Lt - 1, mt1))
-                    n_m = len(mq0_l)
-                    mq0_a = np.asarray(mq0_l, dtype=np.int32) if n_m else None
-                    mq1_a = np.asarray(mq1_l, dtype=np.int32) if n_m else None
-                    mt0_a = np.asarray(mt0_l, dtype=np.int32) if n_m else None
-                    mt1_a = np.asarray(mt1_l, dtype=np.int32) if n_m else None
-                    tb10 = np.zeros(10, dtype=np.int32)
-                    mgf_one = np.ones(1, dtype=np.float32)
-                    tau_one = np.ones(1, dtype=np.float64)
-                    cap = max(32, (Lq // q_stride) + Lt + 16) if want_aln else 0
-                    q_buf = np.empty(cap, dtype=np.uint8) if cap else None
-                    t_buf = np.empty(cap, dtype=np.uint8) if cap else None
-                    op_buf = np.empty(cap, dtype=np.uint8) if cap else None
-                    alen_s = int(lib.fast_cpu_sw_b62_masked_hsp_one(
-                        _ptr(q_sl), int(Lq), int(q_stride),
-                        _ptr(t_sl), int(Lt),
-                        FAST_GO, FAST_GE, FAST_FS, FAST_STOP_PEN,
-                        int(n_m),
-                        _ptr(mq0_a) if mq0_a is not None else None,
-                        _ptr(mq1_a) if mq1_a is not None else None,
-                        _ptr(mt0_a) if mt0_a is not None else None,
-                        _ptr(mt1_a) if mt1_a is not None else None,
-                        _ptr(tb10),
-                        _ptr(q_buf) if q_buf is not None else None,
-                        _ptr(t_buf) if t_buf is not None else None,
-                        _ptr(op_buf) if op_buf is not None else None,
-                        int(cap),
-                        _ptr(b62_64), _ptr(bg_64), _ptr(lam_grid), int(len(lam_grid)), float(_B62_LAM_REF),
-                        _ptr(mgf_one), _ptr(tau_one),
-                    ))
-                    if want_aln and alen_s > cap:
-                        cap = alen_s + 16
-                        q_buf = np.empty(cap, dtype=np.uint8)
-                        t_buf = np.empty(cap, dtype=np.uint8)
-                        op_buf = np.empty(cap, dtype=np.uint8)
-                        alen_s = int(lib.fast_cpu_sw_b62_masked_hsp_one(
-                            _ptr(q_sl), int(Lq), int(q_stride),
-                            _ptr(t_sl), int(Lt),
-                            FAST_GO, FAST_GE, FAST_FS, FAST_STOP_PEN,
-                            int(n_m),
-                            _ptr(mq0_a) if mq0_a is not None else None,
-                            _ptr(mq1_a) if mq1_a is not None else None,
-                            _ptr(mt0_a) if mt0_a is not None else None,
-                            _ptr(mt1_a) if mt1_a is not None else None,
-                            _ptr(tb10),
-                            _ptr(q_buf), _ptr(t_buf), _ptr(op_buf), int(cap),
-                            _ptr(b62_64), _ptr(bg_64), _ptr(lam_grid), int(len(lam_grid)), float(_B62_LAM_REF),
-                            _ptr(mgf_one), _ptr(tau_one),
-                        ))
-                    raw_s = int(tb10[9])
-                    if alen_s <= 0 or raw_s <= 0:
-                        continue
-                    if best_cand is None or raw_s > best_cand[0]:
-                        qa_s = q_buf[:alen_s].tobytes().decode("ascii") if (want_aln and q_buf is not None) else ""
-                        ta_s = t_buf[:alen_s].tobytes().decode("ascii") if (want_aln and t_buf is not None) else ""
-                        op_s = op_buf[:alen_s].copy() if (want_aln and op_buf is not None) else None
-                        best_cand = (raw_s, w_si, tb10.copy(), float(mgf_one[0]), float(tau_one[0]), (qa_s, ta_s, op_s))
-                if best_cand is not None:
-                    raw_s, w_si, tb10, mgf_v, tau_v, aln_t = best_cand
-                    c_keys.append(key_qt)
-                    c_si.append(w_si)
-                    c_ti.append(ti)
-                    c_tb.append(tb10)
-                    c_sc.append(float(raw_s) * HALFBIT_TO_NAT)
-                    c_mgf.append(mgf_v)
-                    c_tau.append(tau_v)
-                    c_aln.append(aln_t)
+                w_si = queues[key_qt][0][1]
+                raw_s, tb10, mgf_v, tau_v, aln_t = found[key_qt, w_si][1]
+                c_keys.append(key_qt)
+                c_si.append(w_si)
+                c_ti.append(key_qt[1])
+                c_tb.append(tb10)
+                c_sc.append(float(raw_s) * HALFBIT_TO_NAT)
+                c_mgf.append(mgf_v)
+                c_tau.append(tau_v)
+                c_aln.append(aln_t)
 
             if not c_keys:
                 break
@@ -2461,9 +2520,13 @@ def _score_page(recs, idx, lib, query, proposed, evalue, max_target_seqs, cols, 
                     g_lo, g_hi = ws_w + qs0, ws_w + qe0 + 2
                 else:
                     g_lo, g_hi = max(0, we_w - (qe0 + 3)), max(0, we_w - qs0 - 1)
-                global_masks.setdefault(key_qt, []).append((is_rc_w, g_lo, g_hi, ts0, te0_t))
+                _record_hit(key_qt, w_si // n_orient, (is_rc_w, g_lo, g_hi, ts0, te0_t))
+                near = bounds[key_qt] if chain_exons_only else (w_si - n_orient, w_si, w_si + n_orient)
+                stale[key_qt].update(w for w in near if w in bounds[key_qt])
                 next_active.append(key_qt)
             active_keys = next_active
+        if pool is not None:
+            pool.shutdown()
 
     del t_aa
 
