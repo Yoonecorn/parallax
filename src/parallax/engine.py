@@ -79,7 +79,7 @@ from .dp import (
     _TCONF_SQRT_LUT,
     fsw3_dual_score_batch_cpu, set_rvq_conf_lut,
     _CPU_DP_IS_INT16, fsw3_dual_score_batch_cuda,
-    fsw3_traceback_batch_fast, fsw3_traceback_batch_cuda, fsw3_trace_alignment_batch_fast, _CUDA_LIB, derive_3di_ka_equilibrium,
+    fsw3_traceback_batch_fast, fsw3_traceback_batch_cuda, fsw3_trace_alignment_batch_fast, fsw3_trace_box_columns_batch_fast, fsw3_trace_box_columns_batch_cuda, _CUDA_LIB, derive_3di_ka_equilibrium,
 )
 from ._native_loader import set_native_cpu_threads
 from ._outfmt import (
@@ -2470,6 +2470,96 @@ def _stitch_spliced_exons(
     return "".join(q_parts), "".join(t_parts), op_parts, exon_alns, first_q0, last_q1, first_t0, last_t1
 
 
+def _spliced_path_totals(exons, boxes, columns):
+    """Length, identities, mismatches, gap openings and ends of one spliced alignment.
+
+    ``exons`` are ``(offset, length, q0, q1, t0, t1)`` as in `_stitch_spliced_exons`, ``boxes`` the
+    ``[start, stop)`` ranges of their aligned residue pairs in ``columns``. Counts the same columns
+    that `_stitch_spliced_exons` writes, without writing them: each exon keeps the target residues
+    ``t0..t1`` that an earlier exon has not used, and skipped target residues are one gap.
+    """
+    q, t, identical, n_ins, n_open = columns
+    alen = n_id = n_mm = n_go = 0
+    prev_t1 = first_q = last_q = first_t = last_t = None
+    gap_open = False  # the last column written is a target residue without a query residue
+    for (_, _, _, _, t_lo, t_hi), (a, b) in zip(exons, boxes):
+        if a == b:
+            continue
+        lo = max(t_lo, int(t[a])) if prev_t1 is None else max(t_lo, int(t[a]), prev_t1 + 1)
+        hi = min(t_hi, int(t[b - 1]))
+        if lo > hi:
+            continue
+        if prev_t1 is not None and lo > prev_t1 + 1:
+            alen += lo - prev_t1 - 1
+            n_go += not gap_open
+            gap_open = True
+        i = a + int(np.searchsorted(t[a:b], lo))
+        j = a + int(np.searchsorted(t[a:b], hi, side="right"))  # pairs i..j-1 are kept
+        if i == j:
+            alen += hi - lo + 1
+            n_go += not gap_open
+            gap_open = True
+        else:
+            # Residues inserted after the last kept pair stay only if a later target residue does.
+            tail = int(t[j - 1]) < hi
+            ins_tail = int(n_ins[j] - n_ins[j - 1]) if tail else 0
+            same = int(identical[j] - identical[i])
+            n_id += same
+            n_mm += (j - i) - same
+            alen += (hi - lo + 1) + int(n_ins[j - 1] - n_ins[i]) + ins_tail
+            n_go += int(n_open[j - 1] - n_open[i]) + (int(t[i]) > lo and not gap_open) + tail + (ins_tail > 0)
+            gap_open = tail
+            if first_q is None:
+                # A frameshift moves a codon by one base against the codon before it.
+                step = int(q[i] - q[i - 1]) % 3 if i > a else 0
+                first_q = int(q[i]) + (0, -1, 1)[step]
+            last_q = int(q[j - 1]) + 3 + 3 * ins_tail
+        first_t = lo if first_t is None else first_t
+        prev_t1 = last_t = hi
+    return alen, n_id, n_mm, n_go, first_q, last_q, first_t, last_t
+
+
+def _trace_spliced_exons(tasks, trace_columns, q_offsets, q_aa, t_offsets, t_aa):
+    """Path totals of many spliced hits from one batched traceback per channel.
+
+    ``tasks`` are ``(strand, target, joint, exons, traced)`` with ``traced`` the query and target
+    interval ``(q0, q1, t0, t1)`` that holds each exon's alignment in this channel. Tracing only that rectangle, within the
+    exon's window, gives the same path as the whole window: every cell on the path keeps its score, no
+    other cell gains any, and ties are broken in the same order. The last codon can start up to two
+    bases before the window ends, so the rectangle must not reach past it.
+    """
+    totals = [None] * len(tasks)
+    for joint in (False, True):
+        chosen = [k for k, task in enumerate(tasks) if task[2] == joint]
+        if not chosen:
+            continue
+        box = np.asarray([
+            (tasks[k][0], tasks[k][1], q0, min(q1, off + length) - q0, t0, t1 - t0 + 1)
+            for k in chosen for (off, length, *_), (q0, q1, t0, t1) in zip(tasks[k][3], tasks[k][4])
+        ], dtype=np.int32)
+        offsets, counts, q, t = trace_columns(*(np.ascontiguousarray(c) for c in box.T), joint)
+        counts = np.maximum(counts, 0).astype(np.int64)
+        ends = np.cumsum(counts)
+        starts = ends - counts
+        take = np.repeat(np.asarray(offsets[:len(counts)], dtype=np.int64) - starts, counts) + np.arange(int(counts.sum()))
+        q, t = q[take].astype(np.int64), t[take].astype(np.int64)
+        q_res = np.minimum(q_aa[np.repeat(q_offsets[box[:, 0]], counts) + q], 21)
+        t_res = np.minimum(t_aa[np.repeat(t_offsets[box[:, 1]], counts) + t], 21)
+        # Between two pairs, the query advances 3, 2 or 4 bases plus 3 per inserted residue.
+        dq, dt = np.diff(q, append=0), np.diff(t, append=0)
+        ins = np.where(dq % 3 == 1, dq - 4, dq - 2) // 3
+        ins[dq % 3 == 0] = dq[dq % 3 == 0] // 3 - 1
+        ins[ends[counts > 0] - 1] = 0
+        dt[ends[counts > 0] - 1] = 1
+        columns = (q, t, *(np.r_[0, np.cumsum(x, dtype=np.int64)] for x in (q_res == t_res, ins, (ins > 0).astype(int) + (dt > 1))))
+        boxes, at = list(zip(starts.tolist(), ends.tolist())), 0
+        for k in chosen:
+            n = len(tasks[k][4])
+            totals[k] = _spliced_path_totals(tasks[k][3], boxes[at : at + n], columns)
+            at += n
+    return totals
+
+
 def _chain_and_emit_chunk(
     chunk_hits: _compact.Windows | None,
     qdata: dict, q_alpha_joint: np.ndarray, q_alpha_zero: np.ndarray, q_bias: np.ndarray,
@@ -2490,11 +2580,11 @@ def _chain_and_emit_chunk(
         return [[] for _ in range(n)]
     has_spliced = bool(c.spliced)
     trace, offset = h.trace[c.winners].copy(), h.off[c.winners].copy()
-    # With one HSP, pre-prune unspliced queries (keeping all candidates strictly on queries with
-    # spliced chains so spliced boosts preserve -k prefix invariance without tracing c.multi on dropped targets!).
-    keep = None
+    # With one HSP, drop the targets that cannot be reported before anything is traced.
+    keep = contenders = None
+    can_truncate = 0 < max_target_seqs < h.block.n_targets
     if max_hsps <= 1:
-        if len(c.winners) > 0:
+        if can_truncate and len(c.winners) > 0:
             q_c = h.si[c.winners] >> 1
             r_ord = np.lexsort((c.rank, q_c))
             r_s = c.rank[r_ord]
@@ -2505,10 +2595,16 @@ def _chain_and_emit_chunk(
                 allowed = np.zeros(int(c.rank.max()) + 1, dtype=bool)
                 allowed[c.rank[first_r[keep_r_idx]]] = True
                 if has_spliced:
-                    spliced_qs = {int(h.si[int(c.winners[ci_s])]) >> 1 for ci_s in c.spliced}
-                    for ci_k in range(len(c.winners)):
-                        if int(q_c[ci_k]) in spliced_qs:
-                            allowed[c.rank[ci_k]] = True
+                    # Chaining can only improve a target. One without a chain survives the final cut only
+                    # if it is inside the limit already, under the same key (E-value, bits, target).
+                    chained = np.fromiter(c.spliced, np.int64, len(c.spliced))
+                    allowed[c.rank[chained]] = True
+                    b_ord = np.lexsort((-h.bits[c.winners], h.ev[c.winners], c.rank))
+                    b_ord = b_ord[np.r_[True, c.rank[b_ord[1:]] != c.rank[b_ord[:-1]]]]
+                    b_ord = b_ord[np.isin(q_c[b_ord], q_c[chained])]
+                    b_win = c.winners[b_ord]
+                    b_ord = b_ord[np.lexsort((h.target[b_win], -h.bits[b_win], h.ev[b_win], q_c[b_ord]))]
+                    allowed[c.rank[b_ord[_compact._within(q_c[b_ord], max_target_seqs)]]] = True
                 m_c = allowed[c.rank]
                 if not np.all(m_c):
                     old_to_new = np.full(len(c.winners), -1, dtype=np.int64)
@@ -2524,8 +2620,15 @@ def _chain_and_emit_chunk(
                         m_multi[m_keep_m], c.start[m_keep_m], c.length[m_keep_m], new_sp,
                     )
                     trace, offset = trace[m_c], offset[m_c]
-        if not has_spliced:
-            keep = _compact.select_hsps(h, c, trace, offset, max_hsps, qdata["q_nt_lens"])
+        # A spliced chain changes only the scores of its own target, so every other target already
+        # has its winner. Clusters that cannot win are never traced.
+        best = _compact.select_hsps(h, c, trace, offset, max_hsps, qdata["q_nt_lens"])
+        contenders = np.zeros(len(c.winners), dtype=bool)
+        contenders[best] = True
+        if c.spliced:
+            contenders |= np.isin(c.rank, c.rank[np.fromiter(c.spliced, np.int64, len(c.spliced))])
+        else:
+            keep = best
 
     # Collect targets needing O(L_exon) Gotoh traceback (unspliced multi-window clusters +
     # multi-window exon components of spliced chains; NEVER dense Gotoh over introns!)
@@ -2539,7 +2642,10 @@ def _chain_and_emit_chunk(
     need_tb_targets = []
     if len(c.multi):
         need_tb_targets.append(h.target[c.winners[c.multi]])
-    if spliced_multi_reqs:
+    can_trace_spliced = has_spliced and all(x is not None for x in (qdata.get("q_aa"), q_alpha_joint, q_alpha_zero, q_bias))
+    if can_trace_spliced:
+        need_tb_targets.append(h.target[c.winners[np.fromiter(c.spliced, np.int64, len(c.spliced))]])
+    elif spliced_multi_reqs:
         need_tb_targets.append(h.target[np.array([r[2] for r in spliced_multi_reqs], dtype=np.int64)])
 
     off_new = None
@@ -2555,7 +2661,7 @@ def _chain_and_emit_chunk(
         use_gpu_blk = use_gpu and (t_gpu is not None) and (q_gpu is not None)
         q_prof = qdata.get("q_3di_prof")
 
-        def _run_exon_tb(cpq, cpt, cpo, cpl, is_j: bool):
+        def _run_exon_tb(cpq, cpt, cpo, cpl, is_j: bool, again: bool = False):
             tb_go, tb_ge, tb_fs = (CALIBRATED_GO_J, CALIBRATED_GE_J, CALIBRATED_FS_J) if is_j else (CALIBRATED_GO, CALIBRATED_GE, CALIBRATED_FS)
             def walk(cpq, cpt, cpo, cpl):
                 if use_gpu_blk and _CUDA_LIB is not None and hasattr(_CUDA_LIB, "parallax_cuda_fsw3_traceback"):
@@ -2574,55 +2680,55 @@ def _chain_and_emit_chunk(
                     q_tok_p3=(qdata.get("_q_tok_p3") if getattr(idx, "has_tok_store", False) else None),
                     t_tok_p3=(ha if getattr(idx, "has_tok_store", False) else None),
                 )
-            return _compact.shared_span_trace(span_cache, is_j, (cpq, cpt, cpo, cpl), walk)
+            return _compact.shared_span_trace(span_cache, (is_j, again), (cpq, cpt, cpo, cpl), walk)
 
-        if len(c.multi):
-            winners = c.winners[c.multi]
-            channel = h.joint[winners]
-            wanted = np.ones(len(c.multi), dtype=bool)
-            if keep is not None:
-                selected = np.zeros(len(c.winners), dtype=bool)
-                selected[keep] = True
-                wanted = selected[c.multi]
-            first = bool(channel[0])
-            for is_j in (first, not first):
-                take = np.flatnonzero(wanted & (channel == is_j))
-                if not len(take):
-                    continue
-                which = winners[take]
-                cpq, cpt = h.si[which], h.target[which]
-                cpo, cpl = c.start[take], c.length[take]
-                tb_m = _run_exon_tb(cpq, cpt, cpo, cpl, bool(is_j))
-                positive = tb_m[:, 4] > 0
-                to = c.multi[take[positive]]
-                trace[to] = tb_m[positive]
-                offset[to] = cpo[positive]
-                if np.any(positive):
-                    if off_new is None:
-                        off_new = h.off.copy()
-                        span_new = h.span.copy()
-                    w_pos = c.winners[to]
-                    off_new[w_pos] = cpo[positive]
-                    span_new[w_pos] = cpl[positive]
+        # Whole clusters and multi-window exons share one launch per channel: each launch lasts at
+        # least as long as its largest pair, and the later output pass reuses one launch's rows.
+        multi = np.arange(len(c.multi)) if contenders is None else np.flatnonzero(contenders[c.multi])
+        req = np.asarray(spliced_multi_reqs, dtype=np.int64).reshape(-1, 5)
+        rows = np.r_[c.winners[c.multi[multi]], req[:, 2]]
+        spans = np.r_[np.c_[c.start[multi], c.length[multi]], req[:, 3:]].astype(np.int32)
+        traced_rows = np.zeros((len(rows), 9), dtype=np.int32)
+        for is_j in (False, True):
+            take = np.flatnonzero(h.joint[rows] == is_j)
+            if len(take):
+                which = rows[take]
+                traced_rows[take] = _run_exon_tb(h.si[which], h.target[which], *(np.ascontiguousarray(x) for x in spans[take].T), is_j)
+        positive = traced_rows[:, 4] > 0
+        done = np.flatnonzero(positive[: len(multi)])
+        if len(done):
+            to = c.multi[multi[done]]
+            trace[to], offset[to] = traced_rows[done], spans[done, 0]
+            off_new, span_new = h.off.copy(), h.span.copy()
+            off_new[c.winners[to]], span_new[c.winners[to]] = spans[done].T
+        for k in np.flatnonzero(positive[len(multi):]).tolist():
+            ci_r, ep_r, _, eo_r, el_r = spliced_multi_reqs[k]
+            spliced_ex_traces[(ci_r, ep_r)] = (traced_rows[len(multi) + k], eo_r, el_r)
 
-        if spliced_multi_reqs:
-            req_w = np.array([r[2] for r in spliced_multi_reqs], dtype=np.int64)
-            req_off = np.array([r[3] for r in spliced_multi_reqs], dtype=np.int32)
-            req_len = np.array([r[4] for r in spliced_multi_reqs], dtype=np.int32)
-            req_ch = h.joint[req_w]
-            for is_j in (False, True):
-                take = np.flatnonzero(req_ch == is_j)
-                if not len(take):
-                    continue
-                which = req_w[take]
-                tb_ex = _run_exon_tb(h.si[which], h.target[which], req_off[take], req_len[take], bool(is_j))
-                for loc_k, req_i in enumerate(take.tolist()):
-                    if tb_ex[loc_k, 4] > 0:
-                        ci_r, ep_r, _, eo_r, el_r = spliced_multi_reqs[req_i]
-                        spliced_ex_traces[(ci_r, ep_r)] = (tb_ex[loc_k], eo_r, el_r)
-
-        if len(idx.blocks) > 1 and release_multi_block:
-            blk.release_transient()
+        def _trace_columns(cpq, cpt, cpo, cpl, cto, ctl, is_j: bool):
+            """Aligned residue pairs of each box: (offsets, counts, query positions, target positions)."""
+            tb_go, tb_ge, tb_fs = (CALIBRATED_GO_J, CALIBRATED_GE_J, CALIBRATED_FS_J) if is_j else (CALIBRATED_GO, CALIBRATED_GE, CALIBRATED_FS)
+            penalties = (tb_go, tb_ge, tb_fs, CALIBRATED_STOP_PEN)
+            tables = (models.rvq_cb, BLOSUM62_NATS, MAT3DI_NATS)
+            q_host = (qdata["s_offsets"], qdata["q_aa"], qdata["q_3di"], q_alpha_joint if is_j else q_alpha_zero, q_bias)
+            t_host = (ha["t_offsets"], ha["t_aa"], ha["t_3di"], ha["t_rvq"], ha["t_bias"])
+            has_tok = getattr(idx, "has_tok_store", False)
+            columns = None
+            if use_gpu_blk:
+                # Without structure weights the query has no token profile either.
+                q_dev = q_gpu if is_j else {**q_gpu, "q_alpha": backend(q_gpu["q_alpha"].device).zeros_like(q_gpu["q_alpha"]), "_tok_meta": None}
+                columns = fsw3_trace_box_columns_batch_cuda(
+                    cpq, cpt, cpo, cpl, cto, ctl, q_dev, {**t_gpu, "_host_tok": ha} if has_tok else t_gpu,
+                    *tables, *penalties, q_stride=3, cpu_fallback_args=(*q_host, *t_host, q_prof),
+                )
+            if columns is None:
+                columns = fsw3_trace_box_columns_batch_fast(
+                    cpq, cpt, cpo, cpl, cto, ctl, *q_host, *t_host, *tables, *penalties, q_stride=3, q_3di_prof_flat=q_prof,
+                    q_tok_p3=(qdata.get("_q_tok_p3") if has_tok else None), t_tok_p3=(ha if has_tok else None),
+                )
+            if columns is None:
+                raise RuntimeError("Spliced alignment needs the native library; run `parallax build-native`.")
+            return columns
 
     h_eff = h if off_new is None else h._replace(off=off_new, span=span_new)
     spliced_exons_map: dict[tuple[int, int, int, int, int], list[tuple[int, int, int, int, int, int]]] | None = None
@@ -2636,190 +2742,154 @@ def _chain_and_emit_chunk(
         dna_flat = qdata.get("q_dna_flat")
         dna_offs = qdata.get("q_dna_offsets")
         q_nt_lens = qdata.get("q_nt_lens")
-        # Cache block host arrays ONCE across all spliced hits in this chunk (zero per-hit I/O thrashing!)
-        _can_reconcile_sp = bool(
-            qdata.get("q_aa") is not None
-            and q_alpha_joint is not None
-            and q_alpha_zero is not None
-            and q_bias is not None
-        )
-        ha_sp = h.block.get_host_arrays() if _can_reconcile_sp else None
-        try:
-            for c_idx, ex_specs in c.spliced.items():
-                w_win = int(c.winners[c_idx])
-                qi_v = int(h.si[w_win]) >> 1
-                st_v = int(h.si[w_win]) & 1
-                has_dna = (dna_flat is not None and dna_offs is not None and q_nt_lens is not None and qi_v < len(q_nt_lens))
-                d_s = int(dna_offs[qi_v]) if has_dna else 0
-                d_l = int(q_nt_lens[qi_v]) if has_dna else 0
+        traced_hits = []
+        for c_idx, ex_specs in c.spliced.items():
+            w_win = int(c.winners[c_idx])
+            qi_v = int(h.si[w_win]) >> 1
+            st_v = int(h.si[w_win]) & 1
+            has_dna = (dna_flat is not None and dna_offs is not None and q_nt_lens is not None and qi_v < len(q_nt_lens))
+            d_s = int(dna_offs[qi_v]) if has_dna else 0
+            d_l = int(q_nt_lens[qi_v]) if has_dna else 0
 
-                # Build per-exon traced records: [q0, q1, t0, t1, alen, nid, nmm, ngo, nfs, ev, bits, ex_off, ex_len]
-                ex_recs = []
-                for ex_pos, (w_row, ex_off, ex_len, is_m) in enumerate(ex_specs):
-                    if (c_idx, ex_pos) in spliced_ex_traces:
-                        tb_e, base_e, len_e = spliced_ex_traces[(c_idx, ex_pos)]
-                    else:
-                        tb_e, base_e, len_e = h.trace[w_row], int(h.off[w_row]), int(h.span[w_row])
-                    if int(tb_e[4]) <= 0:
-                        continue
-                    q0_e = int(base_e) + int(tb_e[0])
-                    q1_e = int(base_e) + int(tb_e[1]) + 3
-                    ex_recs.append([
-                        q0_e, q1_e, int(tb_e[2]), int(tb_e[3]),
-                        int(tb_e[4]), int(tb_e[5]), int(tb_e[6]), int(tb_e[7]), int(tb_e[8]),
-                        float(h.ev[w_row]), float(h.bits[w_row]),
-                        int(base_e), int(len_e),
-                    ])
-                if len(ex_recs) < 2:
-                    if len(ex_recs) == 1:
-                        r0 = ex_recs[0]
-                        offset[c_idx] = r0[0]
-                        trace[c_idx] = np.array([0, max(0, r0[1] - r0[0] - 3), r0[2], r0[3], r0[4], r0[5], r0[6], r0[7], r0[8]], dtype=np.int32)
-                        ev_new[w_win] = r0[9]
-                        bits_new[w_win] = np.float32(r0[10])
-                        off_new[w_win] = r0[11]
-                        span_new[w_win] = r0[12]
-                    continue
-                ex_recs.sort(key=lambda x: (x[0], x[1], x[2], x[3]))
-                # Snapshot untrimmed exon records & original target lengths so BOTH trim_a and trim_b
-                # are deducted across ALL exons (i=0, middle, last -> zero anti-conservative double-counting!)
-                ex_recs_orig = [list(r) for r in ex_recs]
-                orig_lt = [max(1, r[3] - r[2] + 1) for r in ex_recs]
-
-                # Snap each adjacent intron boundary to canonical GT..AG / GC..AG splice junctions & trim overshoot
-                gap_areas = []
-                for k in range(len(ex_recs) - 1):
-                    ea, eb = ex_recs[k], ex_recs[k + 1]
-                    lt_a_cur = max(1, ea[3] - ea[2] + 1)
-                    lt_b_cur = max(1, eb[3] - eb[2] + 1)
-                    nq1_a, nt1_a, nq0_b, nt0_b, sr_k = _compact.snap_splice_junction(
-                        ea[1], ea[3], eb[0], eb[2], dna_flat if has_dna else None, d_s, d_l, st_v,
-                    )
-                    trim_a = max(0, ea[3] - nt1_a)
-                    trim_b = max(0, nt0_b - eb[2])
-                    if trim_a > 0 and nq1_a > ea[0] + 3 and nt1_a >= ea[2]:
-                        fa = max(0.0, float(lt_a_cur - trim_a)) / float(lt_a_cur)
-                        ea[1], ea[3] = nq1_a, nt1_a
-                        ea[4] = max(1, int(round(ea[4] * fa)))
-                        ea[5] = min(ea[4], int(round(ea[5] * fa)))
-                        ea[6] = min(ea[4] - ea[5], int(round(ea[6] * fa)))
-                    elif sr_k > 0 and nq1_a != ea[1] and nq1_a > ea[0] + 3 and nt1_a >= ea[2]:
-                        ea[1], ea[3] = nq1_a, nt1_a
-                    if trim_b > 0 and eb[1] > nq0_b + 3 and eb[3] >= nt0_b:
-                        fb = max(0.0, float(lt_b_cur - trim_b)) / float(lt_b_cur)
-                        eb[0], eb[2] = nq0_b, nt0_b
-                        eb[4] = max(1, int(round(eb[4] * fb)))
-                        eb[5] = min(eb[4], int(round(eb[5] * fb)))
-                        eb[6] = min(eb[4] - eb[5], int(round(eb[6] * fb)))
-                    elif sr_k > 0 and nq0_b != eb[0] and eb[1] > nq0_b + 3 and eb[3] >= nt0_b:
-                        eb[0], eb[2] = nq0_b, nt0_b
-                    dq_k = max(0, eb[0] - ea[1])
-                    dt_k = eb[2] - ea[3] - 1
-                    gap_areas.append(4.0 * float(1 + dq_k) * float(1 + abs(dt_k)))
-
-                # Exact post-trim non-overlapping fraction on EVERY exon (deducts BOTH left & right trims!)
-                non_ov_fracs: list[float] = []
-                for idx_e, r_e in enumerate(ex_recs):
-                    kept_lt_e = max(0, r_e[3] - r_e[2] + 1)
-                    if idx_e > 0:
-                        ov_rem = max(0, ex_recs[idx_e - 1][3] - r_e[2] + 1)
-                        kept_lt_e = max(0, kept_lt_e - ov_rem)
-                    non_ov_fracs.append(min(1.0, float(kept_lt_e) / float(orig_lt[idx_e])))
-
-                ev_c, bt_c, imp = _compact.erlang_chain_evalue_bits(
-                    [r[9] for r in ex_recs], [r[10] for r in ex_recs], gap_areas, non_ov_fracs,
-                )
-                if imp:
-                    q0_all = ex_recs[0][0]
-                    q1_all = ex_recs[-1][1]
-                    t0_all = min(r[2] for r in ex_recs)
-                    t1_all = max(r[3] for r in ex_recs)
-                    sp_list = [(r[11], r[12], r[0], r[1], r[2], r[3]) for r in ex_recs]
-                    sum_dt_del = sum(max(0, ex_recs[k + 1][2] - ex_recs[k][3] - 1) for k in range(len(ex_recs) - 1))
-                    sum_dt_go = sum(1 for k in range(len(ex_recs) - 1) if (ex_recs[k + 1][2] - ex_recs[k][3] - 1) > 0)
-                    sum_alen = sum(r[4] for r in ex_recs) + sum_dt_del
-                    sum_nid = sum(r[5] for r in ex_recs)
-                    sum_nmm = sum(r[6] for r in ex_recs)
-                    sum_ngo = sum(r[7] for r in ex_recs) + sum_dt_go
-                    sum_nfs = sum(r[8] for r in ex_recs)
-                    if ha_sp is not None:
-                        is_j_sp = bool(h.joint[w_win])
-                        n_ex_sp = len(sp_list)
-                        pq_sp = np.full(n_ex_sp, int(h.si[w_win]), dtype=np.int32)
-                        pt_sp = np.full(n_ex_sp, int(h.target[w_win]), dtype=np.int32)
-                        po_sp = np.asarray([int(x[0]) for x in sp_list], dtype=np.int32)
-                        pl_sp = np.asarray([int(x[1]) for x in sp_list], dtype=np.int32)
-                        caps_sp = np.asarray([max(1, int(x[1]) // 3, int(x[5] - x[4] + 1)) + 16 for x in sp_list], dtype=np.int64)
-                        go_sp = CALIBRATED_GO_J if is_j_sp else CALIBRATED_GO
-                        ge_sp = CALIBRATED_GE_J if is_j_sp else CALIBRATED_GE
-                        fs_sp = CALIBRATED_FS_J if is_j_sp else CALIBRATED_FS
-                        tb_sp, _, _, aln_sp = fsw3_trace_alignment_batch_fast(
-                            pq_sp, pt_sp, po_sp, pl_sp,
-                            qdata["s_offsets"], qdata["q_aa"], qdata["q_3di"],
-                            (q_alpha_joint if is_j_sp else q_alpha_zero), q_bias,
-                            ha_sp["t_offsets"], ha_sp["t_aa"], ha_sp["t_3di"], ha_sp["t_rvq"], ha_sp["t_bias"],
-                            models.rvq_cb, BLOSUM62_NATS, MAT3DI_NATS,
-                            go_sp, ge_sp, fs_sp, CALIBRATED_STOP_PEN, q_stride=3,
-                            q_3di_prof_flat=qdata.get("q_3di_prof"),
-                            q_tok_p3=(qdata.get("_q_tok_p3") if getattr(idx, "has_tok_store", False) else None),
-                            t_tok_p3=(ha_sp if getattr(idx, "has_tok_store", False) else None),
-                            want_strings=True, want_mgf=False, aln_cap_hint=caps_sp,
-                        )
-                        qf_s, tf_s, _, _, fq0_s, lq1_s, ft0_s, lt1_s = _stitch_spliced_exons(
-                            sp_list, tb_sp, aln_sp, 0, ha_sp["t_aa"], int(ha_sp["t_offsets"][int(h.target[w_win])]),
-                        )
-                        if qf_s:
-                            sum_alen = len(qf_s)
-                            sum_nid = sum(1 for a_c, b_c in zip(qf_s, tf_s) if a_c == b_c and a_c != "-")
-                            sum_nmm = sum(1 for a_c, b_c in zip(qf_s, tf_s) if a_c != b_c and a_c != "-" and b_c != "-")
-                            sum_ngo = 0
-                            in_gq = in_gt = False
-                            for a_c, b_c in zip(qf_s, tf_s):
-                                if a_c == "-":
-                                    if not in_gq:
-                                        sum_ngo += 1
-                                        in_gq = True
-                                    in_gt = False
-                                elif b_c == "-":
-                                    if not in_gt:
-                                        sum_ngo += 1
-                                        in_gt = True
-                                    in_gq = False
-                                else:
-                                    in_gq = in_gt = False
-                            # Reconcile outer qstart..qend and sstart..send with exact clipped alignment span!
-                            if fq0_s is not None and lq1_s is not None and lq1_s >= fq0_s + 3:
-                                q0_all, q1_all = int(fq0_s), int(lq1_s)
-                            if ft0_s is not None and lt1_s is not None and lt1_s >= ft0_s:
-                                t0_all, t1_all = int(ft0_s), int(lt1_s)
-                    offset[c_idx] = q0_all
-                    trace[c_idx] = np.array([
-                        0, max(0, q1_all - q0_all - 3), t0_all, t1_all,
-                        sum_alen, sum_nid, sum_nmm, sum_ngo, sum_nfs,
-                    ], dtype=np.int32)
-                    ev_new[w_win] = ev_c
-                    bits_new[w_win] = np.float32(bt_c)
-                    spliced_exons_map[(h.block.block_id, int(h.target[w_win]), int(h.si[w_win]), q0_all, q1_all)] = sp_list
+            # Per-exon records: [q0, q1, t0, t1, alen, nid, nmm, ngo, nfs, ev, bits, ex_off, ex_len, channel]
+            ex_recs = []
+            for ex_pos, (w_row, ex_off, ex_len, is_m) in enumerate(ex_specs):
+                if (c_idx, ex_pos) in spliced_ex_traces:
+                    tb_e, base_e, len_e = spliced_ex_traces[(c_idx, ex_pos)]
                 else:
-                    best_ex = min(ex_recs_orig, key=lambda r: (r[9], -r[10]))
-                    offset[c_idx] = best_ex[0]
-                    trace[c_idx] = np.array([
-                        0, max(0, best_ex[1] - best_ex[0] - 3), best_ex[2], best_ex[3],
-                        best_ex[4], best_ex[5], best_ex[6], best_ex[7], best_ex[8],
-                    ], dtype=np.int32)
-                    ev_new[w_win] = best_ex[9]
-                    bits_new[w_win] = np.float32(best_ex[10])
-                    off_new[w_win] = best_ex[11]
-                    span_new[w_win] = best_ex[12]
-        finally:
-            if ha_sp is not None and len(idx.blocks) > 1 and release_multi_block:
-                h.block.release_transient()
+                    tb_e, base_e, len_e = h.trace[w_row], int(h.off[w_row]), int(h.span[w_row])
+                if int(tb_e[4]) <= 0:
+                    continue
+                q0_e = int(base_e) + int(tb_e[0])
+                q1_e = int(base_e) + int(tb_e[1]) + 3
+                ex_recs.append([
+                    q0_e, q1_e, int(tb_e[2]), int(tb_e[3]),
+                    int(tb_e[4]), int(tb_e[5]), int(tb_e[6]), int(tb_e[7]), int(tb_e[8]),
+                    float(h.ev[w_row]), float(h.bits[w_row]),
+                    int(base_e), int(len_e), bool(h.joint[w_row]),
+                ])
+            if len(ex_recs) < 2:
+                if len(ex_recs) == 1:
+                    r0 = ex_recs[0]
+                    offset[c_idx] = r0[0]
+                    trace[c_idx] = np.array([0, max(0, r0[1] - r0[0] - 3), r0[2], r0[3], r0[4], r0[5], r0[6], r0[7], r0[8]], dtype=np.int32)
+                    ev_new[w_win] = r0[9]
+                    bits_new[w_win] = np.float32(r0[10])
+                    off_new[w_win] = r0[11]
+                    span_new[w_win] = r0[12]
+                continue
+            ex_recs.sort(key=lambda x: (x[0], x[1], x[2], x[3]))
+            # Snapshot untrimmed exon records & original target lengths so BOTH trim_a and trim_b
+            # are deducted across ALL exons (i=0, middle, last -> zero anti-conservative double-counting!)
+            ex_recs_orig = [list(r) for r in ex_recs]
+            orig_lt = [max(1, r[3] - r[2] + 1) for r in ex_recs]
+
+            # Snap each adjacent intron boundary to canonical GT..AG / GC..AG splice junctions & trim overshoot
+            gap_areas = []
+            for k in range(len(ex_recs) - 1):
+                ea, eb = ex_recs[k], ex_recs[k + 1]
+                lt_a_cur = max(1, ea[3] - ea[2] + 1)
+                lt_b_cur = max(1, eb[3] - eb[2] + 1)
+                nq1_a, nt1_a, nq0_b, nt0_b, sr_k = _compact.snap_splice_junction(
+                    ea[1], ea[3], eb[0], eb[2], dna_flat if has_dna else None, d_s, d_l, st_v,
+                )
+                trim_a = max(0, ea[3] - nt1_a)
+                trim_b = max(0, nt0_b - eb[2])
+                if trim_a > 0 and nq1_a > ea[0] + 3 and nt1_a >= ea[2]:
+                    fa = max(0.0, float(lt_a_cur - trim_a)) / float(lt_a_cur)
+                    ea[1], ea[3] = nq1_a, nt1_a
+                    ea[4] = max(1, int(round(ea[4] * fa)))
+                    ea[5] = min(ea[4], int(round(ea[5] * fa)))
+                    ea[6] = min(ea[4] - ea[5], int(round(ea[6] * fa)))
+                elif sr_k > 0 and nq1_a != ea[1] and nq1_a > ea[0] + 3 and nt1_a >= ea[2]:
+                    ea[1], ea[3] = nq1_a, nt1_a
+                if trim_b > 0 and eb[1] > nq0_b + 3 and eb[3] >= nt0_b:
+                    fb = max(0.0, float(lt_b_cur - trim_b)) / float(lt_b_cur)
+                    eb[0], eb[2] = nq0_b, nt0_b
+                    eb[4] = max(1, int(round(eb[4] * fb)))
+                    eb[5] = min(eb[4], int(round(eb[5] * fb)))
+                    eb[6] = min(eb[4] - eb[5], int(round(eb[6] * fb)))
+                elif sr_k > 0 and nq0_b != eb[0] and eb[1] > nq0_b + 3 and eb[3] >= nt0_b:
+                    eb[0], eb[2] = nq0_b, nt0_b
+                dq_k = max(0, eb[0] - ea[1])
+                dt_k = eb[2] - ea[3] - 1
+                gap_areas.append(4.0 * float(1 + dq_k) * float(1 + abs(dt_k)))
+
+            # Exact post-trim non-overlapping fraction on EVERY exon (deducts BOTH left & right trims!)
+            non_ov_fracs: list[float] = []
+            for idx_e, r_e in enumerate(ex_recs):
+                kept_lt_e = max(0, r_e[3] - r_e[2] + 1)
+                if idx_e > 0:
+                    ov_rem = max(0, ex_recs[idx_e - 1][3] - r_e[2] + 1)
+                    kept_lt_e = max(0, kept_lt_e - ov_rem)
+                non_ov_fracs.append(min(1.0, float(kept_lt_e) / float(orig_lt[idx_e])))
+
+            ev_c, bt_c, imp = _compact.erlang_chain_evalue_bits(
+                [r[9] for r in ex_recs], [r[10] for r in ex_recs], gap_areas, non_ov_fracs,
+            )
+            if imp:
+                q0_all = ex_recs[0][0]
+                q1_all = ex_recs[-1][1]
+                t0_all = min(r[2] for r in ex_recs)
+                t1_all = max(r[3] for r in ex_recs)
+                sp_list = [(r[11], r[12], r[0], r[1], r[2], r[3]) for r in ex_recs]
+                sum_dt_del = sum(max(0, ex_recs[k + 1][2] - ex_recs[k][3] - 1) for k in range(len(ex_recs) - 1))
+                sum_dt_go = sum(1 for k in range(len(ex_recs) - 1) if (ex_recs[k + 1][2] - ex_recs[k][3] - 1) > 0)
+                sum_alen = sum(r[4] for r in ex_recs) + sum_dt_del
+                sum_nid = sum(r[5] for r in ex_recs)
+                sum_nmm = sum(r[6] for r in ex_recs)
+                sum_ngo = sum(r[7] for r in ex_recs) + sum_dt_go
+                sum_nfs = sum(r[8] for r in ex_recs)
+                ev_new[w_win] = ev_c
+                bits_new[w_win] = np.float32(bt_c)
+                # The chain is reported in its winner's channel. An exon found in the other channel can
+                # take another path there, so its interval has to be found again (None).
+                joint_v = bool(h.joint[w_win])
+                traced = [r[:4] if r[13] == joint_v else None for r in ex_recs_orig]
+                task = (int(h.si[w_win]), int(h.target[w_win]), joint_v, sp_list, traced)
+                traced_hits.append((c_idx, task, (sum_alen, sum_nid, sum_nmm, sum_ngo, q0_all, q1_all, t0_all, t1_all), sum_nfs))
+            else:
+                best_ex = min(ex_recs_orig, key=lambda r: (r[9], -r[10]))
+                offset[c_idx] = best_ex[0]
+                trace[c_idx] = np.array([
+                    0, max(0, best_ex[1] - best_ex[0] - 3), best_ex[2], best_ex[3],
+                    best_ex[4], best_ex[5], best_ex[6], best_ex[7], best_ex[8],
+                ], dtype=np.int32)
+                ev_new[w_win] = best_ex[9]
+                bits_new[w_win] = np.float32(best_ex[10])
+                off_new[w_win] = best_ex[11]
+                span_new[w_win] = best_ex[12]
+        totals = [approx for _, _, approx, _ in traced_hits]
+        if can_trace_spliced and traced_hits:
+            for joint_v in (False, True):
+                lost = [(task, k) for _, task, _, _ in traced_hits if task[2] == joint_v for k, box in enumerate(task[4]) if box is None]
+                if not lost:
+                    continue
+                spans = np.asarray([(task[0], task[1], *task[3][k][:2]) for task, k in lost], dtype=np.int32)
+                found = _run_exon_tb(*(np.ascontiguousarray(x) for x in spans.T), joint_v, again=True)
+                for (task, k), at, row in zip(lost, spans[:, 2].tolist(), found.tolist()):
+                    # An exon without any alignment in this channel keeps an empty interval.
+                    task[4][k] = (at + row[0], at + row[1] + 3, row[2], row[3]) if row[4] > 0 else (at, at, 0, -1)
+            exact = _trace_spliced_exons(
+                [task for _, task, _, _ in traced_hits], _trace_columns,
+                qdata["s_offsets"], qdata["q_aa"], ha["t_offsets"], ha["t_aa"],
+            )
+            for k, (new, old) in enumerate(zip(exact, totals)):
+                if new[0]:
+                    q_ok = new[4] is not None and new[5] >= new[4] + 3
+                    totals[k] = (*new[:4], *(new[4:6] if q_ok else old[4:6]), *new[6:])
+        for (c_idx, task, _, n_fs), (alen, n_id, n_mm, n_go, q0_all, q1_all, t0_all, t1_all) in zip(traced_hits, totals):
+            offset[c_idx] = q0_all
+            trace[c_idx] = np.array([0, max(0, q1_all - q0_all - 3), t0_all, t1_all, alen, n_id, n_mm, n_go, n_fs], dtype=np.int32)
+            spliced_exons_map[(h.block.block_id, task[1], task[0], q0_all, q1_all)] = task[3]
         h_eff = h_eff._replace(ev=ev_new, bits=bits_new, off=off_new, span=span_new)
+    if need_tb_targets and len(idx.blocks) > 1 and release_multi_block:
+        h.block.release_transient()
 
     if keep is None:
         keep = _compact.select_hsps(h_eff, c, trace, offset, max_hsps, qdata["q_nt_lens"])
         # Final -k-prefix-invariant target truncation (after spliced chain E-value/bitscore update!)
-        if len(keep) > 0 and max_target_seqs > 0:
+        if can_truncate and len(keep) > 0:
             kw = c.winners[keep]
             q_k = h_eff.si[kw] >> 1
             t_k = h_eff.target[kw]

@@ -3022,7 +3022,9 @@ def fsw3_trace_box_columns_batch_cuda(
     cells = pql.astype(np.int64) * (ptl.astype(np.int64) + 1)
     sm_count = xp.cuda.get_device_properties(dev).multi_processor_count
     free_b, _ = xp.cuda.mem_get_info(dev)
-    scratch_budget = min(256 * 1024 * 1024, max(32 * 1024 * 1024, int(free_b * 0.15)))
+    # A box needs all of its scratch at once; one that gets less runs on the CPU, far slower.
+    largest = 4 * int((cells + 64 * (ptl.astype(np.int64) + 1)).max())
+    scratch_budget = min(max(256 * 1024 * 1024, largest), max(32 * 1024 * 1024, int(free_b * 0.15)))
     order, jobs = _box_schedule(cells, ptl, sm_count, scratch_budget)
     q_off_hint = cpu_fallback_args[0] if cpu_fallback_args is not None else None
     launch = _default_stream_only(_CUDA_LIB.parallax_cuda_trace_box_columns, dev)

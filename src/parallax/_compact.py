@@ -447,7 +447,8 @@ def _chain_spliced_level2(
     if not np.any(dup_mask):
         return Clusters(winners, ranks, multi, start, length, None)
 
-    multi_map: dict[int, int] = {int(c_i): int(m_i) for m_i, c_i in enumerate(multi.tolist())}
+    multi_of = np.full(n_c, -1, dtype=np.int64)
+    multi_of[multi] = np.arange(len(multi))
     dna_flat = qdata.get("q_dna_flat") if qdata is not None else None
     dna_offs = qdata.get("q_dna_offsets") if qdata is not None else None
     q_nt_lens = qdata.get("q_nt_lens") if qdata is not None else None
@@ -455,34 +456,26 @@ def _chain_spliced_level2(
     g_starts = _starts(gk_s[1:] != gk_s[:-1])
     g_sizes = np.diff(np.r_[g_starts, n_c])
 
+    # Nearly all clusters stand alone and pass through unchanged. Only real groups are chained below.
+    # A group writes at most as many rows as it has clusters, so its sorted position orders them.
+    alone = g_ord[g_starts[g_sizes == 1]]
+    out_at: list[int] = []
     out_winners: list[int] = []
     out_ranks: list[int] = []
-    out_multi: list[int] = []
-    out_start: list[int] = []
-    out_length: list[int] = []
+    out_multi: list[tuple[int, int]] = []
     spliced_map: dict[int, list[tuple[int, int, int, bool]]] = {}
 
-    for gs, gsz in zip(g_starts.tolist(), g_sizes.tolist()):
+    grouped = g_sizes > 1
+    for gs, gsz in zip(g_starts[grouped].tolist(), g_sizes[grouped].tolist()):
         idxs = g_ord[gs : gs + gsz].tolist()
-        if gsz == 1:
-            ci = idxs[0]
-            new_i = len(out_winners)
-            out_winners.append(int(winners[ci]))
-            out_ranks.append(int(ranks[ci]))
-            if ci in multi_map:
-                mi = multi_map[ci]
-                out_multi.append(new_i)
-                out_start.append(int(start[mi]))
-                out_length.append(int(length[mi]))
-            continue
-
+        first_row = len(out_winners)
         # Collect exon geometry for this (rank, strand) group
         exons = []
         for ci in idxs:
             w = int(winners[ci])
-            is_m = ci in multi_map
+            mi = int(multi_of[ci])
+            is_m = mi >= 0
             if is_m:
-                mi = multi_map[ci]
                 ex_off = int(start[mi])
                 ex_len = int(length[mi])
                 q_lo = max(ex_off, int(h.off[w]) + int(h.trace[w, 0]))
@@ -588,20 +581,29 @@ def _chain_spliced_level2(
                 new_i = len(out_winners)
                 out_winners.append(ex_u[6])
                 out_ranks.append(int(ranks[ci]))
-                if ci in multi_map:
-                    mi = multi_map[ci]
-                    out_multi.append(new_i)
-                    out_start.append(int(start[mi]))
-                    out_length.append(int(length[mi]))
+                if multi_of[ci] >= 0:
+                    out_multi.append((new_i, int(multi_of[ci])))
                 remaining.pop(best_end)
+        out_at.extend(range(gs, gs + len(out_winners) - first_row))
 
+    at = np.r_[g_starts[g_sizes == 1], np.asarray(out_at, dtype=np.int64)]
+    order = np.argsort(at, kind="stable")
+    row = np.empty(len(order), dtype=np.int64)
+    row[order] = np.arange(len(order))
+    chained = row[len(alone):]
+    alone_multi = multi_of[alone]
+    is_multi = alone_multi >= 0
+    new_multi, source = np.asarray(out_multi, dtype=np.int64).reshape(-1, 2).T
+    multi_rows = np.r_[row[: len(alone)][is_multi], chained[new_multi]]
+    source = np.r_[alone_multi[is_multi], source]
+    by_row = np.argsort(multi_rows)
     return Clusters(
-        np.asarray(out_winners, dtype=np.int64),
-        np.asarray(out_ranks, dtype=np.int64),
-        np.asarray(out_multi, dtype=np.int64),
-        np.asarray(out_start, dtype=np.int32),
-        np.asarray(out_length, dtype=np.int32),
-        spliced_map if spliced_map else None,
+        np.r_[winners[alone], np.asarray(out_winners, dtype=np.int64)][order],
+        np.r_[ranks[alone], np.asarray(out_ranks, dtype=np.int64)][order],
+        multi_rows[by_row],
+        np.asarray(start[source[by_row]], dtype=np.int32),
+        np.asarray(length[source[by_row]], dtype=np.int32),
+        {int(chained[k]): v for k, v in spliced_map.items()} or None,
     )
 
 

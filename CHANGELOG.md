@@ -2,6 +2,14 @@
 
 Archived historical per-version benchmark tables from earlier READMEs are preserved in [docs/BENCHMARK_HISTORY.md](docs/BENCHMARK_HISTORY.md).
 
+## [1.5.2] - 2027-01-01
+
+### Fast Spliced Search on GPUs
+- **Default-mode `blastx`, `tblastn` and `tblastx` no longer slow down on genes with many homologs:** 1.5.0 and 1.5.1 aligned every multi-exon hit again, one at a time, on the CPU. All hits of a batch are now traced together on the GPU, each only inside the rectangle its exon occupies.
+- **Less repeated work:** targets that cannot reach the output are dropped before tracing, and the output pass reuses the alignments of the seed pass again.
+- **Results are identical to 1.5.1** in every case compared: E. coli genes against Swiss-Prot, human genes with introns, and translated searches of 100 kb bacterial and human sequences.
+- **Known limitation, unchanged from 1.5.0:** `tblastx` and `tblastn` can miss a weaker second copy of a gene that 1.4.5 reported when other matches on the same long sequence are chained into one hit.
+
 ## [1.5.1] - 2026-12-31
 
 ### Fast Translated Search on Long Sequences

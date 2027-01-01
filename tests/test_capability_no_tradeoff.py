@@ -1982,3 +1982,106 @@ def test_v151_vectorized_masked_kernel_matches_cell_by_cell_reference(scalar):
     finally:
         lib.fast_cpu_set_force_scalar(0)
     assert min(seen.values()) >= 10, seen
+
+
+def _written_path_totals(exons, traced, strings, t_aa, t_base):
+    """The same totals counted from the written alignment, as v1.5.1 did for every spliced hit."""
+    q_s, t_s, _, _, q0, q1, t0, t1 = engine._stitch_spliced_exons(exons, traced, strings, 0, t_aa, t_base)
+    same = sum(a == b != "-" for a, b in zip(q_s, t_s))
+    pairs = sum(a != "-" and b != "-" for a, b in zip(q_s, t_s))
+    runs = [[c == "-" and (i == 0 or s[i - 1] != "-") for i, c in enumerate(s)] for s in (q_s, t_s)]
+    return len(q_s), same, pairs - same, sum(map(sum, runs)), q0, q1, t0, t1
+
+
+def test_v152_batched_exon_boxes_equal_the_written_spliced_alignment():
+    """Tracing only the rectangle of each exon, for all hits at once, gives exactly the lengths, identities,
+    gaps and ends of the alignment strings that v1.5.1 wrote one hit at a time from whole windows."""
+    from parallax.dp import fsw3_trace_alignment_batch_fast, fsw3_trace_box_columns_batch_fast
+    from parallax.tables import CALIBRATED_FS, CALIBRATED_GE, CALIBRATED_GO, CALIBRATED_STOP_PEN
+
+    rng = np.random.default_rng(152)
+    n_hits, q_all, t_all = 400, [], []
+    for _ in range(n_hits):  # a diverged translated copy with substitutions, insertions, deletions and frameshifts
+        t = rng.integers(0, 20, size=int(rng.integers(40, 160)), dtype=np.uint8)
+        q = [rng.integers(0, 22, size=int(rng.integers(0, 60)), dtype=np.uint8)]
+        for a in t:
+            u = rng.random()
+            if u < 0.06:
+                continue
+            codon = rng.integers(0, 22, size=3, dtype=np.uint8)
+            codon[0] = a if rng.random() < 0.75 else rng.integers(0, 22)
+            q.append(codon if u < 0.90 else (codon[:2] if u < 0.94 else np.concatenate((codon, rng.integers(0, 22, size=1 if u < 0.97 else 3, dtype=np.uint8)))))
+        q_all.append(np.concatenate(q))
+        t_all.append(np.where(rng.random(len(t)) < 0.02, 21, t).astype(np.uint8))
+    off = lambda parts: np.r_[0, np.cumsum([len(p) for p in parts])].astype(np.int64)
+    s_offsets, q_aa, t_offsets, t_aa = off(q_all), np.concatenate(q_all), off(t_all), np.concatenate(t_all)
+    q_side = (s_offsets, q_aa, np.zeros_like(q_aa), np.zeros(len(q_aa), np.float32), np.zeros(len(q_aa), np.float32))
+    t_side = (t_offsets, t_aa, np.zeros_like(t_aa), np.zeros(len(t_aa), np.uint16), np.zeros_like(t_aa))
+    scoring = (np.zeros((4, 16, 20), np.float32), engine.BLOSUM62_NATS, engine.MAT3DI_NATS,
+               CALIBRATED_GO, CALIBRATED_GE, CALIBRATED_FS, CALIBRATED_STOP_PEN)
+
+    tasks, want, seen, launches = [], [], {"clipped": 0, "frameshift": 0, "gap": 0, "joint": 0}, []
+    for k in range(n_hits):
+        n = len(q_all[k])
+        cut = int(rng.integers(n // 3, 2 * n // 3))
+        win = [(0, cut + int(rng.integers(0, 30))), (cut, n - cut)]  # two overlapping or touching windows
+        pair = (np.full(2, k, np.int32), np.full(2, k, np.int32))
+        tb, _, _, strings = fsw3_trace_alignment_batch_fast(
+            *pair, np.array([w[0] for w in win], np.int32), np.array([w[1] for w in win], np.int32), *q_side, *t_side, *scoring)
+        if (tb[:, 4] <= 0).any():
+            continue
+        traced = [(w[0] + int(r[0]), w[0] + int(r[1]) + 3, int(r[2]), int(r[3])) for w, r in zip(win, tb)]
+        exons = []
+        for w, (q0, q1, t0, t1) in zip(win, traced):  # splice sites trim or extend either end
+            lo, hi = t0 + int(rng.integers(-2, 9)), t1 - int(rng.integers(-2, 9))
+            exons.append((*w, q0, q1, lo, hi))
+        tasks.append((k, k, bool(k % 2), exons, traced))
+        want.append(_written_path_totals(exons, tb, strings, t_aa, int(t_offsets[k])))
+        seen["clipped"] += any(e[4] > r[2] or e[5] < r[3] for e, r in zip(exons, traced))
+        seen["frameshift"] += int(tb[:, 8].sum() > 0)
+        seen["gap"] += want[-1][3] > 0
+        seen["joint"] += bool(k % 2)
+
+    def columns(pq, pt, po, pl, to, tl, joint):
+        launches.append(len(pq))
+        return fsw3_trace_box_columns_batch_fast(pq, pt, po, pl, to, tl, *q_side, *t_side, *scoring, q_stride=3)
+
+    got = engine._trace_spliced_exons(tasks, columns, s_offsets, q_aa, t_offsets, t_aa)
+    assert min(seen.values()) >= 100, seen
+    assert len(launches) == 2 and sum(launches) == 2 * len(tasks)
+    for task, a, b in zip(tasks, got, want):
+        assert tuple(a) == tuple(b), (task, a, b)
+
+
+def test_v152_spliced_search_traces_all_hits_in_one_batch(tmp_path, monkeypatch):
+    """One 3-exon gene against 24 homologs: every homolog keeps its full multi-exon hit, and the number of
+    exon tracebacks does not grow with the number of hits. v1.5.1 wrote alignment strings hit by hit."""
+    rng = np.random.default_rng(1520)
+    aa20 = np.array(list(tables.AA_ALPHABET[:20]))
+    p_bg = tables.AA_BG_PROBS.astype(np.float64)
+    prot = "".join(rng.choice(aa20, size=540, p=p_bg / p_bg.sum()))
+    dna = _random_noncoding_dna(400, rng)
+    for k in range(3):
+        dna += _back_translate_aa(prot[180 * k : 180 * (k + 1)], rng)
+        dna += _random_intron_gt_ag(2200 + 900 * k, rng) if k < 2 else _random_noncoding_dna(400, rng)
+    q_fa, t_fa, out = tmp_path / "q.fna", tmp_path / "t.faa", tmp_path / "o.tsv"
+    q_fa.write_text(f">gene\n{dna}\n")
+    t_fa.write_text("".join(f">t{i}\n{_mutate_aa(prot, 0.04 + 0.008 * i, rng)}\n" for i in range(24)))
+    models = _make_zero_torch_models(seed=152)
+    ix = engine.index(t_fa, tmp_path / "ix", models=models, quiet=True)
+
+    calls = {"one_by_one": 0, "batched": 0}
+    def counted(name, fn):
+        def run(*args, **kwargs):
+            calls[name] += 1
+            return fn(*args, **kwargs)
+        return run
+    monkeypatch.setattr(engine, "fsw3_trace_alignment_batch_fast", counted("one_by_one", engine.fsw3_trace_alignment_batch_fast))
+    if hasattr(engine, "fsw3_trace_box_columns_batch_fast"):
+        monkeypatch.setattr(engine, "fsw3_trace_box_columns_batch_fast", counted("batched", engine.fsw3_trace_box_columns_batch_fast))
+    engine.search(q_fa, ix, out_tsv=out, models=models, evalue=1e-3, max_target_seqs=50, max_hsps=1, num_iterations=1, quiet=True)
+    rows = [ln.split("\t") for ln in out.read_text().splitlines() if ln]
+    assert len(rows) == len({r[1] for r in rows}) == 24
+    for r in rows:
+        assert int(r[9]) - int(r[8]) + 1 >= 530 and 530 <= int(r[3]) <= 560, r
+    assert calls["one_by_one"] + calls["batched"] <= 2, calls  # at most one launch per scoring channel
